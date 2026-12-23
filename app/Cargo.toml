@@ -10,6 +10,7 @@ name = "hfsdrive"
 
 [dependencies]
 hfsplus = { path = "../core" }
+zeroize = "1"
 # Newer versions need tools that do not come with Rust's GNU toolchain.
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
@@ -35,9 +36,13 @@ windows-sys = { version = "=0.59.0", features = [
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
+aes = "0.9"
 miniz_oxide = "0.9"
+pbkdf2 = "0.13"
+sha2 = { version = "0.11", default-features = false }

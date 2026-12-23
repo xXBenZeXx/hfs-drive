@@ -4,6 +4,7 @@
 
 use super::blocks::{Recent, lock};
 use super::container::Container;
+use super::crypt::Key;
 use super::volume::{Child, Inode, Stream, Volume};
 use crate::decmpfs::Compressed;
 use crate::device::BlockDevice;
@@ -74,10 +75,11 @@ fn info(inode: &Inode, name: &str) -> Info {
 }
 
 impl FileSystem {
-    /// Opens the volume with this number, see [`Container::volumes`].
-    pub fn open_volume(dev: Arc<dyn BlockDevice>, index: usize) -> Result<FileSystem> {
+    /// Opens the volume with this number, see [`Container::volumes`]. The key is only needed if
+    /// it is encrypted.
+    pub fn open_volume(dev: Arc<dyn BlockDevice>, index: usize, key: Option<&Key>) -> Result<FileSystem> {
         let container = Container::open(dev)?;
-        let vol = Volume::open(&container, index)?;
+        let vol = Volume::open(&container, index, key)?;
         // Without a usable number, nothing is free. Nobody can write anyway.
         let free = container.free().unwrap_or(0);
         Ok(FileSystem { container, vol, free, folders: Mutex::new(Recent::new(NAMES)) })

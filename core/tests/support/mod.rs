@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod apfs;
+pub mod crypt;
 
 use hfsplus::device::BlockDevice;
 use hfsplus::fs::{Basics, FileSystem, Handle};

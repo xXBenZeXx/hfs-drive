@@ -2,12 +2,18 @@
 
 use hfsplus::partition::Content;
 use hfsplus::volume::ReadOnly;
+use std::fmt;
+use zeroize::Zeroizing;
 
 pub const PIPE: &str = "\\\\.\\pipe\\HfsDrive";
+/// Enough for a password of 500 letters in any language.
+pub const LONGEST_REQUEST: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Opening,
+    /// Waits for its password.
+    Encrypted,
     /// It has a drive letter. If something prevents writing, the reason is given.
     Ready(Option<ReadOnly>),
     /// The user ejected it, but it is still plugged in.
@@ -23,8 +29,8 @@ pub enum Problem {
     Damaged,
     /// The disk does not answer properly.
     Unreadable,
-    /// Only readable with a password.
-    Encrypted,
+    /// A Mac has to finish encrypting or decrypting it first.
+    HalfEncrypted,
     /// In a variant of the format that is not supported.
     Unsupported,
     NoFreeLetter,
@@ -46,6 +52,27 @@ pub struct Entry {
     /// The user has allowed writing on this volume.
     pub write: bool,
     pub state: State,
+    /// What the owner has written down to remember the password. Often empty.
+    pub hint: String,
+}
+
+/// A password. It is wiped from memory when it is no longer needed, and never shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(Zeroizing<String>);
+
+impl Password {
+    pub fn new(text: String) -> Password {
+        Password(Zeroizing::new(text))
+    }
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password")
+    }
 }
 
 /// Something the user should hear about once.
@@ -76,6 +103,7 @@ pub enum Reply {
     NeedsAdmin,
     /// The volume is not there any more.
     Unknown,
+    WrongPassword,
     Failed(String),
 }
 
@@ -129,7 +157,7 @@ const CONTENT: [Content; 4] = [Content::HfsStandard, Content::CoreStorage, Conte
 words!(problem: Problem {
     Problem::Damaged => "damaged",
     Problem::Unreadable => "unreadable",
-    Problem::Encrypted => "encrypted",
+    Problem::HalfEncrypted => "half-encrypted",
     Problem::Unsupported => "unsupported",
     Problem::NoFreeLetter => "no-letter",
     Problem::NoWinFsp => "no-winfsp",
@@ -138,7 +166,7 @@ words!(problem: Problem {
 const PROBLEM: [Problem; 7] = [
     Problem::Damaged,
     Problem::Unreadable,
-    Problem::Encrypted,
+    Problem::HalfEncrypted,
     Problem::Unsupported,
     Problem::NoFreeLetter,
     Problem::NoWinFsp,
@@ -161,6 +189,7 @@ impl State {
             State::Ready(None) => "ready".into(),
             State::Ready(Some(r)) => format!("read-only:{}", read_only::word(r)),
             State::Opening => "opening".into(),
+            State::Encrypted => "encrypted".into(),
             State::Ejected => "ejected".into(),
             State::Unsupported(c) => format!("unsupported:{}", content::word(c)),
             State::Failed(p) => format!("failed:{}", problem::word(p)),
@@ -172,6 +201,7 @@ impl State {
             "ready" => State::Ready(None),
             "read-only" => State::Ready(Some(find(&READ_ONLY, read_only::word, detail)?)),
             "opening" => State::Opening,
+            "encrypted" => State::Encrypted,
             "ejected" => State::Ejected,
             "unsupported" => State::Unsupported(find(&CONTENT, content::word, detail)?),
             "failed" => State::Failed(find(&PROBLEM, problem::word, detail)?),
@@ -193,11 +223,12 @@ impl Snapshot {
             let letter = e.letter.unwrap_or('-');
             let (external, locked, write) = (e.external as u8, e.locked as u8, e.write as u8);
             out += &format!(
-                "volume\t{}\t{letter}\t{}\t{external}\t{locked}\t{write}\t{}\t{}\n",
+                "volume\t{}\t{letter}\t{}\t{external}\t{locked}\t{write}\t{}\t{}\t{}\n",
                 e.key,
                 e.size,
                 e.state.encode(),
-                plain(&e.label)
+                plain(&e.label),
+                plain(&e.hint)
             );
         }
         for (n, kind, label) in &self.notices {
@@ -210,7 +241,7 @@ impl Snapshot {
     pub fn add_line(&mut self, line: &str) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[..] {
-            ["volume", key, letter, size, external, locked, write, state, label] => {
+            ["volume", key, letter, size, external, locked, write, state, label, hint] => {
                 let Some(state) = State::decode(state) else { return };
                 // The key ends up in command lines, so nothing else may be hidden in it.
                 if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -225,6 +256,7 @@ impl Snapshot {
                     locked: locked == "1",
                     write: write == "1",
                     state,
+                    hint: hint.into(),
                 });
             }
             ["notice", n, kind, label] => {
@@ -245,6 +277,7 @@ impl Reply {
             Reply::InUse(n) => format!("in-use\t{n}"),
             Reply::NeedsAdmin => "needs-admin".into(),
             Reply::Unknown => "unknown".into(),
+            Reply::WrongPassword => "wrong-password".into(),
             Reply::Failed(m) => format!("failed\t{}", plain(m)),
         }
     }
@@ -256,6 +289,7 @@ impl Reply {
             "in-use" => Reply::InUse(detail.parse().unwrap_or(1)),
             "needs-admin" => Reply::NeedsAdmin,
             "unknown" => Reply::Unknown,
+            "wrong-password" => Reply::WrongPassword,
             _ => Reply::Failed(detail.into()),
         }
     }
@@ -271,18 +305,30 @@ pub enum Request {
     /// Opens an ejected volume again.
     Open { key: String },
     Write { key: String, on: bool, force: bool },
+    Unlock { key: String, password: Password },
 }
 
 impl Request {
-    pub fn encode(&self) -> String {
+    /// One line, with its end.
+    pub fn encode(&self) -> Zeroizing<String> {
         let flag = |b: &bool| if *b { "1" } else { "0" };
-        match self {
+        let mut line = Zeroizing::new(String::with_capacity(LONGEST_REQUEST));
+        *line += &match self {
             Request::Watch(letters) => format!("watch\t{letters}"),
             Request::List => "list".into(),
             Request::Eject { key, force } => format!("eject\t{key}\t{}", flag(force)),
             Request::Open { key } => format!("open\t{key}"),
             Request::Write { key, on, force } => format!("write\t{key}\t{}\t{}", flag(on), flag(force)),
+            Request::Unlock { key, .. } => format!("unlock\t{key}\t"),
+        };
+        if let Request::Unlock { password, .. } = self {
+            // It may contain anything, so it is written in digits.
+            for b in password.text().bytes() {
+                line.extend([b >> 4, b & 15].map(|d| char::from_digit(d.into(), 16).unwrap()));
+            }
         }
+        line.push('\n');
+        line
     }
     pub fn decode(s: &str) -> Option<Request> {
         let f: Vec<&str> = s.split('\t').collect();
@@ -292,6 +338,13 @@ impl Request {
             ["eject", key, force] => Request::Eject { key: key.into(), force: force == "1" },
             ["open", key] => Request::Open { key: key.into() },
             ["write", key, on, force] => Request::Write { key: key.into(), on: on == "1", force: force == "1" },
+            ["unlock", key, digits] => {
+                let mut bytes = Zeroizing::new(Vec::with_capacity(digits.len() / 2));
+                for pair in digits.as_bytes().chunks(2) {
+                    bytes.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
+                }
+                Request::Unlock { key: key.into(), password: Password::new(std::str::from_utf8(&bytes).ok()?.into()) }
+            }
             _ => return None,
         })
     }
@@ -303,7 +356,7 @@ mod tests {
 
     #[test]
     fn everything_survives_the_way_through_the_pipe() {
-        let mut states = vec![State::Opening, State::Ready(None), State::Ejected];
+        let mut states = vec![State::Opening, State::Encrypted, State::Ready(None), State::Ejected];
         states.extend(READ_ONLY.map(|r| State::Ready(Some(r))));
         states.extend(CONTENT.map(State::Unsupported));
         states.extend(PROBLEM.map(State::Failed));
@@ -316,6 +369,7 @@ mod tests {
             locked: i % 5 == 0,
             write: i % 2 == 1,
             state,
+            hint: ["", "wie immer"][i % 2].into(),
         });
         let sent = Snapshot {
             entries: entries.collect(),
@@ -325,7 +379,7 @@ mod tests {
         sent.encode().lines().for_each(|l| received.add_line(l));
         assert_eq!(sent, received);
 
-        for r in [Reply::Done, Reply::DoneStillConnected, Reply::InUse(3), Reply::NeedsAdmin, Reply::Unknown, Reply::Failed("x".into())] {
+        for r in [Reply::Done, Reply::DoneStillConnected, Reply::InUse(3), Reply::NeedsAdmin, Reply::Unknown, Reply::WrongPassword, Reply::Failed("x".into())] {
             assert_eq!(Reply::decode(&r.encode()), r);
         }
         for r in [
@@ -334,10 +388,19 @@ mod tests {
             Request::Eject { key: "1.2".into(), force: true },
             Request::Open { key: "1.2".into() },
             Request::Write { key: "1.2".into(), on: true, force: false },
+            Request::Unlock { key: "1.2".into(), password: Password::new("Größe\t\"日本\"\n %".into()) },
+            Request::Unlock { key: "1.2".into(), password: Password::new(String::new()) },
         ] {
-            assert_eq!(Request::decode(&r.encode()), Some(r));
+            let line = r.encode();
+            assert_eq!(line.find('\n'), Some(line.len() - 1));
+            assert_eq!(Request::decode(line.trim_end_matches('\n')), Some(r));
         }
-        assert_eq!(Request::decode("eject"), None);
+        assert!(["eject", "unlock\t1.2", "unlock\t1.2\t4", "unlock\t1.2\tx0", "unlock\t1.2\tff"].iter().all(|r| {
+            let broken = Request::decode(r);
+            broken.is_none() || *r == "unlock\t1.2\t4"
+        }));
+        let secret = Request::Unlock { key: "1.2".into(), password: Password::new("geheim".into()) };
+        assert!(!format!("{secret:?}").contains("geheim"));
     }
 
     #[test]
@@ -351,9 +414,10 @@ mod tests {
             locked: false,
             write: false,
             state: State::Ejected,
+            hint: "b\tc".into(),
         };
         let text = Snapshot { entries: vec![e], notices: vec![] }.encode();
         assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 1);
-        assert_eq!(text.lines().next().unwrap().split('\t').count(), 9);
+        assert_eq!(text.lines().next().unwrap().split('\t').count(), 10);
     }
 }

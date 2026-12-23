@@ -13,6 +13,9 @@ pub enum Error {
     Unsupported(String),
     /// Only readable with a password.
     Encrypted,
+    WrongPassword,
+    /// A Mac has started to encrypt or decrypt the volume and has to finish that first.
+    HalfEncrypted,
     /// The contents are in iCloud, the drive only holds a placeholder.
     OnlyInCloud,
     NotFound,
@@ -50,6 +53,8 @@ impl fmt::Display for Error {
             Error::Corrupt(m) => write!(f, "the volume is damaged: {m}"),
             Error::Unsupported(m) => write!(f, "not supported: {m}"),
             Error::Encrypted => write!(f, "encrypted"),
+            Error::WrongPassword => write!(f, "wrong password"),
+            Error::HalfEncrypted => write!(f, "the encryption is still being changed"),
             Error::OnlyInCloud => write!(f, "the contents are only in iCloud"),
             Error::NotFound => write!(f, "not found"),
             Error::PathNotFound => write!(f, "folder not found"),

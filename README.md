@@ -1,6 +1,6 @@
 # HFS Drive
 
-An open source alternative to MacDrive for opening Mac drives on Windows. It reads and writes HFS+ and reads APFS. It cannot write to APFS, open encrypted drives, or format and repair drives.
+An open source alternative to MacDrive for opening Mac drives on Windows. It reads and writes HFS+ and reads APFS, including encrypted APFS drives. It cannot write to APFS, open encrypted HFS+ drives, or format and repair drives.
 
 The drives appear in the Explorer with their own drive letter, like any other drive.
 
@@ -14,9 +14,9 @@ The setup has no digital signature. Windows may show "Windows protected your PC"
 
 ## Using
 
-1. Connect the drive. After a few seconds it has a drive letter, and files can be copied from it.
-2. At first, nothing on the drive can be changed. To change that, click the HFS Drive symbol next to the clock and choose "Allow writing". This is remembered for the drive. APFS drives do not have this choice.
-3. Eject the drive before you unplug it. Click the symbol next to the clock and choose "Eject".
+1. Connect the drive. After a few seconds it has a drive letter, and files can be copied from it. If the drive is encrypted, click the HFS Drive symbol next to the clock first and choose "Enter password".
+2. At first, nothing on the drive can be changed. To change that, click the symbol and choose "Allow writing". This is remembered for the drive. APFS drives do not have this choice.
+3. Eject the drive before you unplug it. Click the symbol and choose "Eject".
 
 If the symbol is not visible, click the small arrow next to the clock, or open HFS Drive in the start menu.
 
@@ -24,15 +24,16 @@ If the symbol is not visible, click the small arrow next to the clock, or open H
 
 Mac OS Extended (HFS+) for reading and writing, with and without journal, with and without case-sensitive names.
 
-APFS for reading, with and without case-sensitive names. If an APFS drive has several volumes, each one gets its own drive letter. Volumes that only macOS itself needs are not shown.
+APFS for reading, with and without case-sensitive names, with and without encryption. If an APFS drive has several volumes, each one gets its own drive letter. Volumes that only macOS itself needs are not shown.
 
-It does not open encrypted drives, Fusion Drives, RAID sets, or the old HFS format from before Mac OS Extended. HFS Drive says so when you connect such a drive.
+It does not open encrypted HFS+ drives, Fusion Drives, RAID sets, or the old HFS format from before Mac OS Extended. HFS Drive says so when you connect such a drive.
 
 ## Good to know
 
 - Deleted files do not go to the recycle bin.
 - Only administrators can allow writing on built-in disks and change the name of a drive.
 - If a drive has errors or was not ejected properly, HFS Drive may open it for reading only. The symbol next to the clock shows the reason.
+- The password of an encrypted drive is not stored. It is needed again after the drive was ejected or unplugged. Until then, everyone who uses this PC can open the drive.
 - Time Machine backups can be read, but not changed.
 - An APFS disk that a Mac starts from has separate volumes for macOS and for your files. Your files are in the volume with "Data" in its name.
 - Snapshots on APFS drives are not shown, only the current state.
@@ -51,6 +52,7 @@ It does not open encrypted drives, Fusion Drives, RAID sets, or the old HFS form
 hfsdrive list                shows all Mac drives
 hfsdrive eject E:            ejects a drive
 hfsdrive write E: on         allows writing (or: off)
+hfsdrive unlock NAME         asks for the password of an encrypted drive
 hfsdrive mount IMAGE E:      opens a disk image for reading until it is ejected
 ```
 

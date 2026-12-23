@@ -1,7 +1,9 @@
 //! The container: finds its newest complete state, and the volumes in it.
 
 use super::blocks::{Block, Blocks, HEADER, kind};
+use super::crypt::{Id, Key, Keybag};
 use super::tree::ObjectMap;
+use super::volume::Volume;
 use crate::bytes::*;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
@@ -27,7 +29,10 @@ const UPDATE: u16 = 0xC0;
 const XART: u16 = 0x100;
 const HARDWARE: u16 = 0x140;
 
-const UNENCRYPTED: u64 = 1;
+// How a volume is encrypted.
+const UNENCRYPTED: u64 = 0x1;
+/// There is one key for everything. Otherwise every file has its own, as on an iPhone.
+const ONE_KEY: u64 = 0x8;
 
 /// Steps of 100 nanoseconds since 1601, from nanoseconds since 1970. 0 means that there is no date.
 pub(super) fn date(nanoseconds: u64) -> u64 {
@@ -52,8 +57,18 @@ impl Header {
     pub fn id(&self) -> u128 {
         u128::from(be64(&self.0, 240)) << 64 | u128::from(be64(&self.0, 248))
     }
+    pub(super) fn uuid(&self) -> Id {
+        self.0[240..256].try_into().unwrap()
+    }
     pub fn is_encrypted(&self) -> bool {
         le64(&self.0, 264) & UNENCRYPTED == 0
+    }
+    pub(super) fn has_one_key(&self) -> bool {
+        le64(&self.0, 264) & ONE_KEY != 0
+    }
+    /// A Mac has not finished to encrypt or decrypt the volume.
+    pub(super) fn is_half_encrypted(&self) -> bool {
+        le64(&self.0, 976) != 0
     }
     /// Helps to start or repair a Mac. macOS does not show such volumes either.
     pub fn is_internal(&self) -> bool {
@@ -121,14 +136,13 @@ impl Container {
         if features != VERSION_2 {
             return Err(Error::Unsupported(format!("container with unknown features ({features:#x})")));
         }
-        let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid())?);
+        let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid(), None)?);
         Ok(Container { blocks: blocks.clone(), head, map })
     }
 
     fn is_complete(&self) -> bool {
-        self.volumes().iter().all(|(_, v)| match v {
-            Ok(h) => h.is_encrypted() || super::volume::Volume::new(self, h.clone()).is_ok(),
-            Err(_) => false,
+        self.volumes().into_iter().all(|(_, v)| {
+            matches!(v.and_then(|head| Volume::new(self, head, None)), Ok(_) | Err(Error::Encrypted))
         })
     }
 
@@ -157,6 +171,24 @@ impl Container {
             return Err(Error::corrupt("a volume has no superblock"));
         }
         Ok(Header(b))
+    }
+
+    fn keybag(&self) -> Result<Keybag> {
+        let id = self.head[72..88].try_into().unwrap();
+        Keybag::open(&self.blocks, (le64(&self.head, 1296), le64(&self.head, 1304)), &id)
+    }
+
+    /// Finds the key of an encrypted volume with a password or a recovery key.
+    pub fn unlock(&self, index: usize, password: &str) -> Result<Key> {
+        let head = self.volume(index)?;
+        let key = self.keybag()?.unlock(&head.uuid(), password)?;
+        Volume::new(self, head, Some(&key)).map(|_| key)
+    }
+
+    /// What the owner of a volume has written down to remember the password. Often empty.
+    pub fn password_hint(&self, index: usize) -> String {
+        let hint = || Ok::<_, Error>(self.keybag()?.hint(&self.volume(index)?.uuid()));
+        hint().unwrap_or_default()
     }
 
     /// Size in bytes, shared by all volumes.

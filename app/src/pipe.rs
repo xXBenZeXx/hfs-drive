@@ -1,7 +1,7 @@
 //! The connection between the background service and the programs of the users.
 
 use crate::manager::Manager;
-use crate::protocol::{Reply, Request, Snapshot};
+use crate::protocol::{LONGEST_REQUEST, Reply, Request, Snapshot};
 use crate::win::{self, Owned, wide};
 use std::io;
 use std::ptr::{null, null_mut};
@@ -10,17 +10,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
+use zeroize::{Zeroize, Zeroizing};
 
 /// People who sit in front of the computer may read and write, but not offer a pipe with the
 /// same name themselves. Nobody has access over the network.
 const SECURITY: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;0x12008b;;;IU)";
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
-const LONGEST_REQUEST: usize = 1024;
 const MOST_CONNECTIONS: usize = 100;
 /// A sign of life for programs that wait for changes. It also shows whether they still exist.
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -102,6 +102,7 @@ fn answer(pipe: &Owned, m: &Manager) -> io::Result<()> {
         Request::Eject { key, force } => m.eject(&key, force),
         Request::Open { key } => m.open(&key),
         Request::Write { key, on, force } => m.set_write(&key, on, force, is_admin(pipe)),
+        Request::Unlock { key, password } => m.unlock(&key, password),
     };
     send(pipe, &(reply.encode() + "\n"))?;
     finish(pipe)
@@ -146,15 +147,18 @@ fn send(pipe: &Owned, text: &str) -> io::Result<()> {
 /// Splits what arrives into lines.
 #[derive(Default)]
 struct Lines {
-    received: Vec<u8>,
+    /// One of them can be a password.
+    received: Zeroizing<Vec<u8>>,
 }
 
 impl Lines {
-    fn next(&mut self, pipe: &Owned, longest: usize) -> io::Result<String> {
+    fn next(&mut self, pipe: &Owned, longest: usize) -> io::Result<Zeroizing<String>> {
+        self.received.reserve(LONGEST_REQUEST);
         loop {
             if let Some(end) = self.received.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.received.drain(..=end).collect();
-                return Ok(String::from_utf8_lossy(&line[..end]).into_owned());
+                let line = Zeroizing::new(String::from_utf8_lossy(&self.received[..end]).into_owned());
+                self.received.drain(..=end);
+                return Ok(line);
             }
             if self.received.len() > longest {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -165,7 +169,27 @@ impl Lines {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             self.received.extend_from_slice(&buf[..n as usize]);
+            buf.zeroize();
         }
+    }
+}
+
+/// Whether the pipe was made by the system or an administrator. While the service is not running,
+/// another program could offer a pipe with the same name to collect passwords.
+fn is_the_service(pipe: &Owned) -> bool {
+    unsafe {
+        let (mut owner, mut sd) = (null_mut(), null_mut());
+        let nothing = null_mut();
+        let r = GetSecurityInfo(
+            pipe.0, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, nothing, null_mut(), null_mut(), &mut sd,
+        );
+        if r != ERROR_SUCCESS {
+            return false;
+        }
+        let trusted = [WinLocalSystemSid, WinBuiltinAdministratorsSid].iter().any(|&kind| IsWellKnownSid(owner, kind) != 0);
+        LocalFree(sd);
+        // For tests, the service runs under the account of the user.
+        trusted || cfg!(debug_assertions)
     }
 }
 
@@ -192,7 +216,10 @@ impl Client {
                 other => break other?,
             }
         };
-        send(&pipe, &(request.encode() + "\n"))?;
+        if matches!(request, Request::Unlock { .. }) && !is_the_service(&pipe) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        send(&pipe, &request.encode())?;
         Ok(Client { pipe, lines: Lines::default() })
     }
 

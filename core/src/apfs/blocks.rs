@@ -1,5 +1,6 @@
 //! Blocks with metadata. Most of them carry a checksum, which is verified on first use.
 
+use super::crypt::{Cipher, UNIT};
 use crate::bytes::*;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
@@ -13,7 +14,7 @@ const PIECE: u64 = 64 * 1024;
 /// Marks the numbers of blocks that are kept one by one.
 const SINGLE: u64 = 1 << 63;
 /// Bytes that stay in memory for sure. It can be twice as much.
-const MEMORY: usize = 16 * 1024 * 1024;
+pub(super) const MEMORY: usize = 16 * 1024 * 1024;
 
 /// Objects start with their checksum, their number, the number of their last change and their type.
 pub const HEADER: usize = 32;
@@ -191,9 +192,19 @@ impl Blocks {
         block
     }
 
+    /// A block of an encrypted volume.
+    pub(super) fn decrypted(&self, no: u64, cipher: &Cipher) -> Result<Block> {
+        let mut data = self.raw(no)?.to_vec();
+        cipher.decrypt(no * (data.len() / UNIT) as u64, &mut data);
+        Ok(Block::new(data, 0, self.size))
+    }
+
     /// The object with a certain number, which should be in this block.
     pub fn object(&self, no: u64, oid: u64) -> Result<Block> {
-        let b = self.raw(no)?;
+        Self::verified(self.raw(no)?, no, oid)
+    }
+
+    pub(super) fn verified(b: Block, no: u64, oid: u64) -> Result<Block> {
         if !b.is_intact() {
             return Err(Error::Corrupt(format!("wrong checksum in block {no}")));
         }

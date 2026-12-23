@@ -3,6 +3,7 @@
 //! They were compared with what 7-Zip finds in them, because it knows the format independently of
 //! this program. It cannot read copies, though, and in sealed volumes it wants correct hashes.
 
+use super::crypt::{self, Encryption};
 use super::packed;
 use hfsplus::apfs::blocks::checksum;
 use hfsplus::unicode;
@@ -87,7 +88,7 @@ pub struct Volume {
     pub name: String,
     pub role: u16,
     pub features: u64,
-    pub encrypted: bool,
+    pub encryption: Option<Encryption>,
     /// Limit for the size, in blocks.
     pub quota: u64,
     /// Added to the number of every file.
@@ -107,7 +108,7 @@ impl Volume {
             name: name.into(),
             role: 0,
             features: CASE_INSENSITIVE,
-            encrypted: false,
+            encryption: None,
             quota: 0,
             numbers: 0,
             snapshots: false,
@@ -223,13 +224,15 @@ pub struct Container {
     pub next: u64,
     pub xid: u64,
     next_oid: u64,
+    /// For the volume that is being written, if it is encrypted.
+    key: Option<[u8; 32]>,
 }
 
 impl Container {
     pub fn new(blocks: usize) -> Container {
         // Everything unused is full of old data, so that it gets noticed if it is read.
         let disk = vec![0xEE; blocks * BLOCK];
-        Container { disk, volumes: Vec::new(), next: 1 + 2 * AREA, xid: 0, next_oid: 2000 }
+        Container { disk, volumes: Vec::new(), next: 1 + 2 * AREA, xid: 0, next_oid: 2000, key: None }
     }
 
     /// A container with these volumes.
@@ -268,6 +271,13 @@ impl Container {
         seal(&mut b);
         self.block(no).copy_from_slice(&b);
         no
+    }
+
+    /// Encrypts blocks as if they were at another place. Returns that place.
+    fn encrypt(&mut self, key: &[u8; 32], first: u64, count: u64, place: u64) -> u64 {
+        let blocks = &mut self.disk[first as usize * BLOCK..][..count as usize * BLOCK];
+        crypt::encrypt(key, place * (BLOCK / 512) as u64, blocks);
+        place
     }
 
     fn new_block(&mut self) -> u64 {
@@ -337,11 +347,14 @@ impl Container {
                 return me.object(no, None, (kind | PHYSICAL, tree.kind), b);
             };
             let oid = if root.is_some() { *root_oid } else { me.oid() };
-            map.insert((oid, me.xid), (if sealed { 8 } else { 0 }, no));
+            map.insert((oid, me.xid), (if sealed { 8 } else if me.key.is_some() { 4 } else { 0 }, no));
             if sealed {
                 me.block(no).copy_from_slice(&b);
             } else {
                 me.object(no, Some(oid), (kind, tree.kind), b);
+            }
+            if let Some(key) = me.key {
+                me.encrypt(&key, no, 1, no);
             }
             oid
         };
@@ -403,7 +416,12 @@ impl Container {
             if sealed {
                 places.insert((id, 0, at, vec![]), ([id.to_le_bytes(), at.to_le_bytes()].concat(), value));
             } else {
-                put(files, id, 8, at, &at.to_le_bytes(), [value, vec![0; 8]].concat());
+                // Contents that were moved later stay encrypted for their old place.
+                let place = match self.key {
+                    Some(key) if block != 0 => self.encrypt(&key, block, blocks / BLOCK as u64, block + 1000),
+                    _ => 0,
+                };
+                put(files, id, 8, at, &at.to_le_bytes(), [value, place.to_le_bytes().to_vec()].concat());
             }
             at += len;
         }
@@ -413,6 +431,8 @@ impl Container {
     /// Writes the current contents of a volume and returns the place of its superblock.
     fn volume(&mut self, v: &mut Volume, index: usize) -> u64 {
         let sealed = v.features & SEALED != 0;
+        let uuid = volume_id(index);
+        self.key = v.encryption.as_ref().map(|e| e.key(&uuid));
         let (mut files, mut places) = (Records::new(), Records::new());
         let mut streams: HashMap<u64, (u64, u64, u64)> = HashMap::new();
         let number = |id: u64| if id == 1 { 1 } else { id | v.numbers };
@@ -532,14 +552,24 @@ impl Container {
         p64(&mut b, 136, root);
         p64(&mut b, 176, number(next_id));
         [FILE, FOLDER, LINK].iter().enumerate().for_each(|(n, m)| p64(&mut b, 184 + n * 8, count(*m)));
-        b[240..256].copy_from_slice(&[0xA0 + index as u8; 16]);
-        p64(&mut b, 264, u64::from(!v.encrypted));
+        b[240..256].copy_from_slice(&uuid);
+        // Not encrypted, or everything with one key.
+        p64(&mut b, 264, if self.key.take().is_none() { 1 } else { 8 });
         p64(&mut b, 304, 1_704_100_000_000_000_000);
         b[704..704 + v.name.len()].copy_from_slice(v.name.as_bytes());
         p16(&mut b, 964, v.role);
         v.map = map;
         let no = self.new_block();
         self.object(no, Some(FIRST_VOLUME + index as u64), (0xD, 0), b)
+    }
+
+    /// Writes a keybag, which is only hidden with the number of its owner.
+    pub fn keybag(&mut self, id: &crypt::Id, kind: u32, entries: &[(crypt::Id, u16, Vec<u8>)]) -> u64 {
+        let mut b = [vec![0; 32], crypt::keybag(entries)].concat();
+        b.resize(BLOCK, 0);
+        let no = self.new_block();
+        self.object(no, None, (kind, 0), b);
+        self.encrypt(&[*id, *id].concat().try_into().unwrap(), no, 1, no)
     }
 
     /// Writes everything as a new state. The blocks of the earlier states do not change.
@@ -552,6 +582,15 @@ impl Container {
         }
         let map = self.object_map(&map, 1);
         let count = (self.disk.len() / BLOCK) as u64;
+        let mut keys = Vec::new();
+        for (i, e) in volumes.iter().enumerate().filter_map(|(i, v)| Some((i, v.encryption.as_ref()?))) {
+            let id = volume_id(i);
+            let (key, users) = e.records(&id);
+            let place = self.keybag(&id, crypt::FOR_VOLUME, &users);
+            keys.push((id, 3, [place, 1].map(u64::to_le_bytes).concat()));
+            keys.push((id, 2, key));
+        }
+        let keys = if keys.is_empty() { 0 } else { self.keybag(&CONTAINER_ID, crypt::FOR_CONTAINER, &keys) };
 
         let nth = (self.xid - 1) % (AREA / 2) * 2;
         let (list, manager, manager_oid) = (1 + nth, 1 + AREA + nth, 1024);
@@ -577,13 +616,14 @@ impl Container {
         p32(&mut b, 36, BLOCK as u32);
         p64(&mut b, 40, count);
         p64(&mut b, 64, 2);
-        b[72..88].fill(0xC0);
+        b[72..88].copy_from_slice(&CONTAINER_ID);
         p64(&mut b, 88, self.next_oid + 1);
         p64(&mut b, 96, self.xid + 1);
         for (at, v) in [(104, AREA), (108, AREA), (128, (nth + 2) % AREA), (132, (nth + 2) % AREA), (136, nth), (140, 2), (144, nth), (148, 1)] {
             p32(&mut b, at, v as u32);
         }
-        for (at, v) in [(112, 1), (120, 1 + AREA), (152, manager_oid), (160, map)] {
+        let keys = [(1264, 4), (1296, keys), (1304, 1)].into_iter().filter(|_| keys != 0);
+        for (at, v) in [(112, 1), (120, 1 + AREA), (152, manager_oid), (160, map)].into_iter().chain(keys) {
             p64(&mut b, at, v);
         }
         // One for every 512 MB, but tests need more of them in less space.
@@ -593,6 +633,12 @@ impl Container {
         self.object(0, Some(1), (0x1 | EPHEMERAL, 0), b);
         self.volumes = volumes;
     }
+}
+
+const CONTAINER_ID: crypt::Id = [0xC0; 16];
+
+pub fn volume_id(index: usize) -> crypt::Id {
+    [0xA0 + index as u8; 16]
 }
 
 fn put(r: &mut Records, id: u64, kind: u8, order: u64, key: &[u8], value: Vec<u8>) {

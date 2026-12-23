@@ -4,7 +4,7 @@
 use crate::dialog::{self, ABOUT, CHOICE, Dialog};
 use crate::protocol::{Entry, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
-use crate::{pipe, t, text};
+use crate::{password, pipe, t, text};
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
 use std::io;
@@ -80,6 +80,8 @@ struct App {
     message_about: Vec<String>,
     /// Volumes that have just appeared.
     announced: Vec<(Instant, String)>,
+    /// Volume the window for the password is about.
+    asking: Option<String>,
     /// Has to wait until the service has answered.
     waiting: Option<Call>,
     taskbar_created: u32,
@@ -219,6 +221,12 @@ fn announce(e: &Entry) {
             &t!("Files can be copied from this drive. Click here to open it.", "Dateien lassen sich von diesem Laufwerk kopieren. Hier klicken, um es zu öffnen."),
             false,
         ),
+        State::Encrypted => message(
+            about,
+            &text::name(e),
+            &t!("This drive is encrypted. Click here to enter the password.", "Dieses Laufwerk ist verschlüsselt. Hier klicken, um das Passwort einzugeben."),
+            false,
+        ),
         _ => message(about, &text::name(e), &text::explanation(e), !matches!(e.state, State::Ready(_))),
     }
 }
@@ -347,8 +355,10 @@ struct Answer {
     /// The volume as it was before.
     entry: Entry,
     reply: io::Result<Reply>,
-    /// Its state afterwards.
-    state: Option<State>,
+    /// The volume afterwards, if it is still there.
+    after: Option<Entry>,
+    /// The user was looking at the window for the password until now.
+    expected: bool,
 }
 
 /// Lets the service do something without blocking the symbol.
@@ -359,8 +369,8 @@ fn perform(request: Request, entry: Entry) {
             Ok(Reply::NeedsAdmin) => ask_as_admin(&request),
             r => r,
         };
-        let state = pipe::list(PIPE).ok().and_then(|s| s.entries.into_iter().find(|e| e.key == entry.key)).map(|e| e.state);
-        post(window, WM_ANSWER, Answer { request, entry, reply, state });
+        let after = pipe::list(PIPE).ok().and_then(|s| s.entries.into_iter().find(|e| e.key == entry.key));
+        post(window, WM_ANSWER, Answer { request, entry, reply, after, expected: false });
     });
 }
 
@@ -386,6 +396,27 @@ fn ask_as_admin(request: &Request) -> io::Result<Reply> {
 }
 
 fn on_answer(a: Answer) {
+    if let Request::Unlock { .. } = a.request {
+        if app(|x| x.asking.as_ref() == Some(&a.entry.key)) {
+            if let Ok(Reply::WrongPassword) = a.reply {
+                return password::rejected();
+            }
+            // That window has to be gone before another one can appear.
+            password::finished();
+            let window = app(|x| {
+                x.asking = None;
+                x.window
+            });
+            return post(window as usize, WM_ANSWER, Answer { expected: true, ..a });
+        }
+        if let (Ok(Reply::Done), Some(now)) = (&a.reply, &a.after) {
+            return match now.state {
+                State::Ready(_) if a.expected => run_action(Action::Open, now),
+                State::Ready(_) => announce(now),
+                _ => show_entry(now),
+            };
+        }
+    }
     let name = text::name(&a.entry);
     let label = text::name(&Entry { letter: None, ..a.entry.clone() });
     let failure = |headline: String, text: String| {
@@ -414,7 +445,8 @@ fn on_answer(a: Answer) {
             false,
         ),
         (Request::Write { on: true, .. }, Ok(Reply::Done)) => {
-            let now = Entry { state: a.state.unwrap_or(State::Ejected), write: true, ..a.entry.clone() };
+            let state = a.after.as_ref().map_or(State::Ejected, |e| e.state);
+            let now = Entry { state, write: true, ..a.entry.clone() };
             match now.state {
                 State::Ready(None) => message(
                     std::slice::from_ref(&now),
@@ -425,6 +457,12 @@ fn on_answer(a: Answer) {
                 // An administrator was asked, but said no in the end.
                 State::Ready(Some(ReadOnly::Requested)) if !now.locked => {}
                 _ => show_entry(&now),
+            }
+        }
+        // Encrypted volumes are locked again after ejecting.
+        (Request::Open { .. }, Ok(Reply::Done)) => {
+            if let Some(now) = a.after.filter(|e| e.state == State::Encrypted) {
+                ask_password(&now);
             }
         }
         (request, Ok(Reply::InUse(n))) => {
@@ -472,6 +510,7 @@ enum Action {
     Eject,
     OpenAgain,
     Explain,
+    Unlock,
 }
 
 fn actions(e: &Entry) -> Vec<Action> {
@@ -480,6 +519,7 @@ fn actions(e: &Entry) -> Vec<Action> {
         State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
+        State::Encrypted => vec![Action::Unlock],
         State::Unsupported(_) | State::Failed(_) => vec![Action::Explain],
     }
 }
@@ -515,7 +555,17 @@ fn run_action(action: Action, e: &Entry) {
         Action::Eject => perform(Request::Eject { key, force: false }, e.clone()),
         Action::OpenAgain => perform(Request::Open { key }, e.clone()),
         Action::Explain => show_entry(e),
+        Action::Unlock => ask_password(e),
     }
+}
+
+fn ask_password(e: &Entry) {
+    app(|a| a.asking = Some(e.key.clone()));
+    let about = format!("{}, {}\n\n{}", text::size(e.size), text::state(e), text::explanation(e));
+    password::ask(&text::name(e), &about, &e.hint, &|password| {
+        perform(Request::Unlock { key: e.key.clone(), password }, e.clone());
+    });
+    app(|a| a.asking = None);
 }
 
 // ---- menu and windows ----
@@ -550,6 +600,7 @@ fn show_menu(x: i32, y: i32) {
                     Action::Eject => add(0, id, &t!("    Eject", "    Auswerfen")),
                     Action::OpenAgain => add(0, id, &t!("    Open again", "    Wieder öffnen")),
                     Action::Explain => add(0, id, &t!("    Why can it not be opened?", "    Warum lässt es sich nicht öffnen?")),
+                    Action::Unlock => add(0, id, &t!("    Enter password …", "    Passwort eingeben …")),
                 }
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -593,6 +644,9 @@ fn show_about() {
 
 /// Everything about one volume.
 fn show_entry(e: &Entry) {
+    if e.state == State::Encrypted {
+        return ask_password(e);
+    }
     let mut d = Dialog {
         headline: text::name(e),
         text: format!("{}, {}\n\n{}", text::size(e.size), text::state(e), text::explanation(e)),
@@ -794,6 +848,7 @@ pub fn run(call: Call) -> io::Result<()> {
             letters: GetLogicalDrives(),
             message_about: Vec::new(),
             announced: Vec::new(),
+            asking: None,
             waiting: Some(call),
             taskbar_created: created,
         }));

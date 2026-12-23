@@ -6,12 +6,13 @@
 use crate::disk::{self, Change, DiskInfo, Watch};
 use crate::drive::Drive;
 use crate::mountmgr;
-use crate::protocol::{Entry, Notice, Problem, Reply, Snapshot, State};
+use crate::protocol::{Entry, Notice, Password, Problem, Reply, Snapshot, State};
 use crate::settings::Settings;
 use crate::winfsp::Api;
 use hfsplus::Error;
 use hfsplus::any::FileSystem;
 use hfsplus::apfs::container::Container;
+use hfsplus::apfs::crypt::Key;
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::partition::{self, Content, Partition};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -194,6 +195,7 @@ fn choose(preferred: Option<char>, taken: u32, reserved: u32) -> Option<char> {
 enum Message {
     Eject { key: String, force: bool, reply: Sender<Reply> },
     Open { key: String, reply: Sender<Reply> },
+    Unlock { key: String, password: Password, reply: Sender<Reply> },
     Write { key: String, on: bool, force: bool, admin: bool, reply: Sender<Reply> },
     /// Windows wants to remove the disk, `true` lets it.
     MayLeave(Sender<bool>),
@@ -214,6 +216,8 @@ struct Slot {
     /// Name for the settings. Known once the volume was opened.
     id: Option<String>,
     drive: Option<Drive>,
+    /// For an encrypted volume, from the password to ejecting.
+    unlocked: Option<Key>,
     /// Windows asked for the disk, and gets it back if it stays.
     lent: bool,
 }
@@ -241,15 +245,17 @@ struct Shared {
     for_everyone: bool,
 }
 
-fn problem(e: &Error) -> Problem {
-    match e {
+/// The state of a volume that could not be opened.
+fn closed(e: &Error) -> State {
+    State::Failed(match e {
+        Error::Encrypted => return State::Encrypted,
         Error::Io(e) if e.kind() == io::ErrorKind::NotFound => Problem::Other,
         Error::Io(_) => Problem::Unreadable,
         Error::Corrupt(_) => Problem::Damaged,
         Error::Unsupported(_) => Problem::Unsupported,
-        Error::Encrypted => Problem::Encrypted,
+        Error::HalfEncrypted => Problem::HalfEncrypted,
         _ => Problem::Other,
-    }
+    })
 }
 
 /// Runs something that reads unknown contents. An unexpected error must not end the thread.
@@ -281,6 +287,9 @@ impl Worker {
                         Reply::Done
                     });
                     let _ = reply.send(r);
+                }
+                Ok(Message::Unlock { key, password, reply }) => {
+                    let _ = reply.send(self.unlock(&key, &password));
                 }
                 Ok(Message::Write { key, on, force, admin, reply }) => {
                     let _ = reply.send(self.set_write(&key, on, force, admin));
@@ -365,8 +374,9 @@ impl Worker {
                     locked: false,
                     write: false,
                     state: if part.content.is_readable() { State::Opening } else { State::Unsupported(part.content) },
+                    hint: String::new(),
                 };
-                self.slots.push(Slot { part: part.clone(), number, entry, id: None, drive: None, lent: false });
+                self.slots.push(Slot { part: part.clone(), number, entry, id: None, drive: None, unlocked: None, lent: false });
             }
         }
         self.publish();
@@ -377,14 +387,17 @@ impl Worker {
         }
     }
 
+    fn container(&self, part: &Partition) -> Result<Container, Error> {
+        Container::open(Arc::new(SubDevice::new(self.source.open(false)?, part.offset, part.len)))
+    }
+
     /// The volumes in a partition that are meant for the user, with their numbers and names.
     fn volumes(&self, part: &Partition) -> Vec<(Option<usize>, String)> {
         let unnamed = |number| (number, self.info.name.clone());
         if part.content != Content::Apfs {
             return vec![unnamed(None)];
         }
-        let open = || Container::open(Arc::new(SubDevice::new(self.source.open(false)?, part.offset, part.len)));
-        let Ok(container) = guarded(open) else {
+        let Ok(container) = guarded(|| self.container(part)) else {
             // Opening any volume leads to the same error, and then the user hears about it.
             return vec![unnamed(Some(0))];
         };
@@ -468,24 +481,38 @@ impl Worker {
                 s.drive = Some(drive);
                 state
             }
-            Err((p, message)) => {
+            Err((State::Encrypted, _)) => {
+                crate::log!("{} waits for its password", self.slots[i].entry.key);
+                State::Encrypted
+            }
+            Err((state, message)) => {
                 crate::log!("{} could not be opened: {message}", self.slots[i].entry.key);
-                State::Failed(p)
+                state
             }
         };
+        if state == State::Encrypted {
+            let s = &self.slots[i];
+            let hint = guarded(|| Ok(self.container(&s.part)?.password_hint(s.number.unwrap_or(0))));
+            self.slots[i].entry.hint = hint.unwrap_or_default();
+        }
         self.slots[i].entry.state = state;
     }
 
-    fn open_volume(&mut self, i: usize) -> Result<Drive, (Problem, String)> {
-        let failed = |e: Error| (problem(&e), e.to_string());
+    fn open_volume(&mut self, i: usize) -> Result<Drive, (State, String)> {
+        let failed = |e: Error| (closed(&e), e.to_string());
         let locked = self.source.is_write_protected();
         let (part, number) = (self.slots[i].part.clone(), self.slots[i].number);
+        let key = self.slots[i].unlocked.clone();
         let open = |write: bool| {
             guarded(|| {
                 let dev = self.source.open(write)?;
                 let sector = dev.sector_size();
                 let part = Arc::new(SubDevice::new(dev, part.offset, part.len));
-                Ok((FileSystem::open_volume(part, number, write)?, sector))
+                let fs = match number {
+                    None => FileSystem::open_volume(part, None, write),
+                    Some(n) => FileSystem::open_apfs(part, n, key.as_ref()),
+                };
+                Ok((fs?, sector))
             })
         };
         let (mut fs, mut sector) = open(false).map_err(failed)?;
@@ -501,14 +528,14 @@ impl Worker {
         s.entry.label = String::from_utf16_lossy(&label);
         (s.entry.write, s.entry.locked) = (write, locked);
         s.id = Some(id.clone());
-        let mut drive = Drive::new(fs, sector).map_err(|e| (Problem::Other, e.to_string()))?;
+        let mut drive = Drive::new(fs, sector).map_err(|e| (State::Failed(Problem::Other), e.to_string()))?;
         let mut refused = 0;
         // Without the mount manager, nothing is taken away from other drives.
         let reserved = if self.shared.for_everyone { mountmgr::reserved_letters() } else { 0 };
         loop {
             let letter = lock(&self.shared.letters).take(self.shared.settings.letter(&id), refused, reserved);
             let Some(letter) = letter else {
-                return Err((Problem::NoFreeLetter, "no free drive letter".into()));
+                return Err((State::Failed(Problem::NoFreeLetter), "no free drive letter".into()));
             };
             match drive.assign(letter, self.shared.for_everyone) {
                 Ok(()) => {
@@ -522,6 +549,35 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Opens an encrypted volume, and others in the same container that have the same password.
+    /// The password is not kept, only the keys it leads to.
+    fn unlock(&mut self, key: &str, password: &Password) -> Reply {
+        let Some(wanted) = self.slot(key) else { return Reply::Unknown };
+        let is_locked = |s: &Slot| s.entry.state == State::Encrypted;
+        if !is_locked(&self.slots[wanted]) {
+            return Reply::Done;
+        }
+        let part = self.slots[wanted].part.clone();
+        let others = (0..self.slots.len()).filter(|&i| i != wanted);
+        for i in std::iter::once(wanted).chain(others).collect::<Vec<_>>() {
+            let s = &self.slots[i];
+            let Some(number) = s.number.filter(|_| s.part == part && is_locked(s)) else { continue };
+            match guarded(|| self.container(&part)?.unlock(number, password.text())) {
+                Ok(key) => {
+                    self.slots[i].unlocked = Some(key);
+                    self.mount(i);
+                }
+                Err(_) if i != wanted => {}
+                Err(Error::WrongPassword) => return Reply::WrongPassword,
+                Err(e) => {
+                    crate::log!("{key} could not be unlocked: {e}");
+                    self.slots[i].entry.state = closed(&e);
+                }
+            }
+        }
+        Reply::Done
     }
 
     /// Finishes writing and gives up the drive letter.
@@ -564,6 +620,8 @@ impl Worker {
         let mut result = Ok(());
         for i in 0..self.slots.len() {
             result = result.and(self.unmount(i));
+            // Next time, the password is needed again.
+            self.slots[i].unlocked = None;
         }
         self.publish();
         if let Err(e) = result {
@@ -824,6 +882,10 @@ impl Manager {
 
     pub fn open(&self, key: &str) -> Reply {
         self.ask(key, |reply| Message::Open { key: key.into(), reply })
+    }
+
+    pub fn unlock(&self, key: &str, password: Password) -> Reply {
+        self.ask(key, |reply| Message::Unlock { key: key.into(), password, reply })
     }
 
     pub fn set_write(&self, key: &str, on: bool, force: bool, admin: bool) -> Reply {

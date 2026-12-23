@@ -3,11 +3,12 @@
 //! Nodes refer to the nodes below them by position, or by a number that has to be looked up in
 //! an object map. A map is a tree as well. For every object it knows where each version of it is.
 
-use super::blocks::{Block, Blocks, kind};
+use super::blocks::{Block, Blocks, MEMORY, Recent, kind, lock};
+use super::crypt::Cipher;
 use crate::bytes::*;
 use crate::error::{Error, Result};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const NODE_HEADER: usize = 56;
 /// The root ends with a description of the whole tree.
@@ -236,16 +237,19 @@ pub struct ObjectMap {
     tree: Tree,
     /// Later versions are not wanted.
     xid: u64,
+    /// For the nodes of an encrypted volume, and the ones that were decrypted lately.
+    cipher: Option<Arc<Cipher>>,
+    decrypted: Mutex<Recent<Block>>,
 }
 
 impl ObjectMap {
-    pub fn open(blocks: &Arc<Blocks>, no: u64, xid: u64) -> Result<ObjectMap> {
+    pub(super) fn open(blocks: &Arc<Blocks>, no: u64, xid: u64, cipher: Option<Arc<Cipher>>) -> Result<ObjectMap> {
         let map = blocks.at(no, kind::OBJECT_MAP)?;
         let tree = Tree::at(blocks, le64(&map, 48))?;
         if tree.sizes != (16, 16) || !tree.root.fixed {
             return Err(damaged("unknown kind of object map"));
         }
-        Ok(ObjectMap { blocks: blocks.clone(), tree, xid })
+        Ok(ObjectMap { blocks: blocks.clone(), tree, xid, cipher, decrypted: Mutex::new(Recent::new(MEMORY)) })
     }
 
     /// The newest version of an object.
@@ -259,12 +263,20 @@ impl ObjectMap {
         if flags & DELETED != 0 {
             return Err(Error::Corrupt(format!("object {oid} was deleted")));
         }
-        if flags & ENCRYPTED != 0 {
-            return Err(Error::Encrypted);
-        }
         if size != self.blocks.size() {
             return Err(Error::Corrupt(format!("object {oid} has an impossible size")));
         }
-        if flags & NO_HEADER != 0 { self.blocks.raw(no) } else { self.blocks.object(no, oid) }
+        let block = if flags & ENCRYPTED != 0 { self.decrypt(no)? } else { self.blocks.raw(no)? };
+        if flags & NO_HEADER != 0 { Ok(block) } else { Blocks::verified(block, no, oid) }
+    }
+
+    fn decrypt(&self, no: u64) -> Result<Block> {
+        let Some(cipher) = &self.cipher else { return Err(Error::Encrypted) };
+        if let Some(b) = lock(&self.decrypted).get(no) {
+            return Ok(b);
+        }
+        let b = self.blocks.decrypted(no, cipher)?;
+        lock(&self.decrypted).put(no, b.clone(), b.len());
+        Ok(b)
     }
 }

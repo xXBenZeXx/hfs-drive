@@ -6,7 +6,8 @@ mod support;
 
 use hfsdrive::disk::{Change, DiskInfo, Watch};
 use hfsdrive::manager::{Manager, Source};
-use hfsdrive::protocol::{Entry, Notice, Problem, Reply, Snapshot, State};
+use hfsdrive::pipe;
+use hfsdrive::protocol::{Entry, Notice, Password, Problem, Reply, Request, Snapshot, State};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::wide;
 use hfsplus::device::{BlockDevice, SubDevice};
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use support::crypt::Encryption;
 use support::*;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
@@ -266,7 +268,7 @@ fn apfs_with_several_volumes() {
     let mut container = apfs::Container::with(3000, vec![
         volume("Macintosh HD - Data", |v| v.role = apfs::DATA),
         volume("Preboot", |v| v.role = apfs::PREBOOT),
-        volume("Geheim", |v| v.encrypted = true),
+        volume("Geheim", |v| v.encryption = Some(Encryption::with(&["Passwort"]))),
         volume("Fotos", |_| {}),
     ]);
     let mut broken = vec![0u8; 65536];
@@ -282,7 +284,7 @@ fn apfs_with_several_volumes() {
     let ready = State::Ready(Some(ReadOnly::Apfs));
     assert_eq!(shown, [
         ("Macintosh HD - Data", ready, true),
-        ("Geheim", State::Failed(Problem::Encrypted), false),
+        ("Geheim", State::Encrypted, false),
         ("Fotos", ready, true),
         ("Fake Disk", State::Failed(Problem::Damaged), false),
     ]);
@@ -321,6 +323,118 @@ fn apfs_with_several_volumes() {
     assert_eq!((again[0].letter, again[2].letter), (data.letter, photos.letter));
     pc.manager.stop();
     assert!(disk.medium().snapshot() == with(&container), "nothing may be written");
+}
+
+fn password(text: &str) -> Password {
+    Password::new(text.into())
+}
+
+#[test]
+fn an_encrypted_volume() {
+    let mut secret = apfs::Volume::new("Geheim");
+    let mut encryption = Encryption::with(&["richtig", "auch richtig"]);
+    encryption.hint = "wie immer".into();
+    secret.encryption = Some(encryption);
+    secret.file("/a.txt", b"geheim");
+    let mut other = apfs::Volume::new("Offen");
+    other.file("/a.txt", b"offen");
+    let mut container = apfs::Container::with(1000, vec![secret, other]);
+    let disk = Fake::new(gpt(512, &[(APFS, &container.disk)]));
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let locked = pc.drives(1);
+    let e = &locked[0];
+    assert_eq!((e.label.as_str(), e.state, e.letter, e.hint.as_str()), ("Geheim", State::Encrypted, None, "wie immer"));
+    assert_eq!((locked[1].label.as_str(), locked[1].hint.as_str()), ("Offen", ""));
+
+    assert_eq!(pc.manager.unlock(&e.key, password("falsch")), Reply::WrongPassword);
+    assert_eq!(pc.manager.unlock("9.9", password("richtig")), Reply::Unknown);
+    assert_eq!(pc.manager.board().snapshot().entries, locked);
+    assert_eq!(pc.manager.unlock(&e.key, password("auch richtig")), Reply::Done);
+    let open = pc.drives(2).remove(0);
+    assert_eq!(open.state, State::Ready(Some(ReadOnly::Apfs)));
+    let file = root(&open).join("a.txt");
+    assert_eq!(fs::read(&file).unwrap(), b"geheim");
+    assert_eq!(code(fs::write(&file, b"x")), WRITE_PROTECT);
+    // Asking for something that is already open does no harm.
+    assert_eq!(pc.manager.unlock(&e.key, password("falsch")), Reply::Done);
+
+    // It stays open if it was used on a Mac while the computer was asleep, and if Windows wanted
+    // to remove the disk, but does not do it in the end.
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    container.volumes[0].file("/b.txt", b"neu");
+    container.commit();
+    disk.medium().replace(gpt(512, &[(APFS, &container.disk)]));
+    pc.manager.wake_up();
+    let new = file.with_file_name("b.txt");
+    pc.wait("the new file", |_| new.exists());
+    assert!(disk.windows_asks(Change::WantsToLeave));
+    pc.drives(0);
+    assert!(disk.windows_asks(Change::Stays));
+    pc.drives(2);
+    assert_eq!(fs::read(&file).unwrap(), b"geheim");
+
+    // After ejecting, the password is needed again.
+    assert_eq!(pc.manager.eject(&e.key, false), Reply::Done);
+    assert_eq!(pc.manager.open(&e.key), Reply::Done);
+    assert_eq!(pc.manager.board().snapshot().entries[0].state, State::Encrypted);
+    assert_eq!(pc.manager.unlock(&e.key, password("richtig")), Reply::Done);
+    let s = pc.manager.board().snapshot();
+    assert_eq!((s.entries[0].letter, s.entries[0].state), (open.letter, open.state));
+    pc.pull_out(&disk);
+    pc.wait("empty list", |s| s.entries.is_empty());
+    disk.medium().broken.store(false, Ordering::Relaxed);
+    pc.plug_in(&disk);
+    assert_eq!(pc.drives(1)[0].state, State::Encrypted);
+    pc.manager.stop();
+    assert!(disk.medium().snapshot() == gpt(512, &[(APFS, &container.disk)]), "nothing may be written");
+}
+
+/// The startup disk of a Mac can have two volumes with the same passwords.
+#[test]
+fn encrypted_volumes_that_belong_together() {
+    let volume = |name: &str, passwords: &[&str]| {
+        let mut v = apfs::Volume::new(name);
+        v.encryption = Some(Encryption::with(passwords));
+        v
+    };
+    let volumes = vec![volume("Fremd", &["c"]), volume("System", &["a", "b"]), volume("Daten", &["b", "a"])];
+    let one = apfs::Container::with(1000, volumes).disk;
+    let other = apfs::Container::with(300, vec![volume("Anderer Container", &["a"])]).disk;
+    let pc = Computer::new();
+    pc.plug_in(&Fake::new(gpt(512, &[(APFS, &one), (APFS, &other)])));
+    let s = pc.wait("all volumes", |s| s.entries.len() == 4 && s.entries.iter().all(|e| e.state == State::Encrypted));
+    assert_eq!(pc.manager.unlock(&s.entries[2].key, password("c")), Reply::WrongPassword);
+    assert!(pc.manager.board().snapshot().entries.iter().all(|e| e.state == State::Encrypted));
+    assert_eq!(pc.manager.unlock(&s.entries[2].key, password("a")), Reply::Done);
+    let open: Vec<_> = pc.manager.board().snapshot().entries.iter().map(|e| e.letter.is_some()).collect();
+    assert_eq!(open, [false, true, true, false]);
+}
+
+/// The whole way, as the programs of the user go it.
+#[test]
+fn a_password_through_the_pipe() {
+    let mut v = apfs::Volume::new("Geheim");
+    v.encryption = Some(Encryption::with(&["Grüße\tan \"alle\"!"]));
+    let pc = Computer::new();
+    pc.plug_in(&Fake::new(apfs::Container::with(300, vec![v]).disk));
+    pc.wait("the volume", |s| s.entries.len() == 1 && s.entries[0].state == State::Encrypted);
+    let name = format!("\\\\.\\pipe\\HfsDriveTest{}", std::process::id());
+    std::thread::spawn({
+        let (manager, name) = (pc.manager.clone(), name.clone());
+        move || pipe::serve(manager, &name)
+    });
+    let start = Instant::now();
+    let e = loop {
+        match pipe::list(&name) {
+            Ok(s) => break s.entries[0].clone(),
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(5), "{e}"),
+        }
+    };
+    let ask = |text: &str| pipe::ask(&name, &Request::Unlock { key: e.key.clone(), password: password(text) }).unwrap();
+    assert_eq!(ask(&"日".repeat(255)), Reply::WrongPassword);
+    assert_eq!(ask("Grüße\tan \"alle\"!"), Reply::Done);
+    assert_eq!(pipe::list(&name).unwrap().entries[0].state, State::Ready(Some(ReadOnly::Apfs)));
 }
 
 /// Windows gives a new volume a letter, and this program must neither take it away nor write to

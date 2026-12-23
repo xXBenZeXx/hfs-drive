@@ -7,14 +7,16 @@ mod support;
 use hfsdrive::drive::Drive;
 use hfsdrive::win::{self, wide};
 use hfsplus::any::FileSystem;
+use hfsplus::apfs::container::Container;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use support::crypt::Encryption;
 use support::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -28,14 +30,19 @@ struct Test {
 
 impl Test {
     fn new(data: Vec<u8>, write: bool) -> Test {
-        Test::with(data, None, write)
-    }
-    /// `number` is the one of an APFS volume.
-    fn with(data: Vec<u8>, number: Option<usize>, write: bool) -> Test {
         let dev = MemDevice::new(data);
-        let fs = FileSystem::open_volume(dev.clone(), number, write).unwrap();
+        Test::with(dev.clone(), FileSystem::open_volume(dev, None, write).unwrap())
+    }
+    fn apfs(data: Vec<u8>, number: usize, password: Option<&str>) -> Test {
+        let dev = MemDevice::new(data);
+        let key = password.map(|p| Container::open(dev.clone()).unwrap().unlock(number, p).unwrap());
+        Test::with(dev.clone(), FileSystem::open_apfs(dev, number, key.as_ref()).unwrap())
+    }
+    fn with(dev: Arc<MemDevice>, fs: FileSystem) -> Test {
         let mut drive = Drive::new(fs, 512).expect("WinFsp has to be installed");
-        // Another test may take a free letter at the same moment, then the next one is tried.
+        // Two tests must not choose the same free letter at the same moment.
+        static CHOOSING: Mutex<()> = Mutex::new(());
+        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         let taken = unsafe { GetLogicalDrives() };
         let letter = ('D'..='Z')
             .rev()
@@ -413,8 +420,18 @@ fn a_read_only_drive_refuses_changes() {
 
 #[test]
 fn an_apfs_volume() {
+    check_apfs(None);
+}
+
+#[test]
+fn an_encrypted_apfs_volume() {
+    check_apfs(Some("Paßwort"));
+}
+
+fn check_apfs(password: Option<&str>) {
     let photo = Rng(5).bytes(3_000_001);
     let mut v = apfs::Volume::new("Meine Daten");
+    v.encryption = password.map(|p| Encryption::with(&[p]));
     v.folder("/Bilder");
     v.folder("/Bilder/Sommer 2024");
     let date = 1_234_567_890_000_000_000;
@@ -429,7 +446,7 @@ fn an_apfs_volume() {
         v.file(&format!("/Bilder/{i}.txt"), format!("{i}").as_bytes());
     }
     let before = apfs::Container::with(3000, vec![apfs::Volume::new("andere"), v]).disk;
-    let mut t = Test::with(before.clone(), Some(1), false);
+    let mut t = Test::apfs(before.clone(), 1, password);
     let (mut label, mut system, mut longest, mut flags) = ([0u16; 64], [0u16; 64], 0, 0);
     let (name, format) = (label.as_mut_ptr(), system.as_mut_ptr());
     let root = wide(&t.root);
@@ -456,7 +473,7 @@ fn an_apfs_volume() {
     assert_eq!(code(fs::read(t.p("Wolke"))), ERROR_FILE_OFFLINE);
 
     // The reason why people use this.
-    let copy = std::env::temp_dir().join(format!("hfs-drive-{}.jpg", std::process::id()));
+    let copy = std::env::temp_dir().join(format!("hfs-drive-{}-{}.jpg", std::process::id(), password.is_some()));
     fs::copy(t.p("Bilder\\Sommer 2024\\Café.jpg"), &copy).unwrap();
     let (same, modified) = (fs::read(&copy).unwrap() == photo, fs::metadata(&copy).unwrap().modified().unwrap());
     fs::remove_file(&copy).unwrap();

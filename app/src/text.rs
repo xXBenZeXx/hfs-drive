@@ -55,6 +55,7 @@ pub fn state(e: &Entry) -> String {
         State::Ready(None) => t!("Reading and writing", "Lesen und Schreiben"),
         State::Ready(Some(_)) => t!("Read-only", "Nur Lesen"),
         State::Opening => t!("Is being opened", "Wird geöffnet"),
+        State::Encrypted => t!("Encrypted", "Verschlüsselt"),
         State::Ejected => t!("Ejected", "Ausgeworfen"),
         State::Unsupported(_) | State::Failed(_) => t!("Cannot be opened", "Lässt sich nicht öffnen"),
     }
@@ -118,11 +119,15 @@ pub fn explanation(e: &Entry) -> String {
             ),
         },
         State::Opening => t!("This can take a moment.", "Das kann einen Moment dauern."),
+        State::Encrypted => t!(
+            "Enter the password to open this drive. The recovery key works as well.",
+            "Zum Öffnen das Passwort eingeben. Der Wiederherstellungsschlüssel geht auch.",
+        ),
         State::Ejected => t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden."),
         State::Unsupported(c) => match c {
             Content::CoreStorage => t!(
-                "This drive is encrypted with FileVault or belongs to a Fusion Drive. HFS Drive cannot open it.",
-                "Dieses Laufwerk ist mit FileVault verschlüsselt oder gehört zu einem Fusion Drive. HFS Drive kann es nicht öffnen.",
+                "This drive was encrypted the way Macs did it before APFS, or it belongs to a Fusion Drive. HFS Drive cannot open it.",
+                "Dieses Laufwerk ist so verschlüsselt, wie Macs es vor APFS gemacht haben, oder es gehört zu einem Fusion Drive. HFS Drive kann es nicht öffnen.",
             ),
             Content::AppleRaid => t!(
                 "This drive belongs to a RAID that was set up on a Mac. HFS Drive cannot open it.",
@@ -141,9 +146,9 @@ pub fn explanation(e: &Entry) -> String {
                 "The drive does not respond correctly. Try another cable or another USB port. If that does not help, the drive may be failing.",
                 "Das Laufwerk antwortet nicht richtig. Ein anderes Kabel oder einen anderen USB-Anschluss versuchen. Hilft das nicht, ist das Laufwerk vielleicht defekt.",
             ),
-            Problem::Encrypted => t!(
-                "This drive is encrypted and can only be read with a password. HFS Drive cannot open it.",
-                "Dieses Laufwerk ist verschlüsselt und lässt sich nur mit einem Passwort lesen. HFS Drive kann es nicht öffnen.",
+            Problem::HalfEncrypted => t!(
+                "A Mac has not finished encrypting or decrypting this drive. Connect it to the Mac and wait until it is done.",
+                "Ein Mac ist mit dem Verschlüsseln oder Entschlüsseln dieses Laufwerks noch nicht fertig. Das Laufwerk an den Mac anschließen und warten, bis er fertig ist.",
             ),
             Problem::Unsupported => t!(
                 "The drive uses a variant of Mac OS Extended or APFS that HFS Drive does not know, or it belongs to a Fusion Drive.",

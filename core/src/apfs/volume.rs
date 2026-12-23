@@ -2,6 +2,7 @@
 
 use super::blocks::Blocks;
 use super::container::{Container, Header, date};
+use super::crypt::{Cipher, Key, UNIT};
 use super::tree::{ObjectMap, Tree};
 use crate::bytes::*;
 use crate::decmpfs::{self, Compressed, Fork};
@@ -160,6 +161,8 @@ struct Extent {
     len: u64,
     /// First block on the disk, 0 for a part that was never written.
     block: u64,
+    /// The block it was encrypted for. It can have been moved since.
+    encrypted_at: u64,
 }
 
 /// Where the contents of a file or a large attribute are.
@@ -167,6 +170,7 @@ pub struct Stream {
     blocks: Arc<Blocks>,
     pub size: u64,
     extents: Vec<Extent>,
+    cipher: Option<Arc<Cipher>>,
 }
 
 impl Stream {
@@ -180,10 +184,29 @@ impl Stream {
             if e.block == 0 {
                 part.fill(0);
             } else {
-                self.blocks.device().read_at(e.block * u64::from(self.blocks.size()) + (off - e.at), part)?;
+                self.read_extent(e, off - e.at, part)?;
             }
             off += n as u64;
             buf = rest;
+        }
+        Ok(())
+    }
+
+    fn read_extent(&self, e: &Extent, at: u64, part: &mut [u8]) -> Result<()> {
+        let (size, unit) = (u64::from(self.blocks.size()), UNIT as u64);
+        let place = e.block * size;
+        let Some(cipher) = &self.cipher else { return Ok(self.blocks.device().read_at(place + at, part)?) };
+        // Only whole units can be decrypted.
+        let (from, to) = (at / unit * unit, (at + part.len() as u64).next_multiple_of(unit));
+        let first = e.encrypted_at.wrapping_mul(size / unit).wrapping_add(from / unit);
+        if to - from == part.len() as u64 {
+            self.blocks.device().read_at(place + at, part)?;
+            cipher.decrypt(first, part);
+        } else {
+            let mut whole = vec![0; (to - from) as usize];
+            self.blocks.device().read_at(place + from, &mut whole)?;
+            cipher.decrypt(first, &mut whole);
+            part.copy_from_slice(&whole[(at - from) as usize..][..part.len()]);
         }
         Ok(())
     }
@@ -224,24 +247,35 @@ pub struct Volume {
     tree: Tree,
     /// Sealed volumes keep the places of all contents in a separate tree.
     extents: Option<Tree>,
+    cipher: Option<Arc<Cipher>>,
     pub root: u64,
 }
 
 impl Volume {
-    pub fn open(container: &Container, index: usize) -> Result<Volume> {
-        Volume::new(container, container.volume(index)?)
+    /// The key is only needed for encrypted volumes, see [`Container::unlock`].
+    pub fn open(container: &Container, index: usize, key: Option<&Key>) -> Result<Volume> {
+        Volume::new(container, container.volume(index)?, key)
     }
 
-    pub(super) fn new(container: &Container, head: Header) -> Result<Volume> {
-        if head.is_encrypted() {
-            return Err(Error::Encrypted);
-        }
+    pub(super) fn new(container: &Container, head: Header, key: Option<&Key>) -> Result<Volume> {
         let features = le64(&head.0, 56);
         if features & !KNOWN != 0 {
             return Err(Error::Unsupported(format!("volume with unknown features ({features:#x})")));
         }
+        if head.is_half_encrypted() {
+            return Err(Error::HalfEncrypted);
+        }
+        if head.is_encrypted() && (!head.has_one_key() || features & SEALED != 0) {
+            return Err(Error::Unsupported("unknown kind of encryption".into()));
+        }
+        let key = key.filter(|k| head.is_encrypted() && k.is_for(&head.uuid()));
+        let cipher = key.map(|k| Arc::new(Cipher::new(k)));
         let blocks = &container.blocks;
-        let map = Arc::new(ObjectMap::open(blocks, le64(&head.0, 128), container.xid())?);
+        let map = Arc::new(ObjectMap::open(blocks, le64(&head.0, 128), container.xid(), cipher.clone())?);
+        if head.is_encrypted() && cipher.is_none() {
+            // Up to here, everything can be checked without a key.
+            return Err(Error::Encrypted);
+        }
         let tree = |oid: u64, kind: u32| {
             if kind & PHYSICAL != 0 { Tree::at(blocks, oid) } else { Tree::open(blocks, map.load(oid)?, Some((&map, oid))) }
         };
@@ -250,7 +284,7 @@ impl Volume {
             _ => Some(tree(le64(&head.0, 1032), le32(&head.0, 1040))?),
         };
         let tree = tree(le64(&head.0, 136), le32(&head.0, 116))?;
-        let mut v = Volume { blocks: blocks.clone(), head, tree, extents, root: ROOT };
+        let mut v = Volume { blocks: blocks.clone(), head, tree, extents, cipher, root: ROOT };
         if let Err(Error::NotFound) = v.inode(ROOT) {
             v.root |= SYSTEM_NUMBERS;
             v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
@@ -342,7 +376,9 @@ impl Volume {
             if at < before || at.checked_add(len).is_none() || len % bytes != 0 || !exists {
                 return Err(damaged("impossible place of contents"));
             }
-            extents.push(Extent { at, len, block });
+            // Without encryption, this does not matter.
+            let encrypted_at = if v.len() < 24 { block } else { le64(v, 16) };
+            extents.push(Extent { at, len, block, encrypted_at });
             Ok(())
         };
         if size == 0 {
@@ -357,7 +393,7 @@ impl Volume {
                 if k.len() < 16 { Err(damaged("impossible place of contents")) } else { add(le64(k, 8), v) }
             })?;
         }
-        Ok(Stream { blocks: self.blocks.clone(), size, extents })
+        Ok(Stream { blocks: self.blocks.clone(), size, extents, cipher: self.cipher.clone() })
     }
 
     pub fn contents(&self, inode: &Inode) -> Result<Stream> {

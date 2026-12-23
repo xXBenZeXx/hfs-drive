@@ -1,5 +1,6 @@
 //! One face for both formats, so that a drive does not have to care which one it shows.
 
+use crate::apfs::crypt::Key;
 use crate::apfs::files as apfs;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
@@ -57,10 +58,16 @@ impl FileSystem {
     /// Opens the volume in a partition. APFS can have several, so `number` tells which one, see
     /// [`Container::volumes`](crate::apfs::container::Container::volumes). It is `None` for HFS+.
     pub fn open_volume(dev: Arc<dyn BlockDevice>, number: Option<usize>, write: bool) -> Result<FileSystem> {
-        Ok(match number {
-            None => FileSystem::Hfs(fs::FileSystem::new(Volume::open(dev, write)?)),
-            Some(n) => FileSystem::Apfs(apfs::FileSystem::open_volume(dev.clone(), n)?, dev),
-        })
+        match number {
+            None => Ok(FileSystem::Hfs(fs::FileSystem::new(Volume::open(dev, write)?))),
+            Some(n) => FileSystem::open_apfs(dev, n, None),
+        }
+    }
+
+    /// Opens an APFS volume, with the key if it is encrypted, see
+    /// [`Container::unlock`](crate::apfs::container::Container::unlock).
+    pub fn open_apfs(dev: Arc<dyn BlockDevice>, number: usize, key: Option<&Key>) -> Result<FileSystem> {
+        Ok(FileSystem::Apfs(apfs::FileSystem::open_volume(dev.clone(), number, key)?, dev))
     }
 
     /// Everything that writes ends here for APFS.

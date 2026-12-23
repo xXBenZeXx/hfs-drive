@@ -13,10 +13,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use support::apfs::{self, *};
+use support::crypt::{self, Encryption};
 use support::*;
 
 fn open(disk: Vec<u8>, number: usize) -> hfsplus::Result<FileSystem> {
     FileSystem::open_volume(MemDevice::new(disk), Some(number), false)
+}
+
+fn open_with(disk: &[u8], number: usize, password: &str) -> hfsplus::Result<FileSystem> {
+    let dev = MemDevice::new(disk.to_vec());
+    let key = Container::open(dev.clone())?.unlock(number, password)?;
+    FileSystem::open_apfs(dev, number, Some(&key))
 }
 
 /// Opens a container with a single volume.
@@ -258,7 +265,7 @@ fn many_volumes() -> apfs::Container {
         }),
         volume("Preboot", |v| v.role = PREBOOT),
         volume("Macintosh HD - Data", |v| v.role = DATA),
-        volume("Geheim", |v| v.encrypted = true),
+        volume("Geheim", |v| v.encryption = Some(Encryption::with(&["Passwort"]))),
         volume("Groß und klein", |v| v.features = HASHED),
         volume("Alt", |v| v.features = 0),
         volume("Begrenzt", |v| v.quota = 100),
@@ -436,6 +443,194 @@ fn containers_this_program_cannot_read() {
     for nothing in [vec![], vec![0; 10], vec![0; 4096], vec![0xFF; 100_000]] {
         assert!(Container::open(MemDevice::new(nothing)).is_err());
     }
+}
+
+/// A volume in which everything has to be decrypted that can be stored in different ways.
+fn secret_volume(name: &str, encryption: Encryption) -> Volume {
+    let big = Rng(1).bytes(300_001);
+    let mut v = Volume::new(name);
+    v.encryption = Some(encryption);
+    v.folder("/Ordner");
+    for i in 0..800 {
+        v.file(&format!("/Ordner/{i}"), format!("Inhalt {i}").as_bytes());
+    }
+    v.file("/groß", &big);
+    v.file("/leer", b"");
+    v.file("/Lücke", b"").parts =
+        vec![Part::Hole(4096), Part::Data(big[..8192].to_vec()), Part::Hole(1 << 20), Part::Data(b"Ende".to_vec())];
+    v.copy("/Kopie", "/groß");
+    v.link("/Verweis", "Ordner/7");
+    v.compressed("/klein", 3, &[5; 3000]);
+    v.compressed("/komprimiert", 4, &big[..200_000]);
+    v
+}
+
+fn check_secret_volume(fs: &FileSystem) {
+    let big = Rng(1).bytes(300_001);
+    assert_eq!(names(fs, "\\Ordner").len(), 800);
+    for i in (0..800).step_by(9) {
+        has(fs, &format!("\\Ordner\\{i}"), format!("Inhalt {i}").as_bytes());
+    }
+    has(fs, "\\groß", &big);
+    has(fs, "\\Kopie", &big);
+    has(fs, "\\leer", b"");
+    has(fs, "\\Lücke", &[&vec![0; 4096], &big[..8192], &vec![0; 1 << 20], b"Ende"].concat());
+    has(fs, "\\Verweis", b"Inhalt 7");
+    has(fs, "\\klein", &[5; 3000]);
+    has(fs, "\\komprimiert", &big[..200_000]);
+    // Any part of a file, although only whole units can be decrypted.
+    let (h, _) = fs.open(&w("\\groß")).unwrap();
+    let mut rng = Rng(3);
+    for _ in 0..500 {
+        let (at, len) = (rng.below(big.len()), [1, 16, 511, 512, 513, 4096, 9000][rng.below(7)]);
+        let at = if rng.below(2) == 0 { at } else { at / 512 * 512 };
+        let mut buf = vec![0; len];
+        let n = fs.read(&h, at as u64, &mut buf).unwrap();
+        assert!(n == len.min(big.len() - at) && buf[..n] == big[at..][..n], "{len} bytes at {at}");
+    }
+}
+
+#[test]
+fn encrypted_volumes() {
+    let recovery = "ABCD-EFGH-1JKL-MNOP-QRST-UVWX";
+    let mut first = Encryption::with(&["Paßwort 1", "zweiter Benutzer", recovery]);
+    first.hint = "wie immer".into();
+    let mut old = Encryption::with(&["kurz"]);
+    old.short = true;
+    let mut open_volume = Volume::new("Offen");
+    open_volume.file("/a", b"a");
+    let volumes = vec![secret_volume("Erstes", first), open_volume, secret_volume("Altes", old)];
+    let disk = apfs::Container::with(6000, volumes).disk;
+
+    let first = ["Paßwort 1", "zweiter Benutzer", recovery, "ABCDEFGH1JKLMNOPQRSTUVWX", "abcd efgh 1jkl-mnop qrst uvwx"];
+    for (number, name, passwords) in [(0, "Erstes", &first[..]), (2, "Altes", &["kurz"])] {
+        for p in passwords {
+            let fs = open_with(&disk, number, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(s(&fs.volume_info().unwrap().label), name);
+            assert_eq!(fs.read_only(), Some(ReadOnly::Apfs));
+        }
+        check_secret_volume(&open_with(&disk, number, passwords[0]).unwrap());
+        assert!(matches!(open(disk.clone(), number), Err(Error::Encrypted)));
+        for p in ["", "paßwort 1", "Paßwort 1 ", "Passwort 1", "KURZ"] {
+            assert!(matches!(open_with(&disk, number, p), Err(Error::WrongPassword)), "{p}");
+        }
+    }
+    let c = Container::open(MemDevice::new(disk.clone())).unwrap();
+    assert_eq!((c.password_hint(0).as_str(), c.password_hint(1).as_str(), c.password_hint(2).as_str()), ("wie immer", "", ""));
+
+    // A key only opens the volume it was made for, and is not needed for one without encryption.
+    let key = c.unlock(0, "Paßwort 1").unwrap();
+    let with_key = |n| FileSystem::open_apfs(MemDevice::new(disk.clone()), n, Some(&key));
+    assert!(matches!(with_key(2), Err(Error::Encrypted)));
+    has(&with_key(1).unwrap(), "\\a", b"a");
+}
+
+#[test]
+fn a_power_failure_with_an_encrypted_volume() {
+    let mut v = Volume::new("vorher");
+    v.encryption = Some(Encryption::with(&["a"]));
+    v.file("/a", b"a");
+    let mut c = apfs::Container::with(300, vec![v]);
+    let start = c.next;
+    c.volumes[0].name = "nachher".into();
+    c.volumes[0].file("/b", b"b");
+    c.commit();
+    let mut older = 0;
+    for no in start as usize..c.next as usize {
+        let block = &c.disk[no * BLOCK..][..BLOCK];
+        // Without the password, only blocks that are not encrypted can be checked.
+        if block[..8] == checksum(block).to_le_bytes() {
+            let mut disk = c.disk.clone();
+            disk[no * BLOCK + 100] ^= 1;
+            let fs = open_with(&disk, 0, "a").unwrap();
+            assert_eq!(s(&fs.volume_info().unwrap().label), "vorher", "block {no}");
+            has(&fs, "\\a", b"a");
+            older += 1;
+        }
+    }
+    assert_eq!(older, 5, "map and its tree, volume, map of the container and its tree");
+    has(&open_with(&c.disk, 0, "a").unwrap(), "\\b", b"b");
+}
+
+#[test]
+fn passwords_with_accents() {
+    // On the left as a keyboard in Windows writes it.
+    for (typed, stored) in [("Schlüssel é", "Schlu\u{308}ssel e\u{301}"), ("Schlu\u{308}ssel", "Schlüssel"), ("한글", "한글")] {
+        let mut v = Volume::new("Umlaute");
+        v.file("/a", b"a");
+        v.encryption = Some(Encryption::with(&[stored]));
+        let disk = apfs::Container::with(300, vec![v]).disk;
+        has(&open_with(&disk, 0, typed).unwrap(), "\\a", b"a");
+    }
+}
+
+/// Finds a block of the container by the first bytes behind its header.
+fn superblock(disk: &mut [u8], magic: &[u8; 4], change: impl Fn(&mut [u8])) {
+    for b in disk.chunks_exact_mut(BLOCK).filter(|b| b[32..36] == *magic) {
+        change(b);
+        seal(b);
+    }
+}
+
+#[test]
+fn encrypted_volumes_that_cannot_be_opened() {
+    let mut e = Encryption::with(&["a"]);
+    e.hint = "Hinweis".into();
+    let mut v = Volume::new("Geheim");
+    v.encryption = Some(e);
+    v.file("/a", b"a");
+    let good = apfs::Container::with(300, vec![v]);
+    let with = |magic, change: fn(&mut [u8])| {
+        let mut disk = good.disk.clone();
+        superblock(&mut disk, magic, change);
+        open_with(&disk, 0, "a").map(|_| ())
+    };
+    assert!(with(b"APSB", |_| {}).is_ok());
+    // A Mac has started to change the encryption, so half of the contents have another key or none.
+    assert!(matches!(with(b"APSB", |b| b[976] = 1), Err(Error::HalfEncrypted)));
+    assert!(matches!(with(b"APSB", |b| (b[264], b[976]) = (1, 1)), Err(Error::HalfEncrypted)));
+    assert!(matches!(with(b"APSB", |b| b[264] = 0), Err(Error::Unsupported(_))), "a key for every file");
+    assert!(matches!(with(b"NXSB", |b| b[1296..1312].fill(0)), Err(Error::Unsupported(_))), "keys in a chip");
+    assert!(matches!(with(b"NXSB", |b| b[1304..1312].fill(0xFF)), Err(Error::Unsupported(_))), "impossible size");
+    assert!(matches!(with(b"NXSB", |b| b[1296] ^= 1), Err(Error::Corrupt(_))), "no keybag there");
+    assert!(matches!(with(b"NXSB", |b| b[1303] = 1), Err(Error::Corrupt(_))), "outside of the disk");
+
+    // Other contents for the record of the user, written down like a Mac would do it.
+    let id = apfs::volume_id(0);
+    let (volume_key, users) = Encryption::with(&["a"]).records(&id);
+    let with_record = |record: Vec<u8>| {
+        let mut c = apfs::Container::with(300, vec![]);
+        (c.disk, c.next) = (good.disk.clone(), good.next);
+        let users = c.keybag(&id, crypt::FOR_VOLUME, &[(id, 3, record), (id, 4, b"x".to_vec())]);
+        let place = [users, 1].map(u64::to_le_bytes).concat();
+        let keys = c.keybag(&[0xC0; 16], crypt::FOR_CONTAINER, &[(id, 3, place), (id, 2, volume_key.clone())]);
+        superblock(&mut c.disk, b"NXSB", |b| b[1296..1304].copy_from_slice(&keys.to_le_bytes()));
+        c.disk
+    };
+    let record = &users[0].2;
+    assert!(open_with(&with_record(record.clone()), 0, "a").is_ok());
+    let mut rng = Rng(5);
+    for _ in 0..300 {
+        let mut r = record.clone();
+        for _ in 0..1 + rng.below(4) {
+            // Everything except the number of rounds, that would only take long.
+            let at = rng.below(r.len() - 30);
+            r[at] = rng.next() as u8;
+        }
+        if rng.below(4) == 0 {
+            r.truncate(rng.below(r.len()));
+        }
+        let disk = with_record(r);
+        assert!(open_with(&disk, 0, "b").is_err());
+        assert_eq!(Container::open(MemDevice::new(disk)).unwrap().password_hint(0), "x");
+    }
+    // So many rounds would keep the computer busy for a long time.
+    let mut slow = record.clone();
+    let rounds = slow.windows(6).position(|w| w == [0x84, 4, 0, 0, 3, 0xE8]).unwrap();
+    slow[rounds + 2] = 0x40;
+    let start = Instant::now();
+    assert!(matches!(open_with(&with_record(slow), 0, "a"), Err(Error::WrongPassword)));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 /// Whatever is on a disk, reading it must end, and it must end without a crash.

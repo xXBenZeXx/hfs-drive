@@ -28,7 +28,7 @@ pub struct Dialog {
 }
 
 /// The dialog that is open at the moment. There is never more than one.
-static OPEN: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Puts the open dialog in front of everything else.
 pub fn is_open() -> bool {

@@ -8,6 +8,7 @@ pub mod drive;
 pub mod log;
 pub mod manager;
 pub mod mountmgr;
+pub mod password;
 pub mod pipe;
 pub mod protocol;
 pub mod service;

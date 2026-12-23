@@ -2,17 +2,19 @@
 
 use hfsdrive::drive::Drive;
 use hfsdrive::manager::{Image, Manager};
-use hfsdrive::protocol::{Entry, PIPE, Reply, Request};
+use hfsdrive::protocol::{Entry, PIPE, Password, Reply, Request};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
 use hfsdrive::{log, pipe, service, t, text};
 use hfsplus::any::FileSystem;
 use hfsplus::apfs::container::{Container, Header};
+use hfsplus::apfs::crypt::Key;
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::partition::{self, Content};
 use std::path::Path;
 use std::ptr::null;
 use std::sync::Arc;
+use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::*;
 
@@ -23,12 +25,14 @@ fn usage() -> String {
         "hfsdrive list                    shows all Mac drives
 hfsdrive eject E:                ejects a drive
 hfsdrive write E: on             allows writing to a drive (or: off)
+hfsdrive unlock NAME             asks for the password of an encrypted drive
 hfsdrive mount IMAGE E: [--write]
                                  opens a disk image until it is ejected
 Add --force to go on although files are open.",
         "hfsdrive list                    zeigt alle Mac-Laufwerke
 hfsdrive eject E:                wirft ein Laufwerk aus
 hfsdrive write E: on             erlaubt Schreiben auf ein Laufwerk (oder: off)
+hfsdrive unlock NAME             fragt nach dem Passwort eines verschlüsselten Laufwerks
 hfsdrive mount ABBILD E: [--write]
                                  öffnet ein Datenträgerabbild, bis es ausgeworfen wird
 Mit --force geht es auch weiter, wenn noch Dateien geöffnet sind.",
@@ -53,6 +57,43 @@ fn first_volume(part: Arc<dyn BlockDevice>) -> Result<Option<usize>, Failure> {
     Ok(volumes.iter().find(|v| for_user(v)).map(|v| v.0))
 }
 
+/// Reads a password without showing it. It can also come from another program.
+fn read_password() -> Result<Password, Failure> {
+    let mut line = String::with_capacity(1024);
+    unsafe {
+        let (input, mut mode) = (GetStdHandle(STD_INPUT_HANDLE), 0);
+        let is_console = GetConsoleMode(input, &mut mode) != 0;
+        if is_console {
+            eprint!("{} ", t!("Password:", "Passwort:"));
+            SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT);
+        }
+        let read = std::io::stdin().read_line(&mut line);
+        if is_console {
+            SetConsoleMode(input, mode);
+            eprintln!();
+        }
+        read?;
+    }
+    line.truncate(line.trim_end_matches(['\r', '\n']).len());
+    Ok(Password::new(line))
+}
+
+/// The key of an APFS volume in a disk image, if it needs one.
+fn key(part: Arc<dyn BlockDevice>, number: usize) -> Result<Option<Key>, Failure> {
+    let container = Container::open(part)?;
+    if !container.volume(number)?.is_encrypted() {
+        return Ok(None);
+    }
+    container.unlock(number, read_password()?.text()).map(Some).map_err(|e| match e {
+        hfsplus::Error::WrongPassword => wrong_password().into(),
+        e => e.into(),
+    })
+}
+
+fn wrong_password() -> String {
+    t!("The password is wrong.", "Das Passwort ist falsch.")
+}
+
 /// Opens a disk image without the background service.
 fn mount(image: &str, letter: char, write: bool) -> Result<(), Failure> {
     log::catch_crashes();
@@ -68,7 +109,11 @@ fn mount(image: &str, letter: char, write: bool) -> Result<(), Failure> {
         Content::Apfs => Some(first_volume(inside.clone())?.ok_or_else(nothing)?),
         _ => None,
     };
-    let drive = Drive::mount(FileSystem::open_volume(inside, number, write)?, letter, sector, false)?;
+    let fs = match number {
+        None => FileSystem::open_volume(inside, None, write)?,
+        Some(n) => FileSystem::open_apfs(inside.clone(), n, key(inside, n)?.as_ref())?,
+    };
+    let drive = Drive::mount(fs, letter, sector, false)?;
     let state = match drive.read_only() {
         None => t!("reading and writing", "Lesen und Schreiben"),
         Some(_) => t!("reading only", "nur Lesen"),
@@ -117,12 +162,13 @@ fn list() -> Result<Vec<Entry>, Failure> {
     Ok(pipe::list(PIPE).map_err(|_| text::no_service())?.entries)
 }
 
-/// Drives can be named by letter, or by the number used inside the program.
+/// Drives can be named by letter, or by the number used inside the program. Those without a letter
+/// have only their name.
 fn find(name: &str) -> Result<Entry, Failure> {
     let wanted = letter(name).ok();
     list()?
         .into_iter()
-        .find(|e| e.key == name || wanted.is_some() && e.letter == wanted)
+        .find(|e| e.key == name || wanted.is_some() && e.letter == wanted || e.letter.is_none() && e.label == name)
         .ok_or_else(|| t!("{name} is not a Mac drive.", "{name} ist kein Mac-Laufwerk.").into())
 }
 
@@ -138,6 +184,7 @@ fn ask(request: Request) -> Result<(), Failure> {
             Err(t!("Only an administrator can do this.", "Das kann nur ein Administrator.").into())
         }
         Reply::Unknown => Err(t!("The drive is no longer there.", "Das Laufwerk ist nicht mehr da.").into()),
+        Reply::WrongPassword => Err(wrong_password().into()),
         Reply::Failed(m) => Err(m.into()),
     }
 }
@@ -169,6 +216,13 @@ fn run(args: &[&str]) -> Result<(), Failure> {
             let key = find(name)?.key;
             ask(Request::Write { key: key.clone(), on: on == "on", force })?;
             println!("{}", text::explanation(&find(&key)?));
+            Ok(())
+        }
+        ["unlock", name] => {
+            let key = find(name)?.key;
+            ask(Request::Unlock { key: key.clone(), password: read_password()? })?;
+            let e = find(&key)?;
+            println!("{}  {}\n    {}", text::name(&e), text::state(&e), text::explanation(&e));
             Ok(())
         }
         _ => Err(usage().into()),

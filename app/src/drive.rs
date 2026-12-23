@@ -56,7 +56,7 @@ impl From<Error> for Status {
             },
             Error::Corrupt(_) => STATUS_FILE_CORRUPT_ERROR,
             Error::Unsupported(_) => STATUS_NOT_SUPPORTED,
-            Error::Encrypted => STATUS_FILE_ENCRYPTED,
+            Error::Encrypted | Error::WrongPassword | Error::HalfEncrypted => STATUS_FILE_ENCRYPTED,
             Error::OnlyInCloud => STATUS_FILE_IS_OFFLINE,
             Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
             Error::PathNotFound => STATUS_OBJECT_PATH_NOT_FOUND,

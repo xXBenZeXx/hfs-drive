@@ -1,0 +1,134 @@
+//! Encrypts APFS volumes for tests and writes down their keys. The program itself can only do the
+//! opposite.
+
+use super::Rng;
+use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Aes256};
+use sha2::{Digest, Sha256};
+
+pub type Id = [u8; 16];
+
+pub const FOR_CONTAINER: u32 = u32::from_be_bytes(*b"keys");
+pub const FOR_VOLUME: u32 = u32::from_be_bytes(*b"recs");
+
+/// Encrypts whole units of 512 bytes with AES-XTS. `first` is the number of the first one.
+pub fn encrypt(key: &[u8; 32], first: u64, data: &mut [u8]) {
+    let cipher = |k: &[u8]| Aes128::new_from_slice(k).unwrap();
+    let (contents, places) = (cipher(&key[..16]), cipher(&key[16..]));
+    for (no, unit) in (first..).zip(data.chunks_exact_mut(512)) {
+        let mut mask = Array::from(u128::from(no).to_le_bytes());
+        places.encrypt_block(&mut mask);
+        let mut mask = u128::from_le_bytes(mask.into());
+        for part in unit.chunks_exact_mut(16) {
+            let mut block = Array::from((u128::from_le_bytes((&*part).try_into().unwrap()) ^ mask).to_le_bytes());
+            contents.encrypt_block(&mut block);
+            part.copy_from_slice(&(u128::from_le_bytes(block.into()) ^ mask).to_le_bytes());
+            mask = (mask << 1) ^ ((mask >> 127) * 0x87);
+        }
+    }
+}
+
+/// Closes a key with another one, see RFC 3394.
+pub fn wrap(with: &[u8], key: &[u8]) -> Vec<u8> {
+    let encrypt = |b: &mut [u8; 16]| {
+        let mut block = Array::from(*b);
+        match with.len() {
+            16 => Aes128::new_from_slice(with).unwrap().encrypt_block(&mut block),
+            _ => Aes256::new_from_slice(with).unwrap().encrypt_block(&mut block),
+        }
+        *b = block.into();
+    };
+    let (mut check, mut out) = ([0xA6; 8], key.to_vec());
+    for step in 0..6 * key.len() / 8 {
+        let part = &mut out[step * 8 % key.len()..][..8];
+        let mut b: [u8; 16] = [&check[..], part].concat().try_into().unwrap();
+        encrypt(&mut b);
+        check = (u64::from_be_bytes(b[..8].try_into().unwrap()) ^ (step as u64 + 1)).to_be_bytes();
+        part.copy_from_slice(&b[8..]);
+    }
+    [&check[..], &out].concat()
+}
+
+/// An element in DER.
+pub fn der(kind: u8, contents: &[u8]) -> Vec<u8> {
+    let len = contents.len() as u8;
+    [&if len < 0x80 { vec![kind, len] } else { vec![kind, 0x81, len] }[..], contents].concat()
+}
+
+/// A wrapped key the way it is written down. `password` has the number of rounds and the salt.
+fn record(id: &Id, wrapped: &[u8], password: Option<(u32, &[u8])>) -> Vec<u8> {
+    let short = wrapped.len() == 24;
+    let mut key = wrapped.to_vec();
+    key.resize(40, 0);
+    let mut details = [
+        der(0x80, &[0]),
+        der(0x81, id),
+        der(0x82, &[if short { 2 } else { 0 }, 0, 0, 0, 0, 1, 0, 0]),
+        der(0x83, &key),
+    ]
+    .concat();
+    if let Some((rounds, salt)) = password {
+        details.extend(der(0x84, &rounds.to_be_bytes()));
+        details.extend(der(0x85, salt));
+    }
+    // Here belongs a check sum of the details. This program does not look at it.
+    der(0x30, &[der(0x80, &[0]), der(0x81, &[0; 32]), der(0x82, &[0; 8]), der(0xA3, &details)].concat())
+}
+
+pub struct Encryption {
+    /// Each of them opens the volume. Recovery keys are nothing special.
+    pub passwords: Vec<String>,
+    pub hint: String,
+    /// With keys of 128 bits, like volumes that were encrypted before they became APFS.
+    pub short: bool,
+    /// Macs use about 100,000.
+    pub rounds: u32,
+}
+
+impl Encryption {
+    pub fn with(passwords: &[&str]) -> Encryption {
+        let passwords = passwords.iter().map(|p| p.to_string()).collect();
+        Encryption { passwords, hint: String::new(), short: false, rounds: 1000 }
+    }
+
+    fn len(&self) -> usize {
+        if self.short { 16 } else { 32 }
+    }
+
+    /// Key for everything in the volume.
+    pub fn key(&self, volume: &Id) -> [u8; 32] {
+        let mut key = Rng(u64::from(volume[0]) + 1).bytes(32);
+        if self.short {
+            let half = Sha256::new().chain_update(&key[..16]).chain_update(volume).finalize();
+            key[16..].copy_from_slice(&half[..16]);
+        }
+        key.try_into().unwrap()
+    }
+
+    /// Entry for the keybag of the container, and all entries for the one of the volume.
+    pub fn records(&self, volume: &Id) -> (Vec<u8>, Vec<(Id, u16, Vec<u8>)>) {
+        let user_key = Rng(u64::from(volume[0]) + 2).bytes(self.len());
+        let mut entries = Vec::new();
+        for (i, p) in self.passwords.iter().enumerate() {
+            let (user, salt, mut key) = ([i as u8 + 1; 16], [i as u8 + 0x30; 16], [0u8; 32]);
+            let key = &mut key[..self.len()];
+            pbkdf2::pbkdf2_hmac::<Sha256>(p.as_bytes(), &salt, self.rounds, key);
+            entries.push((user, 3, record(volume, &wrap(key, &user_key), Some((self.rounds, &salt)))));
+        }
+        if !self.hint.is_empty() {
+            entries.push(([1; 16], 4, self.hint.as_bytes().to_vec()));
+        }
+        (record(volume, &wrap(&user_key, &self.key(volume)[..self.len()]), None), entries)
+    }
+}
+
+/// The part of a keybag behind the header that all objects have.
+pub fn keybag(entries: &[(Id, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (id, kind, data) in entries {
+        list.extend([&id[..], &kind.to_le_bytes(), &(data.len() as u16).to_le_bytes(), &[0; 4], data].concat());
+        list.resize(list.len().next_multiple_of(16), 0);
+    }
+    let head = [&2u16.to_le_bytes()[..], &(entries.len() as u16).to_le_bytes(), &(list.len() as u32).to_le_bytes(), &[0; 8]];
+    [&head.concat()[..], &list].concat()
+}

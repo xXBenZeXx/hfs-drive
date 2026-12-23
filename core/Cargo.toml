@@ -1,14 +1,18 @@
 [package]
 name = "hfsplus"
-description = "Reads and writes Mac OS Extended (HFS+) volumes, and reads APFS volumes"
+description = "Reads and writes Mac OS Extended (HFS+) volumes, and reads APFS volumes, also encrypted ones"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes = { version = "0.9", features = ["zeroize"] }
 lzfse_rust = "0.2"
 miniz_oxide = "0.9"
+pbkdf2 = "0.13"
+sha2 = { version = "0.11", default-features = false }
 unicode-normalization = "0.1"
+zeroize = "1"
 
 [dev-dependencies]
 miniz_oxide = "0.9"
