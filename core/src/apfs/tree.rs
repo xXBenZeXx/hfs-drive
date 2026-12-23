@@ -1,0 +1,270 @@
+//! Trees of sorted records.
+//!
+//! Nodes refer to the nodes below them by position, or by a number that has to be looked up in
+//! an object map. A map is a tree as well. For every object it knows where each version of it is.
+
+use super::blocks::{Block, Blocks, kind};
+use crate::bytes::*;
+use crate::error::{Error, Result};
+use std::ops::Range;
+use std::sync::Arc;
+
+const NODE_HEADER: usize = 56;
+/// The root ends with a description of the whole tree.
+const FOOTER: usize = 40;
+const NO_VALUE: usize = 0xFFFF;
+
+// Properties of a node.
+const ROOT: u16 = 1;
+const LEAF: u16 = 2;
+/// Keys and values all have the same size.
+const FIXED: u16 = 4;
+/// In sealed volumes, nodes also know the hashes of the nodes below them.
+const HASHED: u16 = 8;
+
+/// Property of a tree: nodes are found by position.
+const PHYSICAL: u32 = 0x10;
+
+// Properties of an entry in an object map.
+const DELETED: u32 = 1;
+const ENCRYPTED: u32 = 4;
+const NO_HEADER: u32 = 8;
+
+fn damaged(what: &str) -> Error {
+    Error::Corrupt(format!("tree: {what}"))
+}
+
+#[derive(Clone)]
+struct Node {
+    block: Block,
+    level: u16,
+    count: usize,
+    fixed: bool,
+    hashed: bool,
+    /// Start of the list of records, start of the keys, end of the values.
+    table: usize,
+    keys: usize,
+    end: usize,
+}
+
+impl Node {
+    fn new(block: Block, root: bool) -> Result<Node> {
+        let (flags, level) = (le16(&block, 32), le16(&block, 34));
+        let count = le32(&block, 36) as usize;
+        let table = NODE_HEADER + usize::from(le16(&block, 40));
+        let keys = table + usize::from(le16(&block, 42));
+        let end = block.len() - if root { FOOTER } else { 0 };
+        let fixed = flags & FIXED != 0;
+        let entry = if fixed { 4 } else { 8 };
+        let fits = keys <= end && count.checked_mul(entry).is_some_and(|n| n <= keys - table);
+        if !fits || (flags & ROOT != 0) != root || (flags & LEAF != 0) != (level == 0) {
+            return Err(damaged("impossible node"));
+        }
+        Ok(Node { block, level, count, fixed, hashed: flags & HASHED != 0, table, keys, end })
+    }
+
+    /// Position of a record. `sizes` are those of keys and values if all are the same.
+    fn place(&self, i: usize, sizes: (usize, usize)) -> Result<(Range<usize>, Range<usize>)> {
+        let at = |n: usize| usize::from(le16(&self.block, self.table + n));
+        let (key, key_len, back, len) = if self.fixed {
+            // Records above the leaves only have the number of a node as their value.
+            (at(i * 4), sizes.0, at(i * 4 + 2), if self.level == 0 { sizes.1 } else { 8 })
+        } else {
+            (at(i * 8), at(i * 8 + 2), at(i * 8 + 4), at(i * 8 + 6))
+        };
+        let key = self.keys + key..self.keys + key + key_len;
+        let value = match self.end.checked_sub(back) {
+            _ if back == NO_VALUE => 0..0,
+            Some(start) => start..start + len,
+            None => return Err(damaged("impossible record")),
+        };
+        // Every key starts with a number of 64 bits.
+        if key.end > self.end || value.end > self.end || key.len() < 8 {
+            return Err(damaged("impossible record"));
+        }
+        Ok((key, value))
+    }
+
+    /// Number of records from the start for which `test` is true.
+    fn first(&self, sizes: (usize, usize), test: impl Fn(&[u8]) -> bool) -> Result<usize> {
+        let (mut from, mut to) = (0, self.count);
+        while from < to {
+            let mid = (from + to) / 2;
+            if test(&self.block[self.place(mid, sizes)?.0]) { from = mid + 1 } else { to = mid }
+        }
+        Ok(from)
+    }
+}
+
+/// A record in a leaf.
+pub struct Record {
+    block: Block,
+    key: Range<usize>,
+    value: Range<usize>,
+}
+
+impl Record {
+    pub fn key(&self) -> &[u8] {
+        &self.block[self.key.clone()]
+    }
+    pub fn value(&self) -> &[u8] {
+        &self.block[self.value.clone()]
+    }
+}
+
+pub struct Tree {
+    blocks: Arc<Blocks>,
+    root: Node,
+    sizes: (usize, usize),
+    /// Where the nodes are, unless they are found by position. And the number of the root.
+    map: Option<(Arc<ObjectMap>, u64)>,
+}
+
+impl Tree {
+    /// `map` and the number of the root are needed for trees whose nodes are not found by position.
+    pub fn open(blocks: &Arc<Blocks>, root: Block, map: Option<(&Arc<ObjectMap>, u64)>) -> Result<Tree> {
+        let info = root.len() - FOOTER;
+        if le32(&root, info + 4) as usize != root.len() {
+            return Err(damaged("nodes have an unknown size"));
+        }
+        let map = match map {
+            _ if le32(&root, info) & PHYSICAL != 0 => None,
+            Some((m, oid)) => Some((m.clone(), oid)),
+            None => return Err(damaged("nodes cannot be found")),
+        };
+        let sizes = (le32(&root, info + 8) as usize, le32(&root, info + 12) as usize);
+        let limit = root.len();
+        if sizes.0 > limit || sizes.1 > limit {
+            return Err(damaged("impossible size of records"));
+        }
+        Ok(Tree { blocks: blocks.clone(), root: Node::new(root, true)?, sizes, map })
+    }
+
+    /// Opens a tree that is found by position.
+    pub fn at(blocks: &Arc<Blocks>, no: u64) -> Result<Tree> {
+        Tree::open(blocks, blocks.at(no, kind::TREE)?, None)
+    }
+
+    fn child(&self, node: &Node, i: usize) -> Result<Node> {
+        let value = &node.block[node.place(i, self.sizes)?.1];
+        if value.len() < 8 {
+            return Err(damaged("impossible record"));
+        }
+        let number = le64(value, 0);
+        let block = match &self.map {
+            // Apple's description does not mention that these are counted from the root.
+            Some((map, root)) if node.hashed => map.load(root.wrapping_add(number))?,
+            Some((map, _)) => map.load(number)?,
+            None => self.blocks.at(number, kind::TREE_NODE)?,
+        };
+        let child = Node::new(block, false)?;
+        // Without this, a damaged tree could be endless.
+        if child.level + 1 != node.level {
+            return Err(damaged("node on the wrong level"));
+        }
+        Ok(child)
+    }
+
+    /// The last record for which `test` is true. It has to be true for all records before it.
+    pub fn last(&self, test: impl Fn(&[u8]) -> bool) -> Result<Option<Record>> {
+        let mut node = self.root.clone();
+        loop {
+            let Some(i) = node.first(self.sizes, &test)?.checked_sub(1) else { return Ok(None) };
+            if node.level == 0 {
+                let (key, value) = node.place(i, self.sizes)?;
+                return Ok(Some(Record { block: node.block, key, value }));
+            }
+            node = self.child(&node, i)?;
+        }
+    }
+
+    /// Goes through the records, starting with the first one for which `skip` is not true.
+    pub fn from(&self, skip: impl Fn(&[u8]) -> bool) -> Result<Records<'_>> {
+        let mut path = Vec::with_capacity(usize::from(self.root.level) + 1);
+        let mut node = self.root.clone();
+        loop {
+            let i = node.first(self.sizes, &skip)?;
+            if node.level == 0 {
+                path.push((node, i));
+                return Ok(Records { tree: self, path, left: self.blocks.count() });
+            }
+            // The node before may end with records that are wanted.
+            let i = i.saturating_sub(1);
+            if i >= node.count {
+                return Ok(Records { tree: self, path: Vec::new(), left: 0 });
+            }
+            let child = self.child(&node, i)?;
+            path.push((node, i + 1));
+            node = child;
+        }
+    }
+}
+
+/// Goes through records in their order.
+pub struct Records<'t> {
+    tree: &'t Tree,
+    /// The way down to the current leaf, with the next record of every node.
+    path: Vec<(Node, usize)>,
+    /// There cannot be more nodes than blocks.
+    left: u64,
+}
+
+impl Records<'_> {
+    pub fn next(&mut self) -> Result<Option<Record>> {
+        loop {
+            let Some((node, i)) = self.path.last_mut() else { return Ok(None) };
+            if *i >= node.count {
+                self.path.pop();
+                continue;
+            }
+            let this = *i;
+            *i += 1;
+            if node.level == 0 {
+                let (key, value) = node.place(this, self.tree.sizes)?;
+                return Ok(Some(Record { block: node.block.clone(), key, value }));
+            }
+            self.left = self.left.checked_sub(1).ok_or_else(|| damaged("too many nodes"))?;
+            let child = self.tree.child(node, this)?;
+            self.path.push((child, 0));
+        }
+    }
+}
+
+/// Finds objects by their number.
+pub struct ObjectMap {
+    blocks: Arc<Blocks>,
+    tree: Tree,
+    /// Later versions are not wanted.
+    xid: u64,
+}
+
+impl ObjectMap {
+    pub fn open(blocks: &Arc<Blocks>, no: u64, xid: u64) -> Result<ObjectMap> {
+        let map = blocks.at(no, kind::OBJECT_MAP)?;
+        let tree = Tree::at(blocks, le64(&map, 48))?;
+        if tree.sizes != (16, 16) || !tree.root.fixed {
+            return Err(damaged("unknown kind of object map"));
+        }
+        Ok(ObjectMap { blocks: blocks.clone(), tree, xid })
+    }
+
+    /// The newest version of an object.
+    pub fn load(&self, oid: u64) -> Result<Block> {
+        let wanted = (oid, self.xid);
+        // Nodes without a fixed size of records would be damaged, but must not cause a crash.
+        let key = |k: &[u8]| (le64(k, 0), if k.len() < 16 { 0 } else { le64(k, 8) });
+        let found = self.tree.last(|k| key(k) <= wanted)?.filter(|r| key(r.key()).0 == oid && r.value().len() >= 16);
+        let Some(r) = found else { return Err(Error::Corrupt(format!("object {oid} is missing"))) };
+        let (flags, size, no) = (le32(r.value(), 0), le32(r.value(), 4), le64(r.value(), 8));
+        if flags & DELETED != 0 {
+            return Err(Error::Corrupt(format!("object {oid} was deleted")));
+        }
+        if flags & ENCRYPTED != 0 {
+            return Err(Error::Encrypted);
+        }
+        if size != self.blocks.size() {
+            return Err(Error::Corrupt(format!("object {oid} has an impossible size")));
+        }
+        if flags & NO_HEADER != 0 { self.blocks.raw(no) } else { self.blocks.object(no, oid) }
+    }
+}

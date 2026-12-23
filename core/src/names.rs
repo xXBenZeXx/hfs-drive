@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::unicode;
+use std::collections::HashMap;
 
 /// (on the Mac, shown on Windows)
 const LOOKALIKES: [(u16, u16); 9] = [
@@ -46,7 +47,12 @@ fn is_device_name(name: &[u16]) -> bool {
 
 /// The name Windows gets to see for a name on the Mac drive.
 pub fn to_windows(raw: &[u16]) -> Vec<u16> {
-    let mut out = unicode::compose(raw);
+    allowed(unicode::compose(raw))
+}
+
+/// Replaces everything in a name that Windows does not allow.
+pub fn allowed(name: Vec<u16>) -> Vec<u16> {
+    let mut out = name;
     for c in out.iter_mut() {
         if *c < 0x20 {
             *c += CONTROL_PICTURES;
@@ -120,16 +126,58 @@ const DUPLICATE_MARK: u16 = 0x207D; // ⁽
 
 /// Makes the n-th duplicate of a shown name distinguishable: "a？b⁽2⁾.txt".
 pub fn numbered(name: &[u16], n: usize) -> Vec<u16> {
-    let dot = name.iter().rposition(|&c| c == DOT).filter(|&p| p > 0).unwrap_or(name.len());
     let mut mark = vec![DUPLICATE_MARK];
     mark.extend(n.to_string().encode_utf16());
     mark.push(0x207E);
-    // Windows allows 255 units as well, so shorten the first part if necessary.
-    let stem = dot.min((MAX_NAME - mark.len()).saturating_sub(name.len() - dot));
-    let mut out = name[..stem].to_vec();
-    out.extend(mark);
-    out.extend_from_slice(&name[dot..]);
-    out
+    marked(name, &mark)
+}
+
+/// Cuts a name that is too long for Windows: "a very long na….txt".
+pub fn shortened(name: Vec<u16>) -> Vec<u16> {
+    if name.len() > MAX_NAME { marked(&name, &[0x2026]) } else { name }
+}
+
+/// Puts something in front of the extension. Windows allows 255 units, so the first part may
+/// have to be shortened.
+fn marked(name: &[u16], mark: &[u16]) -> Vec<u16> {
+    const LONGEST_EXTENSION: usize = 32;
+    let dot = name.iter().rposition(|&c| c == DOT).filter(|&p| p > 0 && name.len() - p <= LONGEST_EXTENSION);
+    let (stem, extension) = name.split_at(dot.unwrap_or(name.len()));
+    let mut stem = &stem[..stem.len().min(MAX_NAME - mark.len() - extension.len())];
+    // Never cut a character in half.
+    if let Some((0xD800..0xDC00, rest)) = stem.split_last() {
+        stem = rest;
+    }
+    [stem, mark, extension].concat()
+}
+
+/// Gives every item of a folder a name of its own. `key` turns names into something that is the
+/// same if Windows cannot tell them apart. Items for which `exact` is true keep their names.
+pub fn make_unique<T>(
+    list: &mut [(T, Vec<u16>)],
+    exact: impl Fn(&T, &[u16]) -> bool,
+    key: impl Fn(&[u16]) -> Vec<u16>,
+) {
+    let mut taken: HashMap<Vec<u16>, usize> = HashMap::with_capacity(list.len());
+    for turn in [true, false] {
+        for (item, shown) in list.iter_mut() {
+            if exact(item, shown) != turn {
+                continue;
+            }
+            let mut k = key(shown);
+            let mut n = *taken.get(&k).unwrap_or(&0) + 1;
+            taken.insert(k.clone(), n);
+            if n > 1 {
+                let plain = shown.clone();
+                while taken.contains_key(&k) {
+                    *shown = numbered(&plain, n);
+                    k = key(shown);
+                    n += 1;
+                }
+                taken.insert(k, 1);
+            }
+        }
+    }
 }
 
 /// Checks a name typed on Windows and brings it into the form HFS+ stores.

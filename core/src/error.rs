@@ -11,6 +11,10 @@ pub enum Error {
     Corrupt(String),
     /// Valid, but not something this program can handle.
     Unsupported(String),
+    /// Only readable with a password.
+    Encrypted,
+    /// The contents are in iCloud, the drive only holds a placeholder.
+    OnlyInCloud,
     NotFound,
     /// A folder on the way to the item does not exist.
     PathNotFound,
@@ -45,6 +49,8 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "drive error: {e}"),
             Error::Corrupt(m) => write!(f, "the volume is damaged: {m}"),
             Error::Unsupported(m) => write!(f, "not supported: {m}"),
+            Error::Encrypted => write!(f, "encrypted"),
+            Error::OnlyInCloud => write!(f, "the contents are only in iCloud"),
             Error::NotFound => write!(f, "not found"),
             Error::PathNotFound => write!(f, "folder not found"),
             Error::Exists => write!(f, "already exists"),

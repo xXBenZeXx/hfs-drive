@@ -6,8 +6,7 @@ mod support;
 
 use hfsdrive::drive::Drive;
 use hfsdrive::win::{self, wide};
-use hfsplus::fs::FileSystem;
-use hfsplus::volume::Volume;
+use hfsplus::any::FileSystem;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -29,9 +28,13 @@ struct Test {
 
 impl Test {
     fn new(data: Vec<u8>, write: bool) -> Test {
+        Test::with(data, None, write)
+    }
+    /// `number` is the one of an APFS volume.
+    fn with(data: Vec<u8>, number: Option<usize>, write: bool) -> Test {
         let dev = MemDevice::new(data);
-        let vol = Volume::open(dev.clone(), write).unwrap();
-        let mut drive = Drive::new(FileSystem::new(vol), 512).expect("WinFsp has to be installed");
+        let fs = FileSystem::open_volume(dev.clone(), number, write).unwrap();
+        let mut drive = Drive::new(fs, 512).expect("WinFsp has to be installed");
         // Another test may take a free letter at the same moment, then the next one is tried.
         let taken = unsafe { GetLogicalDrives() };
         let letter = ('D'..='Z')
@@ -406,6 +409,77 @@ fn a_read_only_drive_refuses_changes() {
     assert_eq!(fs::read(t.p("gepackt\\lzfse")).unwrap().len(), 300_000);
     assert!(list(&t.root).contains(&"Was？ ＂Ja＂".to_string()));
     assert!(t.finish() == before, "not a single byte may change");
+}
+
+#[test]
+fn an_apfs_volume() {
+    let photo = Rng(5).bytes(3_000_001);
+    let mut v = apfs::Volume::new("Meine Daten");
+    v.folder("/Bilder");
+    v.folder("/Bilder/Sommer 2024");
+    let date = 1_234_567_890_000_000_000;
+    v.file("/Bilder/Sommer 2024/Cafe\u{301}.jpg", &photo).dates = [date; 4];
+    v.file("/Bilder/unsichtbar", b"").marks = apfs::HIDDEN;
+    v.file("/Bilder/gesperrt", b"gesperrt").marks = apfs::LOCKED;
+    v.file("/Wolke", &[0; 5000]).marks = apfs::DATALESS;
+    v.file("/Was? \"Ja\"", b"Ja");
+    v.link("/Verweis", "Bilder/Sommer 2024/Cafe\u{301}.jpg");
+    v.compressed("/gepackt", 4, &[7; 200_000]);
+    for i in 0..500 {
+        v.file(&format!("/Bilder/{i}.txt"), format!("{i}").as_bytes());
+    }
+    let before = apfs::Container::with(3000, vec![apfs::Volume::new("andere"), v]).disk;
+    let mut t = Test::with(before.clone(), Some(1), false);
+    let (mut label, mut system, mut longest, mut flags) = ([0u16; 64], [0u16; 64], 0, 0);
+    let (name, format) = (label.as_mut_ptr(), system.as_mut_ptr());
+    let root = wide(&t.root);
+    win::ok(unsafe {
+        GetVolumeInformationW(root.as_ptr(), name, 64, null_mut(), &mut longest, &mut flags, format, 64)
+    }).unwrap();
+    assert_eq!((win::text(&label).as_str(), win::text(&system).as_str(), longest), ("Meine Daten", "APFS", 255));
+    const READ_ONLY_VOLUME: u32 = 0x80000;
+    assert_ne!(flags & READ_ONLY_VOLUME, 0);
+
+    assert_eq!(list(&t.root), ["Bilder", "Verweis", "Was？ ＂Ja＂", "Wolke", "gepackt"]);
+    assert_eq!(list(&t.p("Bilder")).len(), 503);
+    for name in ["bilder\\SOMMER 2024\\CAFÉ.JPG", "Bilder\\Sommer 2024\\Cafe\u{301}.jpg", "Verweis"] {
+        assert!(fs::read(t.p(name)).unwrap() == photo, "{name}");
+    }
+    assert_eq!(final_path(&File::open(t.p("bilder\\SOMMER 2024\\CAFÉ.JPG")).unwrap()), "\\Bilder\\Sommer 2024\\Café.jpg");
+    assert_eq!(fs::read(t.p("gepackt")).unwrap(), [7; 200_000]);
+    assert_eq!(fs::read(t.p("Was？ ＂Ja＂")).unwrap(), b"Ja");
+    let marks = |name: &str| fs::metadata(t.p(name)).unwrap().file_attributes();
+    assert_ne!(marks("Bilder\\unsichtbar") & FILE_ATTRIBUTE_HIDDEN, 0);
+    assert_ne!(marks("Bilder\\gesperrt") & FILE_ATTRIBUTE_READONLY, 0);
+    // Its contents are in iCloud.
+    assert_ne!(marks("Wolke") & FILE_ATTRIBUTE_OFFLINE, 0);
+    assert_eq!(code(fs::read(t.p("Wolke"))), ERROR_FILE_OFFLINE);
+
+    // The reason why people use this.
+    let copy = std::env::temp_dir().join(format!("hfs-drive-{}.jpg", std::process::id()));
+    fs::copy(t.p("Bilder\\Sommer 2024\\Café.jpg"), &copy).unwrap();
+    let (same, modified) = (fs::read(&copy).unwrap() == photo, fs::metadata(&copy).unwrap().modified().unwrap());
+    fs::remove_file(&copy).unwrap();
+    assert!(same);
+    assert_eq!(modified, SystemTime::UNIX_EPOCH + Duration::from_nanos(date));
+    std::thread::scope(|s| {
+        for n in 0..8 {
+            let t = &t;
+            s.spawn(move || {
+                for i in (n..500).step_by(3) {
+                    assert_eq!(fs::read(t.p(&format!("Bilder\\{i}.txt"))).unwrap(), format!("{i}").as_bytes());
+                }
+            });
+        }
+    });
+
+    assert_eq!(code(fs::write(t.p("neu"), b"x")), ERROR_WRITE_PROTECT);
+    assert_eq!(code(fs::create_dir(t.p("neu"))), ERROR_WRITE_PROTECT);
+    assert_eq!(code(fs::remove_file(t.p("gepackt"))), ERROR_WRITE_PROTECT);
+    assert_eq!(code(fs::rename(t.p("Bilder"), t.p("Fotos"))), ERROR_WRITE_PROTECT);
+    assert_eq!(code(OpenOptions::new().write(true).open(t.p("gepackt"))), ERROR_WRITE_PROTECT);
+    t.drive.take().unwrap().eject().unwrap();
+    assert!(t.dev.snapshot() == before, "not a single byte may change");
 }
 
 #[test]

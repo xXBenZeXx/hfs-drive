@@ -1,6 +1,6 @@
 [package]
 name = "hfsplus"
-description = "Reads and writes Mac OS Extended (HFS+) volumes"
+description = "Reads and writes Mac OS Extended (HFS+) volumes, and reads APFS volumes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

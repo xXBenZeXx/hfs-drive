@@ -1,4 +1,4 @@
-//! Big-endian helpers. HFS+ stores every number with the highest byte first.
+//! Helpers for numbers. HFS+ stores the highest byte first, APFS and Windows the lowest.
 
 pub fn be16(b: &[u8], o: usize) -> u16 {
     u16::from_be_bytes([b[o], b[o + 1]])
@@ -10,6 +10,10 @@ pub fn be32(b: &[u8], o: usize) -> u32 {
 
 pub fn be64(b: &[u8], o: usize) -> u64 {
     (u64::from(be32(b, o)) << 32) | u64::from(be32(b, o + 4))
+}
+
+pub fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
 }
 
 pub fn le32(b: &[u8], o: usize) -> u32 {

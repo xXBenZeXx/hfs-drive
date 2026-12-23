@@ -112,14 +112,14 @@ pub fn explanation(e: &Entry) -> String {
                 "Writing was stopped because the drive reported an error. Files can still be copied from it.",
                 "Das Schreiben wurde beendet, weil das Laufwerk einen Fehler gemeldet hat. Dateien lassen sich weiterhin davon kopieren.",
             ),
+            ReadOnly::Apfs => t!(
+                "Files can be copied from this drive. HFS Drive cannot change anything on it, because it uses APFS, the format of newer Macs.",
+                "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts, weil es APFS verwendet, das Format neuerer Macs.",
+            ),
         },
         State::Opening => t!("This can take a moment.", "Das kann einen Moment dauern."),
         State::Ejected => t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden."),
         State::Unsupported(c) => match c {
-            Content::Apfs => t!(
-                "This drive uses APFS, the format of newer Macs. HFS Drive only opens Mac OS Extended (HFS+).",
-                "Dieses Laufwerk verwendet APFS, das Format neuerer Macs. HFS Drive öffnet nur Mac OS Extended (HFS+).",
-            ),
             Content::CoreStorage => t!(
                 "This drive is encrypted with FileVault or belongs to a Fusion Drive. HFS Drive cannot open it.",
                 "Dieses Laufwerk ist mit FileVault verschlüsselt oder gehört zu einem Fusion Drive. HFS Drive kann es nicht öffnen.",
@@ -141,9 +141,13 @@ pub fn explanation(e: &Entry) -> String {
                 "The drive does not respond correctly. Try another cable or another USB port. If that does not help, the drive may be failing.",
                 "Das Laufwerk antwortet nicht richtig. Ein anderes Kabel oder einen anderen USB-Anschluss versuchen. Hilft das nicht, ist das Laufwerk vielleicht defekt.",
             ),
+            Problem::Encrypted => t!(
+                "This drive is encrypted and can only be read with a password. HFS Drive cannot open it.",
+                "Dieses Laufwerk ist verschlüsselt und lässt sich nur mit einem Passwort lesen. HFS Drive kann es nicht öffnen.",
+            ),
             Problem::Unsupported => t!(
-                "The drive uses a variant of Mac OS Extended that HFS Drive does not know.",
-                "Das Laufwerk verwendet eine Variante von Mac OS Extended, die HFS Drive nicht kennt.",
+                "The drive uses a variant of Mac OS Extended or APFS that HFS Drive does not know, or it belongs to a Fusion Drive.",
+                "Das Laufwerk verwendet eine Variante von Mac OS Extended oder APFS, die HFS Drive nicht kennt, oder es gehört zu einem Fusion Drive.",
             ),
             Problem::NoFreeLetter => t!(
                 "All drive letters are taken. Eject another drive and plug this one in again.",

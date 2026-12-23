@@ -6,10 +6,10 @@ use hfsdrive::protocol::{Entry, PIPE, Reply, Request};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
 use hfsdrive::{log, pipe, service, t, text};
+use hfsplus::any::FileSystem;
+use hfsplus::apfs::container::{Container, Header};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
-use hfsplus::fs::FileSystem;
-use hfsplus::partition;
-use hfsplus::volume::Volume;
+use hfsplus::partition::{self, Content};
 use std::path::Path;
 use std::ptr::null;
 use std::sync::Arc;
@@ -46,17 +46,29 @@ fn event_name(letter: char) -> Vec<u16> {
     wide(format!("Local\\HfsDrive-{letter}"))
 }
 
+/// The first volume of an APFS container that is meant for the user.
+fn first_volume(part: Arc<dyn BlockDevice>) -> Result<Option<usize>, Failure> {
+    let volumes = Container::open(part)?.volumes();
+    let for_user = |v: &(usize, hfsplus::Result<_>)| v.1.as_ref().is_ok_and(|h: &Header| !h.is_internal());
+    Ok(volumes.iter().find(|v| for_user(v)).map(|v| v.0))
+}
+
 /// Opens a disk image without the background service.
 fn mount(image: &str, letter: char, write: bool) -> Result<(), Failure> {
     log::catch_crashes();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(Path::new(image), write)?);
     let parts = partition::scan(&*dev)?;
+    let nothing = || t!("There is no Mac volume in this file.", "In dieser Datei ist kein Mac-Volume.");
     let Some(part) = parts.iter().find(|p| p.content.is_readable()) else {
-        return Err(t!("There is no HFS+ volume in this file.", "In dieser Datei ist kein HFS+-Volume.").into());
+        return Err(nothing().into());
     };
     let sector = dev.sector_size();
-    let vol = Volume::open(Arc::new(SubDevice::new(dev, part.offset, part.len)), write)?;
-    let drive = Drive::mount(FileSystem::new(vol), letter, sector, false)?;
+    let inside = Arc::new(SubDevice::new(dev, part.offset, part.len));
+    let number = match part.content {
+        Content::Apfs => Some(first_volume(inside.clone())?.ok_or_else(nothing)?),
+        _ => None,
+    };
+    let drive = Drive::mount(FileSystem::open_volume(inside, number, write)?, letter, sector, false)?;
     let state = match drive.read_only() {
         None => t!("reading and writing", "Lesen und Schreiben"),
         Some(_) => t!("reading only", "nur Lesen"),

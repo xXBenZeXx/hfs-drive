@@ -23,7 +23,9 @@ pub enum Problem {
     Damaged,
     /// The disk does not answer properly.
     Unreadable,
-    /// Encrypted or in a variant of the format that is not supported.
+    /// Only readable with a password.
+    Encrypted,
+    /// In a variant of the format that is not supported.
     Unsupported,
     NoFreeLetter,
     NoWinFsp,
@@ -100,8 +102,9 @@ words!(read_only: ReadOnly {
     ReadOnly::OldWrapper => "wrapper",
     ReadOnly::Protected => "protected",
     ReadOnly::WriteFailed => "write-failed",
+    ReadOnly::Apfs => "apfs",
 });
-const READ_ONLY: [ReadOnly; 10] = [
+const READ_ONLY: [ReadOnly; 11] = [
     ReadOnly::Requested,
     ReadOnly::NotEjected,
     ReadOnly::JournalUnusable,
@@ -112,29 +115,30 @@ const READ_ONLY: [ReadOnly; 10] = [
     ReadOnly::OldWrapper,
     ReadOnly::Protected,
     ReadOnly::WriteFailed,
+    ReadOnly::Apfs,
 ];
 
 words!(content: Content {
     Content::HfsStandard => "hfs",
-    Content::Apfs => "apfs",
     Content::CoreStorage => "core-storage",
     Content::AppleRaid => "raid",
     _ => "other",
 });
-const CONTENT: [Content; 5] =
-    [Content::HfsStandard, Content::Apfs, Content::CoreStorage, Content::AppleRaid, Content::Other];
+const CONTENT: [Content; 4] = [Content::HfsStandard, Content::CoreStorage, Content::AppleRaid, Content::Other];
 
 words!(problem: Problem {
     Problem::Damaged => "damaged",
     Problem::Unreadable => "unreadable",
+    Problem::Encrypted => "encrypted",
     Problem::Unsupported => "unsupported",
     Problem::NoFreeLetter => "no-letter",
     Problem::NoWinFsp => "no-winfsp",
     Problem::Other => "other",
 });
-const PROBLEM: [Problem; 6] = [
+const PROBLEM: [Problem; 7] = [
     Problem::Damaged,
     Problem::Unreadable,
+    Problem::Encrypted,
     Problem::Unsupported,
     Problem::NoFreeLetter,
     Problem::NoWinFsp,

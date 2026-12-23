@@ -5,7 +5,7 @@
 //! the lock of that file, so copying does not block browsing.
 
 use crate::btree::ForkMap;
-use crate::bytes::be64;
+use crate::bytes::{be16, be32, be64};
 use crate::cache::PAGE;
 use crate::decmpfs::{self, Compressed};
 use crate::device::BlockDevice;
@@ -25,22 +25,25 @@ const COMMIT_AFTER: Duration = Duration::from_secs(4);
 const CLEAN_AFTER: Duration = Duration::from_secs(2);
 /// Files that grow step by step get at most this much additional space in advance.
 const ADVANCE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_LINK_DEPTH: u32 = 16;
-const BACKSLASH: u16 = b'\\' as u16;
+pub(crate) const MAX_LINK_DEPTH: u32 = 16;
+pub(crate) const BACKSLASH: u16 = b'\\' as u16;
 
-/// What Windows wants to know about a file or folder. Dates count seconds since 1904.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What Windows wants to know about a file or folder. Dates are counted like Windows does, in
+/// steps of 100 nanoseconds since 1601. 0 means that a date was never set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
-    pub id: u32,
+    pub id: u64,
     pub folder: bool,
     pub size: u64,
     pub allocated: u64,
-    pub created: u32,
-    pub modified: u32,
-    pub changed: u32,
-    pub accessed: u32,
+    pub created: u64,
+    pub modified: u64,
+    pub changed: u64,
+    pub accessed: u64,
     pub hidden: bool,
     pub read_only: bool,
+    /// Only a placeholder. The contents are somewhere else and cannot be read.
+    pub offline: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -49,7 +52,7 @@ pub struct Entry {
     pub info: Info,
 }
 
-/// Values to change, `None` leaves a value as it is.
+/// Values to change, `None` leaves a value as it is. Dates count seconds since 1904.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Basics {
     pub hidden: Option<bool>,
@@ -130,6 +133,8 @@ pub struct FileSystem {
     bs: u32,
     /// Volumes inside an old wrapper do not start at the beginning of the partition.
     base: u64,
+    /// The header on the disk when the volume was opened.
+    first_header: Option<[u8; VOLUME_HEADER_SIZE]>,
     state: Mutex<State>,
     awake: Condvar,
     /// Newer contents from the journal of a volume that may not be written to.
@@ -148,11 +153,17 @@ struct Found {
     path: Vec<u16>,
 }
 
+fn header_on_disk(dev: &dyn BlockDevice, base: u64) -> Result<[u8; VOLUME_HEADER_SIZE]> {
+    let mut b = [0; VOLUME_HEADER_SIZE];
+    dev.read_at(base + VOLUME_HEADER_OFFSET, &mut b)?;
+    Ok(b)
+}
+
 fn starts_with_dot(name: &[u16]) -> bool {
     name.first() == Some(&(b'.' as u16))
 }
 
-fn split(path: &[u16]) -> impl DoubleEndedIterator<Item = &[u16]> {
+pub(crate) fn split(path: &[u16]) -> impl DoubleEndedIterator<Item = &[u16]> {
     path.split(|&c| c == BACKSLASH).filter(|p| !p.is_empty())
 }
 
@@ -198,27 +209,8 @@ impl State {
         items.retain(|i| !self.vol.is_internal(i));
         let mut list: Vec<(Item, Vec<u16>)> =
             items.into_iter().map(|i| { let shown = names::to_windows(&i.name); (i, shown) }).collect();
-        let mut taken: HashMap<Vec<u16>, usize> = HashMap::with_capacity(list.len());
         // Names without replaced characters keep precedence, because they are looked up first.
-        for literal in [true, false] {
-            for (item, shown) in &mut list {
-                if (unicode::decompose(shown) == item.name) != literal {
-                    continue;
-                }
-                let mut key = self.name_key(shown);
-                let mut n = *taken.get(&key).unwrap_or(&0) + 1;
-                taken.insert(key.clone(), n);
-                if n > 1 {
-                    let plain = shown.clone();
-                    while taken.contains_key(&key) {
-                        *shown = names::numbered(&plain, n);
-                        key = self.name_key(shown);
-                        n += 1;
-                    }
-                    taken.insert(key, 1);
-                }
-            }
-        }
+        names::make_unique(&mut list, |i, shown| unicode::decompose(shown) == i.name, |n| self.name_key(n));
         Ok(list)
     }
 
@@ -377,23 +369,25 @@ impl State {
 
 fn basic_info(rec: &Record, dot: bool) -> Info {
     Info {
-        id: rec.id(),
+        id: rec.id().into(),
         folder: rec.is_folder(),
         size: 0,
         allocated: 0,
-        created: rec.create_date(),
-        modified: rec.content_date(),
-        changed: rec.attribute_date(),
-        accessed: rec.access_date(),
+        created: windows_date(rec.create_date()),
+        modified: windows_date(rec.content_date()),
+        changed: windows_date(rec.attribute_date()),
+        accessed: windows_date(rec.access_date()),
         hidden: dot || rec.is_hidden(),
         // Windows uses this mark on folders for something else entirely.
         read_only: !rec.is_folder() && rec.is_locked(),
+        offline: false,
     }
 }
 
 impl FileSystem {
     pub fn new(vol: Volume) -> Self {
         FileSystem {
+            first_header: header_on_disk(&*vol.dev, vol.base).ok(),
             dev: vol.dev.clone(),
             bs: vol.block_size(),
             base: vol.base,
@@ -452,9 +446,9 @@ impl FileSystem {
         self.bs
     }
 
-    /// Date of formatting, in seconds since 1904.
-    pub fn created(&self) -> u32 {
-        self.lock().vol.header().create_date()
+    /// Date of formatting, as in [`Info`].
+    pub fn created(&self) -> u64 {
+        windows_date(self.lock().vol.header().create_date())
     }
 
     /// Identifies the volume, as far as HFS+ allows that.
@@ -982,17 +976,11 @@ impl FileSystem {
             s.vol.close_cleanly()
         });
         if sleep {
-            s.asleep = Some(self.header_on_disk().ok());
+            // The header changes with every use, so a difference means that somebody else has
+            // written to the drive.
+            s.asleep = Some(header_on_disk(&*self.dev, self.base).ok());
         }
         result
-    }
-
-    /// The header changes with every use, so a difference means that somebody else has
-    /// written to the drive.
-    fn header_on_disk(&self) -> Result<[u8; VOLUME_HEADER_SIZE]> {
-        let mut b = [0; VOLUME_HEADER_SIZE];
-        self.dev.read_at(self.base + VOLUME_HEADER_OFFSET, &mut b)?;
-        Ok(b)
     }
 
     /// The computer is awake again. In the meantime the drive may have been used on a Mac.
@@ -1001,13 +989,21 @@ impl FileSystem {
     pub fn wake_up(&self) -> Result<bool> {
         let mut s = self.lock_even_asleep();
         let Some(before) = &s.asleep else { return Ok(true) };
-        let same = *before == Some(self.header_on_disk()?);
+        let same = *before == Some(header_on_disk(&*self.dev, self.base)?);
         if !same {
             s.vol.read_only = Some(ReadOnly::WriteFailed);
         }
         s.asleep = None;
         self.awake.notify_all();
         Ok(same)
+    }
+
+    /// Whether the disk still holds this volume. Somebody may have formatted it.
+    pub fn is_still_there(&self) -> Result<bool> {
+        let now = header_on_disk(&*self.dev, self.base)?;
+        // Signature, date of formatting and size stay the same for as long as the volume exists.
+        let lasting = |h: &[u8]| (be16(h, 0), be32(h, 16), be32(h, 44));
+        Ok(self.first_header.is_none_or(|h| lasting(&h) == lasting(&now)))
     }
 
     /// Something went badly wrong, or the drive is gone. Nothing more is written from here on.

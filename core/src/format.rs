@@ -17,6 +17,18 @@ pub const ID_FIRST_USER: u32 = 16;
 
 /// Seconds between 1904-01-01 (Mac) and 1970-01-01.
 pub const MAC_EPOCH_TO_UNIX: i64 = 2_082_844_800;
+/// Seconds between 1601-01-01 (Windows) and 1904-01-01.
+const WINDOWS_TO_MAC_EPOCH: u64 = 9_561_628_800;
+
+/// A date in the steps Windows uses: 100 nanoseconds since 1601. 0 means that it was never set.
+pub fn windows_date(mac: u32) -> u64 {
+    if mac == 0 { 0 } else { (u64::from(mac) + WINDOWS_TO_MAC_EPOCH) * 10_000_000 }
+}
+
+/// The opposite of [`windows_date`]. Dates that HFS+ cannot store become the closest one it can.
+pub fn mac_date(windows: u64) -> u32 {
+    u32::try_from((windows / 10_000_000).saturating_sub(WINDOWS_TO_MAC_EPOCH)).unwrap_or(u32::MAX)
+}
 
 /// Now, in the seconds HFS+ counts. Those run out in February 2040.
 pub fn mac_now() -> u32 {

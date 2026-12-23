@@ -31,7 +31,7 @@ pub enum Content {
 
 impl Content {
     pub fn is_readable(self) -> bool {
-        matches!(self, Content::HfsPlus | Content::HfsPlusWrapped)
+        matches!(self, Content::HfsPlus | Content::HfsPlusWrapped | Content::Apfs)
     }
     /// Made by a Mac, so the user should hear about it even if it can't be opened.
     pub fn is_mac(self) -> bool {
@@ -47,6 +47,9 @@ pub struct Partition {
     pub len: u64,
     pub scheme: Scheme,
     pub content: Content,
+    /// What else identifies it in the partition table. If that is different, somebody has
+    /// partitioned the disk again, and the contents are only leftovers.
+    pub mark: Vec<u8>,
 }
 
 /// The type numbers are stored in a mixed byte order. These are the bytes as they are on disk.
@@ -113,15 +116,17 @@ fn read_gpt(dev: &dyn BlockDevice, sector: u64) -> io::Result<Option<Vec<Partiti
         let content = match kind {
             k if k == GPT_CORE_STORAGE => Content::CoreStorage,
             k if k == GPT_RAID => Content::AppleRaid,
-            k if k == GPT_APFS => Content::Apfs,
             k if k == GPT_BOOT => Content::Other,
             k => match probe(dev, offset) {
                 Some(c) => c,
                 None if k == GPT_HFS => Content::HfsPlus,
+                None if k == GPT_APFS => Content::Apfs,
                 None => Content::Other,
             },
         };
-        out.push(Partition { index: i as u32 + 1, offset, len, scheme: Scheme::Gpt, content });
+        // Its type and its own number.
+        let mark = e[..32].to_vec();
+        out.push(Partition { index: i as u32 + 1, offset, len, scheme: Scheme::Gpt, content, mark });
     }
     Ok(Some(out))
 }
@@ -160,7 +165,8 @@ fn read_apm(dev: &dyn BlockDevice) -> io::Result<Option<Vec<Partition>>> {
                 None if kind == "Apple_RAID" => Content::AppleRaid,
                 None => Content::Other,
             };
-            out.push(Partition { index: i as u32 + 1, offset, len, scheme: Scheme::Apm, content });
+            let mark = kind.into_bytes();
+            out.push(Partition { index: i as u32 + 1, offset, len, scheme: Scheme::Apm, content, mark });
         }
         return Ok(Some(out));
     }
@@ -187,7 +193,9 @@ fn read_mbr(dev: &dyn BlockDevice) -> io::Result<Option<Vec<Partition>>> {
             None if kind == MBR_HFS => Content::HfsPlus,
             None => Content::Other,
         };
-        out.push(Partition { index: i as u32 + 1, offset, len: count * sector, scheme: Scheme::Mbr, content });
+        // The number of the disk and the type of the partition.
+        let mark = [&b[440..444], &[kind]].concat();
+        out.push(Partition { index: i as u32 + 1, offset, len: count * sector, scheme: Scheme::Mbr, content, mark });
     }
     Ok(Some(out))
 }
@@ -197,7 +205,8 @@ pub fn scan(dev: &dyn BlockDevice) -> io::Result<Vec<Partition>> {
     if dev.size() < 4096 {
         return Ok(Vec::new());
     }
-    let whole = |content| Partition { index: 0, offset: 0, len: dev.size(), scheme: Scheme::None, content };
+    let whole =
+        |content| Partition { index: 0, offset: 0, len: dev.size(), scheme: Scheme::None, content, mark: Vec::new() };
     // USB adapters sometimes change the sector size a disk was partitioned with, so try both.
     let native = u64::from(dev.sector_size());
     for sector in [native, if native == 4096 { 512 } else { 4096 }] {

@@ -1,6 +1,6 @@
 [package]
 name = "hfsdrive"
-description = "Shows Mac OS Extended (HFS+) drives in Windows Explorer"
+description = "Shows Mac drives (HFS+ and APFS) in Windows Explorer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

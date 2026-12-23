@@ -66,57 +66,20 @@ impl Builder {
             .unwrap();
     }
     fn compressed(&mut self, parent: u32, name: &str, method: u32, data: &[u8]) {
-        const CHUNK: usize = 65536;
         let id = self.vol.create(parent, &w(name), false).unwrap().rec.id();
-        let mut head = b"fpmc".to_vec();
-        head.extend(method.to_le_bytes());
-        head.extend((data.len() as u64).to_le_bytes());
-        let pack = |d: &[u8]| -> Vec<u8> {
-            match method {
-                3 | 4 => miniz_oxide::deflate::compress_to_vec_zlib(d, 6),
-                11 | 12 => {
-                    let mut out = Vec::new();
-                    lzfse_rust::encode_bytes(d, &mut out).unwrap();
-                    out
-                }
-                _ => [&[0x06], d].concat(),
+        let (description, fork) = packed(method, data, |d| match method {
+            3 | 4 => miniz_oxide::deflate::compress_to_vec_zlib(d, 6),
+            11 | 12 => {
+                let mut out = Vec::new();
+                lzfse_rust::encode_bytes(d, &mut out).unwrap();
+                out
             }
-        };
-        let chunks: Vec<Vec<u8>> = data.chunks(CHUNK).map(pack).collect();
-        match method {
-            3 | 7 | 11 => head.extend(&chunks[0]),
-            4 => {
-                let table = 4 + chunks.len() * 8;
-                let mut body = (chunks.len() as u32).to_le_bytes().to_vec();
-                let mut at = table;
-                for c in &chunks {
-                    body.extend((at as u32).to_le_bytes());
-                    body.extend((c.len() as u32).to_le_bytes());
-                    at += c.len();
-                }
-                body.extend(chunks.concat());
-                let mut fork = vec![0u8; 256];
-                put_be32(&mut fork, 0, 256);
-                put_be32(&mut fork, 4, 256 + 4 + body.len() as u32);
-                put_be32(&mut fork, 8, 4 + body.len() as u32);
-                put_be32(&mut fork, 12, 50);
-                fork.extend((body.len() as u32).to_be_bytes());
-                fork.extend(body);
-                fork.extend([0; 50]);
-                self.fork(id, ForkKind::Resource, &fork);
-            }
-            _ => {
-                let mut at = (chunks.len() as u32 + 1) * 4;
-                let mut fork = at.to_le_bytes().to_vec();
-                for c in &chunks {
-                    at += c.len() as u32;
-                    fork.extend(at.to_le_bytes());
-                }
-                fork.extend(chunks.concat());
-                self.fork(id, ForkKind::Resource, &fork);
-            }
+            _ => [&[0x06], d].concat(),
+        });
+        if !fork.is_empty() {
+            self.fork(id, ForkKind::Resource, &fork);
         }
-        self.attribute(id, decmpfs::ATTRIBUTE, &head);
+        self.attribute(id, decmpfs::ATTRIBUTE, &description);
         self.vol.edit(id, |r| r.set_owner_flags(BSD_COMPRESSED)).unwrap();
     }
     /// Several names for the same contents, linked with each other like macOS does it.

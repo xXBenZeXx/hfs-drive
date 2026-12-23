@@ -16,7 +16,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::*;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -34,6 +34,8 @@ struct Fake {
     busy: AtomicBool,
     switched_off: AtomicBool,
     listener: Mutex<Option<Listener>>,
+    /// Volumes for which Windows was asked to take back useless letters, for every time.
+    useless_letters: Mutex<Vec<Vec<(u64, u64)>>>,
 }
 
 impl Fake {
@@ -49,6 +51,7 @@ impl Fake {
             busy: AtomicBool::new(false),
             switched_off: AtomicBool::new(false),
             listener: Mutex::new(None),
+            useless_letters: Mutex::default(),
         })
     }
     fn medium(&self) -> Arc<MemDevice> {
@@ -110,30 +113,46 @@ impl Source for Connection {
         self.0.switched_off.store(true, Ordering::Relaxed);
         Ok(())
     }
+    fn remove_useless_letters(&self, volumes: &[(u64, u64)]) -> bool {
+        self.0.useless_letters.lock().unwrap().push(volumes.to_vec());
+        false
+    }
+}
+
+/// Drive letters for tests that run at the same time. Each one gets three, or has to wait.
+static LETTERS: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+static LETTERS_BACK: Condvar = Condvar::new();
+
+fn take_letters() -> u32 {
+    let mut pool = LETTERS.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let letters = pool.get_or_insert_with(|| {
+            let taken = unsafe { GetLogicalDrives() };
+            let free: Vec<u32> = (3..26).filter(|i| taken >> i & 1 == 0).collect();
+            assert!(free.len() >= 3, "not enough free drive letters");
+            free.chunks_exact(3).map(|c| c.iter().fold(0, |m, i| m | 1 << i)).collect()
+        });
+        match letters.pop() {
+            Some(own) => return own,
+            None => pool = LETTERS_BACK.wait(pool).unwrap_or_else(|e| e.into_inner()),
+        }
+    }
 }
 
 /// A computer with its own memory for settings.
 struct Computer {
     manager: Arc<Manager>,
     key: String,
+    letters: u32,
 }
 
 impl Computer {
     fn new() -> Computer {
-        static NEXT: Mutex<u32> = Mutex::new(0);
-        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-        let n = *next;
-        *next += 1;
-        let key = format!("Software\\HFS Drive Test {} {n}", std::process::id());
+        let letters = take_letters();
+        let key = format!("Software\\HFS Drive Test {} {letters}", std::process::id());
         let manager = Manager::new(Settings::new(HKEY_CURRENT_USER, &key), false);
-        // Tests run at the same time, so each one gets its own three letters.
-        let slot = std::env::var("HFS_TEST_SLOT").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let taken = unsafe { GetLogicalDrives() };
-        let free = (3..26).filter(|i| taken >> i & 1 == 0);
-        let own = free.skip((slot + n) as usize * 3).take(3).fold(0, |m, i| m | 1 << i);
-        assert_ne!(own, 0, "not enough free drive letters");
-        manager.letters_of_user(!own);
-        Computer { manager, key }
+        manager.letters_of_user(!letters);
+        Computer { manager, key, letters }
     }
     fn plug_in(&self, disk: &Arc<Fake>) {
         self.manager.add(format!("{:p}", Arc::as_ptr(disk)), Box::new(Connection(disk.clone())));
@@ -165,6 +184,8 @@ impl Drop for Computer {
     fn drop(&mut self) {
         self.manager.stop();
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&self.key).as_ptr()) };
+        LETTERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().push(self.letters);
+        LETTERS_BACK.notify_one();
     }
 }
 
@@ -181,20 +202,19 @@ const WRITE_PROTECT: i32 = 19;
 
 #[test]
 fn plugging_in_and_allowing_changes() {
-    let mut apfs = vec![0u8; 65536];
-    apfs[32..36].copy_from_slice(b"NXSB");
     let (a, b) = (image("journaled"), image("small512"));
     let mut broken = image("tiny");
     // The catalog is gone, but the header is still there.
     broken[8192..].fill(0xA5);
-    let disk = Fake::new(gpt(512, &[(EFI, &[0; 65536]), (HFS, &a), (APFS, &apfs), (HFS, &b), (HFS, &broken)]));
+    let parts: [(_, &[u8]); 5] = [(EFI, &[0; 65536]), (HFS, &a), (CORE_STORAGE, &[0; 65536]), (HFS, &b), (HFS, &broken)];
+    let disk = Fake::new(gpt(512, &parts));
     let pc = Computer::new();
     pc.plug_in(&disk);
 
     let s = pc.wait("all volumes", |s| s.entries.len() == 4 && matches!(s.entries[3].state, State::Failed(_)));
     let states: Vec<State> = s.entries.iter().map(|e| e.state).collect();
     let untouched = State::Ready(Some(ReadOnly::Requested));
-    assert_eq!(states, [untouched, State::Unsupported(Content::Apfs), untouched, State::Failed(Problem::Damaged)]);
+    assert_eq!(states, [untouched, State::Unsupported(Content::CoreStorage), untouched, State::Failed(Problem::Damaged)]);
     let first = &s.entries[0];
     assert_eq!((first.label.as_str(), first.size, first.external, first.write), ("Test Mac", 64 << 20, true, false));
     assert_ne!(first.letter, s.entries[2].letter);
@@ -233,6 +253,127 @@ fn plugging_in_and_allowing_changes() {
     pc.manager.stop();
     disk.check();
     assert!(pc.manager.board().snapshot().entries.is_empty());
+}
+
+#[test]
+fn apfs_with_several_volumes() {
+    let volume = |name: &str, change: fn(&mut apfs::Volume)| {
+        let mut v = apfs::Volume::new(name);
+        v.file("/Name.txt", name.as_bytes());
+        change(&mut v);
+        v
+    };
+    let mut container = apfs::Container::with(3000, vec![
+        volume("Macintosh HD - Data", |v| v.role = apfs::DATA),
+        volume("Preboot", |v| v.role = apfs::PREBOOT),
+        volume("Geheim", |v| v.encrypted = true),
+        volume("Fotos", |_| {}),
+    ]);
+    let mut broken = vec![0u8; 65536];
+    broken[32..36].copy_from_slice(b"NXSB");
+    let with = |c: &apfs::Container| gpt(512, &[(EFI, &[0; 65536]), (APFS, &c.disk), (APFS, &broken)]);
+    let disk = Fake::new(with(&container));
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+
+    // Every volume has its own letter. Those that only macOS needs are not shown.
+    let s = pc.wait("all volumes", |s| s.entries.len() == 4 && matches!(s.entries[3].state, State::Failed(_)));
+    let shown: Vec<_> = s.entries.iter().map(|e| (e.label.as_str(), e.state, e.letter.is_some())).collect();
+    let ready = State::Ready(Some(ReadOnly::Apfs));
+    assert_eq!(shown, [
+        ("Macintosh HD - Data", ready, true),
+        ("Geheim", State::Failed(Problem::Encrypted), false),
+        ("Fotos", ready, true),
+        ("Fake Disk", State::Failed(Problem::Damaged), false),
+    ]);
+    let (data, photos) = (&s.entries[0], &s.entries[2]);
+    assert_ne!(data.letter, photos.letter);
+    assert_eq!((photos.size, photos.external, photos.write), (3000 * 4096, true, false));
+    for e in [data, photos] {
+        assert_eq!(fs::read(root(e).join("Name.txt")).unwrap(), e.label.as_bytes());
+        assert_eq!(code(fs::write(root(e).join("neu"), b"x")), WRITE_PROTECT);
+    }
+
+    // The wish to write is not even remembered.
+    assert_eq!(pc.manager.set_write(&photos.key, true, false, false), Reply::Done);
+    let now = pc.manager.board().snapshot();
+    assert_eq!((now.entries[2].write, now.entries[2].state), (false, ready));
+
+    // Used on a Mac while the computer was asleep.
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    container.volumes[3].file("/vom Mac.txt", b"vom Mac");
+    container.commit();
+    disk.medium().replace(with(&container));
+    pc.manager.wake_up();
+    let new = root(photos).join("vom Mac.txt");
+    pc.wait("the new file", |_| new.exists());
+    assert_eq!(fs::read(&new).unwrap(), b"vom Mac");
+
+    // All volumes of a disk go together, and each one gets its letter back.
+    assert_eq!(pc.manager.eject(&data.key, false), Reply::Done);
+    assert!(disk.switched_off.load(Ordering::Relaxed));
+    assert!(pc.manager.board().snapshot().entries.iter().all(|e| e.letter.is_none()));
+    pc.pull_out(&disk);
+    pc.wait("empty list", |s| s.entries.is_empty());
+    disk.medium().broken.store(false, Ordering::Relaxed);
+    pc.plug_in(&disk);
+    let again = pc.drives(2);
+    assert_eq!((again[0].letter, again[2].letter), (data.letter, photos.letter));
+    pc.manager.stop();
+    assert!(disk.medium().snapshot() == with(&container), "nothing may be written");
+}
+
+/// Windows gives a new volume a letter, and this program must neither take it away nor write to
+/// the volume.
+#[test]
+fn formatting_the_disk_in_windows() {
+    let (mac, apfs) = (image("journaled"), apfs::Container::with(300, vec![apfs::Volume::new("APFS")]).disk);
+    let parts: [(u8, &[u8]); 2] = [(0xAF, &mac), (0xAF, &apfs)];
+    let disk = Fake::new(mbr(&parts));
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let e = pc.drives(2);
+    assert_eq!(pc.manager.set_write(&e[0].key, true, false, false), Reply::Done);
+    let file = root(&e[0]).join("a.txt");
+    fs::write(&file, b"a").unwrap();
+    assert_eq!(pc.manager.set_write(&e[0].key, false, false, false), Reply::Done);
+    assert_eq!(pc.manager.set_write(&e[0].key, true, false, false), Reply::Done);
+    let places: Vec<(u64, u64)> = scan(&*disk.medium()).unwrap().iter().map(|p| (p.offset, p.len)).collect();
+    // Another drive with a letter appears, like the new volume would. Then the disk is looked at.
+    let another_letter = || {
+        let other = Fake::new(image("small512"));
+        let before = disk.useless_letters.lock().unwrap().len();
+        pc.plug_in(&other);
+        let end = Instant::now() + Duration::from_secs(10);
+        while disk.useless_letters.lock().unwrap().len() == before {
+            assert!(Instant::now() < end, "the disk was not looked at");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pc.pull_out(&other);
+        disk.useless_letters.lock().unwrap().last().unwrap().clone()
+    };
+
+    // Another partition behind the others does not matter.
+    let mac = disk.medium().snapshot()[places[0].0 as usize..][..mac.len()].to_vec();
+    disk.medium().replace(mbr(&[(0xAF, &mac), (0xAF, &apfs), (0x07, &[0; 65536])]));
+    assert_eq!(another_letter(), places);
+    assert_eq!(fs::read(&file).unwrap(), b"a");
+
+    // The first one now belongs to Windows. What was in it is still there, as after a quick format.
+    let formatted = mbr(&[(0x07, &mac), (0xAF, &apfs)]);
+    disk.medium().replace(formatted.clone());
+    assert_eq!(another_letter(), places[1..]);
+    let s = pc.wait("one drive", |s| s.entries.len() == 1);
+    assert_eq!((s.entries[0].label.as_str(), s.entries[0].letter), ("APFS", e[1].letter));
+    assert!(!root(&e[0]).exists());
+
+    // The type is still the same, but the contents are not.
+    disk.medium().replace(mbr(&[(0x07, &mac), (0xAF, &[0; 300 * 4096])]));
+    assert_eq!(another_letter(), []);
+    pc.wait("empty list", |s| s.entries.is_empty());
+    assert_eq!(s.notices, []);
+    pc.manager.stop();
+    assert!(disk.medium().snapshot()[..2048 * 512 + mac.len()] == formatted[..2048 * 512 + mac.len()]);
 }
 
 #[test]

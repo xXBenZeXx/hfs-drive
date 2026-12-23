@@ -161,7 +161,7 @@ pub fn install() -> io::Result<()> {
             }
             other => other?,
         };
-        let mut text = wide("Shows Mac OS Extended (HFS+) drives in the Explorer.");
+        let mut text = wide("Shows drives with the formats Mac OS Extended (HFS+) and APFS in the Explorer.");
         let description = SERVICE_DESCRIPTIONW { lpDescription: text.as_mut_ptr() };
         win::ok(ChangeServiceConfig2W(service.0, SERVICE_CONFIG_DESCRIPTION, (&raw const description).cast()))?;
         // After a crash, Windows starts it again.

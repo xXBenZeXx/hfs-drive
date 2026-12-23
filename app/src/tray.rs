@@ -9,7 +9,8 @@ use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
 use std::io;
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, QueryDosDeviceW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,6 +28,8 @@ const WM_CALL: u32 = WM_APP + 4;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// Time for the user to read a message although no drive is left.
 const LINGER: u32 = 20_000;
+/// Drives that appear within this time share a message, because Windows only shows the last one.
+const TOGETHER: Duration = Duration::from_secs(5);
 
 /// What another program, usually the start menu or the setup, wants from this one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,8 +76,10 @@ struct App {
     last_notice: u64,
     /// Drive letters at the last look.
     letters: u32,
-    /// Volume that the message on the screen is about.
-    message_about: Option<String>,
+    /// Volumes that the message on the screen is about.
+    message_about: Vec<String>,
+    /// Volumes that have just appeared.
+    announced: Vec<(Instant, String)>,
     /// Has to wait until the service has answered.
     waiting: Option<Call>,
     taskbar_created: u32,
@@ -148,9 +153,16 @@ fn update_icon() {
     app(|a| a.visible = visible);
 }
 
-fn message(about: Option<&Entry>, title: &str, body: &str, warning: bool) {
+/// Windows fetches the picture of a message a little later, and shows nothing at all if it is
+/// gone by then. So there is one for the whole time the program runs.
+fn message_icon() -> HICON {
+    static ICON: OnceLock<usize> = OnceLock::new();
+    *ICON.get_or_init(|| dialog::program_icon(true) as usize) as HICON
+}
+
+fn message(about: &[Entry], title: &str, body: &str, warning: bool) {
     let window = app(|a| {
-        a.message_about = about.map(|e| e.key.clone());
+        a.message_about = about.iter().map(|e| e.key.clone()).collect();
         a.lingering = true;
         a.window
     });
@@ -165,33 +177,49 @@ fn message(about: Option<&Entry>, title: &str, body: &str, warning: bool) {
             d.dwInfoFlags = NIIF_WARNING;
         } else {
             d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
-            d.hBalloonIcon = dialog::program_icon(true);
+            d.hBalloonIcon = message_icon();
         }
         Shell_NotifyIconW(NIM_MODIFY, &d);
-        if !d.hBalloonIcon.is_null() {
-            DestroyIcon(d.hBalloonIcon);
-        }
     }
 }
 
 // ---- news from the service ----
 
 fn announce(e: &Entry) {
+    if matches!(e.state, State::Opening | State::Ejected) {
+        return;
+    }
+    let recent: Vec<String> = app(|a| {
+        a.announced.retain(|(when, key)| when.elapsed() < TOGETHER && *key != e.key);
+        a.announced.push((Instant::now(), e.key.clone()));
+        a.announced.iter().map(|(_, key)| key.clone()).collect()
+    });
+    let together: Vec<Entry> = entries().into_iter().filter(|e| recent.contains(&e.key)).collect();
+    // An error while writing is worth a message of its own.
+    if together.len() > 1 && e.state != State::Ready(Some(ReadOnly::WriteFailed)) {
+        let n = together.len();
+        let line = |e: &Entry| match e.letter {
+            Some(_) => text::name(e),
+            None => format!("{}: {}", text::name(e), text::state(e)),
+        };
+        let list = together.iter().map(line).collect::<Vec<_>>().join("\n");
+        return message(&together, &t!("{n} Mac drives", "{n} Mac-Laufwerke"), &list, false);
+    }
+    let about = std::slice::from_ref(e);
     match e.state {
         State::Ready(None) => message(
-            Some(e),
+            about,
             &text::name(e),
             &t!("Files can be copied and changed. Click here to open the drive.", "Dateien lassen sich kopieren und ändern. Hier klicken, um das Laufwerk zu öffnen."),
             false,
         ),
-        State::Ready(Some(ReadOnly::Requested)) => message(
-            Some(e),
+        State::Ready(Some(ReadOnly::Requested | ReadOnly::Apfs)) => message(
+            about,
             &text::name(e),
             &t!("Files can be copied from this drive. Click here to open it.", "Dateien lassen sich von diesem Laufwerk kopieren. Hier klicken, um es zu öffnen."),
             false,
         ),
-        State::Opening | State::Ejected => {}
-        _ => message(Some(e), &text::name(e), &text::explanation(e), !matches!(e.state, State::Ready(_))),
+        _ => message(about, &text::name(e), &text::explanation(e), !matches!(e.state, State::Ready(_))),
     }
 }
 
@@ -251,7 +279,7 @@ fn on_news(new: Option<Snapshot>) {
     }
     for (_, kind, label) in new.notices.iter().filter(|n| n.0 > last) {
         let (title, body) = text::notice(*kind, label);
-        message(None, &title, &body, true);
+        message(&[], &title, &body, true);
     }
 }
 
@@ -367,7 +395,7 @@ fn on_answer(a: Answer) {
         (_, Err(e)) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => {}
         (_, Err(_)) => failure(t!("That did not work", "Das hat nicht geklappt"), text::no_service()),
         (Request::Eject { .. }, Ok(Reply::Done)) => message(
-            None,
+            &[],
             &t!("{label} was ejected", "{label} wurde ausgeworfen"),
             &if a.entry.external {
                 t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden.")
@@ -377,7 +405,7 @@ fn on_answer(a: Answer) {
             false,
         ),
         (Request::Eject { .. }, Ok(Reply::DoneStillConnected)) => message(
-            None,
+            &[],
             &t!("{label} was ejected", "{label} wurde ausgeworfen"),
             &t!(
                 "Windows still uses the disk. Before you unplug it, use “Safely Remove Hardware” in the taskbar.",
@@ -389,7 +417,7 @@ fn on_answer(a: Answer) {
             let now = Entry { state: a.state.unwrap_or(State::Ejected), write: true, ..a.entry.clone() };
             match now.state {
                 State::Ready(None) => message(
-                    Some(&now),
+                    std::slice::from_ref(&now),
                     &name,
                     &t!("Writing is allowed now. Always eject the drive before you unplug it.", "Schreiben ist jetzt erlaubt. Das Laufwerk vor dem Abziehen immer auswerfen."),
                     false,
@@ -448,6 +476,7 @@ enum Action {
 
 fn actions(e: &Entry) -> Vec<Action> {
     match e.state {
+        State::Ready(Some(ReadOnly::Apfs)) => vec![Action::Open, Action::Eject],
         State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
@@ -508,6 +537,9 @@ fn show_menu(x: i32, y: i32) {
             if e.state == State::Opening {
                 add(MF_GRAYED, 0, &t!("    is being opened …", "    wird geöffnet …"));
             }
+            if e.state == State::Ready(Some(ReadOnly::Apfs)) {
+                add(MF_GRAYED, 0, &t!("    Read-only, because it uses APFS", "    Nur Lesen, weil es APFS verwendet"));
+            }
             for a in actions(e) {
                 let id = 16 + i * 8 + a as usize;
                 match a {
@@ -550,8 +582,8 @@ fn show_about() {
     Dialog {
         headline: format!("{} {version}", text::NAME),
         text: t!(
-            "Shows drives with the Mac format Mac OS Extended (HFS+) in the Explorer.\n\nUses {winfsp}\n<a href=\"{link}\">{link}</a>",
-            "Zeigt Laufwerke mit dem Mac-Format Mac OS Extended (HFS+) im Explorer.\n\nVerwendet {winfsp}\n<a href=\"{link}\">{link}</a>",
+            "Shows drives with the Mac formats Mac OS Extended (HFS+) and APFS in the Explorer.\n\nUses {winfsp}\n<a href=\"{link}\">{link}</a>",
+            "Zeigt Laufwerke mit den Mac-Formaten Mac OS Extended (HFS+) und APFS im Explorer.\n\nVerwendet {winfsp}\n<a href=\"{link}\">{link}</a>",
         ),
         footer: t!("<a href=\"log\">Open the log file</a>", "<a href=\"log\">Protokolldatei öffnen</a>"),
         ..Dialog::default()
@@ -614,8 +646,8 @@ fn show_all() {
         },
         text: if list.is_empty() {
             t!(
-                "Connect a drive with the format Mac OS Extended (HFS+). It then appears in the Explorer with its own drive letter.",
-                "Ein Laufwerk mit dem Format Mac OS Extended (HFS+) anschließen. Es erscheint dann mit einem eigenen Laufwerksbuchstaben im Explorer.",
+                "Connect a drive with the format Mac OS Extended (HFS+) or APFS. It then appears in the Explorer with its own drive letter.",
+                "Ein Laufwerk mit dem Format Mac OS Extended (HFS+) oder APFS anschließen. Es erscheint dann mit einem eigenen Laufwerksbuchstaben im Explorer.",
             )
         } else {
             String::new()
@@ -655,12 +687,16 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT => {
                 show_menu(w as u16 as i16 as i32, (w >> 16) as u16 as i16 as i32);
             }
-            NIN_BALLOONUSERCLICK => {
-                if let Some(e) = app(|a| a.message_about.take()).and_then(|k| entry(&k)) {
-                    let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested)));
-                    if ready { run_action(Action::Open, &e) } else if !dialog::is_open() { show_entry(&e) }
+            NIN_BALLOONUSERCLICK => match &app(|a| std::mem::take(&mut a.message_about))[..] {
+                [] => {}
+                [key] => {
+                    if let Some(e) = entry(key) {
+                        let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs)));
+                        if ready { run_action(Action::Open, &e) } else if !dialog::is_open() { show_entry(&e) }
+                    }
                 }
-            }
+                _ => on_call(Call::Show),
+            },
             _ => {}
         },
         WM_NEWS => on_news(*unsafe { Box::from_raw(l as *mut Option<Snapshot>) }),
@@ -756,7 +792,8 @@ pub fn run(call: Call) -> io::Result<()> {
             lingering: false,
             last_notice: 0,
             letters: GetLogicalDrives(),
-            message_about: None,
+            message_about: Vec::new(),
+            announced: Vec::new(),
             waiting: Some(call),
             taskbar_created: created,
         }));

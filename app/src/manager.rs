@@ -10,10 +10,10 @@ use crate::protocol::{Entry, Notice, Problem, Reply, Snapshot, State};
 use crate::settings::Settings;
 use crate::winfsp::Api;
 use hfsplus::Error;
+use hfsplus::any::FileSystem;
+use hfsplus::apfs::container::Container;
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
-use hfsplus::fs::FileSystem;
-use hfsplus::partition::{self, Partition};
-use hfsplus::volume::Volume;
+use hfsplus::partition::{self, Content, Partition};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -205,8 +205,11 @@ enum Message {
     Stop,
 }
 
+/// A volume.
 struct Slot {
     part: Partition,
+    /// Which one it is in its partition. Only APFS can have several there.
+    number: Option<usize>,
     entry: Entry,
     /// Name for the settings. Known once the volume was opened.
     id: Option<String>,
@@ -244,8 +247,14 @@ fn problem(e: &Error) -> Problem {
         Error::Io(_) => Problem::Unreadable,
         Error::Corrupt(_) => Problem::Damaged,
         Error::Unsupported(_) => Problem::Unsupported,
+        Error::Encrypted => Problem::Encrypted,
         _ => Problem::Other,
     }
+}
+
+/// Runs something that reads unknown contents. An unexpected error must not end the thread.
+fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Corrupt("unexpected contents".into())))
 }
 
 impl Worker {
@@ -341,18 +350,24 @@ impl Worker {
             Vec::new()
         });
         for part in parts.into_iter().filter(|p| p.content.is_mac()) {
-            let entry = Entry {
-                key: format!("{}.{}", self.number, part.index),
-                letter: None,
-                label: self.info.name.clone(),
-                size: part.len,
-                external: self.info.external,
-                locked: false,
-                write: false,
-                state: if part.content.is_readable() { State::Opening } else { State::Unsupported(part.content) },
-            };
             crate::log!("disk {} ({}), partition {}: {:?}", self.number, self.info.name, part.index, part.content);
-            self.slots.push(Slot { part, entry, id: None, drive: None, lent: false });
+            for (number, label) in self.volumes(&part) {
+                let mut key = format!("{}.{}", self.number, part.index);
+                if let Some(n) = number {
+                    key += &format!(".{n}");
+                }
+                let entry = Entry {
+                    key,
+                    letter: None,
+                    label,
+                    size: part.len,
+                    external: self.info.external,
+                    locked: false,
+                    write: false,
+                    state: if part.content.is_readable() { State::Opening } else { State::Unsupported(part.content) },
+                };
+                self.slots.push(Slot { part: part.clone(), number, entry, id: None, drive: None, lent: false });
+            }
         }
         self.publish();
         self.check_letters();
@@ -362,11 +377,43 @@ impl Worker {
         }
     }
 
-    /// Windows may take a moment until it gives a letter to something it cannot read.
+    /// The volumes in a partition that are meant for the user, with their numbers and names.
+    fn volumes(&self, part: &Partition) -> Vec<(Option<usize>, String)> {
+        let unnamed = |number| (number, self.info.name.clone());
+        if part.content != Content::Apfs {
+            return vec![unnamed(None)];
+        }
+        let open = || Container::open(Arc::new(SubDevice::new(self.source.open(false)?, part.offset, part.len)));
+        let Ok(container) = guarded(open) else {
+            // Opening any volume leads to the same error, and then the user hears about it.
+            return vec![unnamed(Some(0))];
+        };
+        let volumes = container.volumes().into_iter().filter(|(_, v)| !v.as_ref().is_ok_and(|v| v.is_internal()));
+        volumes.map(|(n, v)| v.map_or_else(|_| unnamed(Some(n)), |v| (Some(n), v.label()))).collect()
+    }
+
+    /// Something about the drive letters of the computer is different. Windows may take a moment
+    /// until it gives a letter to something it cannot read. Or somebody has formatted the disk,
+    /// then the letter belongs to the new volume, and nothing must be written to it from here.
     fn check_letters(&mut self) {
         let letters = unsafe { GetLogicalDrives() };
         if self.slots.is_empty() || letters == self.letters {
             return;
+        }
+        // Without an answer from the disk, nothing is certain, so this has to wait.
+        let Ok(parts) = self.partitions() else { return };
+        for i in (0..self.slots.len()).rev() {
+            let s = &self.slots[i];
+            let listed = parts.contains(&s.part);
+            match s.drive.as_ref().map_or(Ok(true), |d| d.fs().is_still_there()) {
+                Ok(there) if there && listed => {}
+                Err(Error::Io(_)) if listed => return,
+                _ => {
+                    crate::log!("{} is no longer there, somebody has changed the disk", s.entry.key);
+                    self.give_up(i);
+                    self.slots.remove(i);
+                }
+            }
         }
         self.letters = letters;
         let volumes: Vec<(u64, u64)> = self.slots.iter().map(|s| (s.part.offset, s.part.len)).collect();
@@ -432,23 +479,19 @@ impl Worker {
     fn open_volume(&mut self, i: usize) -> Result<Drive, (Problem, String)> {
         let failed = |e: Error| (problem(&e), e.to_string());
         let locked = self.source.is_write_protected();
-        let part = self.slots[i].part.clone();
-        let open = |write: bool| -> Result<(FileSystem, u32), Error> {
-            let dev = self.source.open(write)?;
-            let sector = dev.sector_size();
-            Ok((FileSystem::new(Volume::open(Arc::new(SubDevice::new(dev, part.offset, part.len)), write)?), sector))
-        };
-        // An unexpected error in there must not end this thread.
-        let open = |write| {
-            catch_unwind(AssertUnwindSafe(|| open(write))).unwrap_or_else(|_| Err(Error::Corrupt("unexpected contents".into())))
+        let (part, number) = (self.slots[i].part.clone(), self.slots[i].number);
+        let open = |write: bool| {
+            guarded(|| {
+                let dev = self.source.open(write)?;
+                let sector = dev.sector_size();
+                let part = Arc::new(SubDevice::new(dev, part.offset, part.len));
+                Ok((FileSystem::open_volume(part, number, write)?, sector))
+            })
         };
         let (mut fs, mut sector) = open(false).map_err(failed)?;
         let label = fs.volume_info().map_err(failed)?.label;
-        let id = match fs.mac_id() {
-            0 => format!("{:08x}", fs.serial()),
-            n => format!("{n:016x}"),
-        };
-        let write = self.shared.settings.write(&id);
+        let id = fs.id();
+        let write = part.content != Content::Apfs && self.shared.settings.write(&id);
         if write && !locked {
             // First closed, then opened again, because both at once would be two opinions about one volume.
             drop(fs);
@@ -548,6 +591,11 @@ impl Worker {
     fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
         let Some(i) = self.slot(key) else { return Reply::Unknown };
         let Some(id) = self.slots[i].id.clone() else { return Reply::Unknown };
+        if on && self.slots[i].part.content == Content::Apfs {
+            // The state already says why. If the wish was noted, a later version that can write
+            // would start doing so without being asked.
+            return Reply::Done;
+        }
         if on && !self.info.external && !admin {
             return Reply::NeedsAdmin;
         }
@@ -588,6 +636,14 @@ impl Worker {
         }
     }
 
+    /// Closes a volume that does not exist any more, without writing anything.
+    fn give_up(&mut self, i: usize) {
+        if let Some(d) = self.slots[i].drive.take() {
+            d.fs().give_up();
+            lock(&self.shared.letters).ours.remove(&d.letter());
+        }
+    }
+
     /// The disk was unplugged. Whatever was not written yet is lost.
     fn vanished(&mut self) {
         for i in 0..self.slots.len() {
@@ -595,10 +651,7 @@ impl Worker {
             if unfinished {
                 self.shared.board.notice(Notice::Unplugged, &self.slots[i].entry.label);
             }
-            if let Some(d) = self.slots[i].drive.take() {
-                d.fs().give_up();
-                lock(&self.shared.letters).ours.remove(&d.letter());
-            }
+            self.give_up(i);
         }
         self.watch = None;
     }

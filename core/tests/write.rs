@@ -1,6 +1,7 @@
 //! Changes to volumes, judged by Apple's own checker.
 mod support;
 use hfsplus::Error;
+use hfsplus::format::windows_date;
 use hfsplus::fs::Basics;
 use hfsplus::volume::{ReadOnly, Volume};
 use support::*;
@@ -306,7 +307,8 @@ fn attributes_and_dates() {
     fs.unmount().unwrap();
     let (_, fs) = mount(dev.snapshot(), false);
     let i = fs.lookup(&w("\\a")).unwrap();
-    assert_eq!((i.created, i.modified, i.hidden, i.read_only), (3_000_000_001, 3_000_000_002, true, true));
+    let (created, modified) = (windows_date(3_000_000_001), windows_date(3_000_000_002));
+    assert_eq!((i.created, i.modified, i.hidden, i.read_only), (created, modified, true, true));
     assert!(fs.lookup(&w("\\.punkt")).unwrap().hidden);
     fsck("dates", dev.snapshot());
 }

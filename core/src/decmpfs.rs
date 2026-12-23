@@ -6,7 +6,7 @@
 use crate::bytes::*;
 use crate::error::{Error, Result};
 use crate::format::{ForkKind, Record};
-use crate::volume::{ForkReader, Volume};
+use crate::volume::Volume;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
@@ -22,10 +22,27 @@ enum Codec {
     Lzfse,
 }
 
+/// The resource fork of a file, however the file system keeps it.
+pub trait Fork: Send + Sync {
+    fn size(&self) -> u64;
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+impl Fork for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        let from = usize::try_from(at).ok().and_then(|at| self.get(at..)).and_then(|b| b.get(..buf.len()));
+        buf.copy_from_slice(from.ok_or_else(|| damaged("contents end too early"))?);
+        Ok(())
+    }
+}
+
 enum Source {
     Inline(Vec<u8>),
     /// The resource fork with position and length of every chunk.
-    Chunks(ForkReader, Vec<(u64, u32)>),
+    Chunks(Box<dyn Fork>, Vec<(u64, u32)>),
 }
 
 /// The readable contents of a compressed file.
@@ -42,22 +59,32 @@ fn damaged(what: &str) -> Error {
 }
 
 fn describe(vol: &mut Volume, rec: &Record) -> Result<Vec<u8>> {
-    let a = vol.attribute(rec.id(), ATTRIBUTE)?.ok_or_else(|| damaged("description is missing"))?;
-    if a.len() < HEADER || &a[..4] != b"fpmc" {
+    vol.attribute(rec.id(), ATTRIBUTE)?.ok_or_else(|| damaged("description is missing"))
+}
+
+/// Size of the contents, according to the description.
+pub fn unpacked_size(description: &[u8]) -> Result<u64> {
+    if description.len() < HEADER || &description[..4] != b"fpmc" {
         return Err(damaged("description is unreadable"));
     }
-    Ok(a)
+    Ok(le64(description, 8))
 }
 
 /// Size of the contents, without preparing to read them.
 pub fn size(vol: &mut Volume, rec: &Record) -> Result<u64> {
-    Ok(le64(&describe(vol, rec)?, 8))
+    unpacked_size(&describe(vol, rec)?)
 }
 
 impl Compressed {
     pub fn open(vol: &mut Volume, rec: &Record) -> Result<Self> {
-        let a = describe(vol, rec)?;
-        let (method, size) = (le32(&a, 4), le64(&a, 8));
+        let description = describe(vol, rec)?;
+        Compressed::new(&description, || Ok(Box::new(vol.reader(rec, ForkKind::Resource)?)))
+    }
+
+    /// `fork` is only called if the contents are in the resource fork.
+    pub fn new(a: &[u8], fork: impl FnOnce() -> Result<Box<dyn Fork>>) -> Result<Self> {
+        let size = unpacked_size(a)?;
+        let method = le32(a, 4);
         let codec = match method {
             1 | 9 | 10 => Codec::Plain,
             3 | 4 => Codec::Zlib,
@@ -66,8 +93,8 @@ impl Compressed {
             m => return Err(Error::Unsupported(format!("files compressed with method {m}"))),
         };
         let source = if matches!(method, 4 | 8 | 10 | 12) {
-            let fork = vol.reader(rec, ForkKind::Resource)?;
-            let chunks = if method == 4 { zlib_table(&fork)? } else { offset_table(&fork, size)? };
+            let fork = fork()?;
+            let chunks = if method == 4 { zlib_table(&*fork)? } else { offset_table(&*fork, size)? };
             if (chunks.len() as u64) < size.div_ceil(CHUNK) {
                 return Err(damaged("chunks are missing"));
             }
@@ -120,22 +147,22 @@ impl Compressed {
 }
 
 /// Checks a chunk list against the size of the resource fork.
-fn checked(fork: &ForkReader, at: u64, len: u64) -> Result<(u64, u32)> {
+fn checked(fork: &dyn Fork, at: u64, len: u64) -> Result<(u64, u32)> {
     // A chunk is never larger than its contents plus a marker, but leave some room.
-    if len > 2 * CHUNK || at.checked_add(len).is_none_or(|end| end > fork.map.size) {
+    if len > 2 * CHUNK || at.checked_add(len).is_none_or(|end| end > fork.size()) {
         return Err(damaged("chunk list is wrong"));
     }
     Ok((at, len as u32))
 }
 
 /// zlib files keep their chunks inside a classic resource, with a list of (position, length).
-fn zlib_table(fork: &ForkReader) -> Result<Vec<(u64, u32)>> {
+fn zlib_table(fork: &dyn Fork) -> Result<Vec<(u64, u32)>> {
     let mut b = [0u8; 4];
     fork.read(0, &mut b)?;
     let base = u64::from(be32(&b, 0)) + 4;
     fork.read(base, &mut b)?;
     let count = u64::from(le32(&b, 0));
-    if base + 4 + count * 8 > fork.map.size {
+    if base + 4 + count * 8 > fork.size() {
         return Err(damaged("chunk list is too long"));
     }
     let mut table = vec![0u8; count as usize * 8];
@@ -144,9 +171,9 @@ fn zlib_table(fork: &ForkReader) -> Result<Vec<(u64, u32)>> {
 }
 
 /// The other methods start with the positions of all chunks and of the end.
-fn offset_table(fork: &ForkReader, size: u64) -> Result<Vec<(u64, u32)>> {
+fn offset_table(fork: &dyn Fork, size: u64) -> Result<Vec<(u64, u32)>> {
     let count = size.div_ceil(CHUNK);
-    if (count + 1).saturating_mul(4) > fork.map.size {
+    if (count + 1).saturating_mul(4) > fork.size() {
         return Err(damaged("chunk list is too long"));
     }
     let mut table = vec![0u8; (count as usize + 1) * 4];

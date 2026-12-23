@@ -4,7 +4,9 @@ use crate::mountmgr;
 use crate::win::{self, chars, wide};
 use crate::winfsp::{self, Api, DirInfo, FileInfo, Interface, OpenFileInfo, RawFileSystem, VolumeParams, flag, valid};
 use hfsplus::Error;
-use hfsplus::fs::{Basics, Entry, FileSystem, Handle, Info};
+use hfsplus::any::{FileSystem, Handle};
+use hfsplus::format::{mac_date, mac_now};
+use hfsplus::fs::{Basics, Entry, Info};
 use hfsplus::volume::ReadOnly;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -31,21 +33,10 @@ const FILE_DIRECTORY_FILE: u32 = 1;
 const CHANGES_CONTENT: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
 const USES_CONTENT: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE;
 
-/// Seconds between 1601, where Windows starts counting, and 1904, where the Mac does.
-const MAC_EPOCH: u64 = 9_561_628_800;
-
-fn filetime(mac: u32) -> u64 {
-    // Zero means that the date was never set.
-    if mac == 0 { 0 } else { (u64::from(mac) + MAC_EPOCH) * 10_000_000 }
-}
-
-fn mac_time(filetime: u64) -> Option<u32> {
+/// A new date for a file, if Windows gives one.
+fn new_date(windows: u64) -> Option<u32> {
     // Zero and -1 both mean "leave it alone".
-    if filetime == 0 || filetime > i64::MAX as u64 {
-        return None;
-    }
-    let seconds = (filetime / 10_000_000).saturating_sub(MAC_EPOCH);
-    Some(u32::try_from(seconds).unwrap_or(u32::MAX))
+    (windows != 0 && windows <= i64::MAX as u64).then(|| mac_date(windows))
 }
 
 /// A Windows error code for the result of an operation.
@@ -65,6 +56,8 @@ impl From<Error> for Status {
             },
             Error::Corrupt(_) => STATUS_FILE_CORRUPT_ERROR,
             Error::Unsupported(_) => STATUS_NOT_SUPPORTED,
+            Error::Encrypted => STATUS_FILE_ENCRYPTED,
+            Error::OnlyInCloud => STATUS_FILE_IS_OFFLINE,
             Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
             Error::PathNotFound => STATUS_OBJECT_PATH_NOT_FOUND,
             Error::Exists => STATUS_OBJECT_NAME_COLLISION,
@@ -134,6 +127,9 @@ fn attributes(i: &Info) -> u32 {
     if i.read_only {
         a |= FILE_ATTRIBUTE_READONLY;
     }
+    if i.offline {
+        a |= FILE_ATTRIBUTE_OFFLINE;
+    }
     if a == 0 { FILE_ATTRIBUTE_NORMAL } else { a }
 }
 
@@ -143,11 +139,11 @@ fn file_info(i: &Info) -> FileInfo {
         reparse_tag: 0,
         allocation_size: i.allocated,
         file_size: i.size,
-        creation_time: filetime(i.created),
-        last_access_time: filetime(i.accessed),
-        last_write_time: filetime(i.modified),
-        change_time: filetime(i.changed),
-        index_number: u64::from(i.id),
+        creation_time: i.created,
+        last_access_time: i.accessed,
+        last_write_time: i.modified,
+        change_time: i.changed,
+        index_number: i.id,
         hard_links: 0,
         ea_size: 0,
     }
@@ -248,14 +244,15 @@ unsafe fn finish_open(
 ) {
     unsafe {
         (*out).info = file_info(info);
-        let same = same_for_windows(name, &h.path);
+        let path = h.path();
+        let same = same_for_windows(name, path);
         let room = usize::from((*out).normalized_name_size) / 2;
         // WinFsp only accepts a name that differs in case.
-        if same && !(*out).normalized_name.is_null() && h.path.len() <= room {
-            std::ptr::copy_nonoverlapping(h.path.as_ptr(), (*out).normalized_name, h.path.len());
-            (*out).normalized_name_size = h.path.len() as u16 * 2;
+        if same && !(*out).normalized_name.is_null() && path.len() <= room {
+            std::ptr::copy_nonoverlapping(path.as_ptr(), (*out).normalized_name, path.len());
+            (*out).normalized_name_size = path.len() as u16 * 2;
         }
-        if (h.linked || !same) && s.fs.read_only().is_none() {
+        if (h.is_linked() || !same) && s.fs.read_only().is_none() {
             // The same contents can change under a different name, so Windows must not cache them.
             const DISABLE_CACHE_AT: usize = 124;
             let context = (s.api.operation_context)();
@@ -357,7 +354,7 @@ unsafe extern "system" fn cleanup(fs: Fs, ctx: Ctx, name: *const u16, flags: u32
         if flags & DELETE != 0 {
             s.fs.delete(chars(name))?;
         } else if flags & (SET_LAST_WRITE_TIME | SET_CHANGE_TIME) != 0 {
-            let now = |bit| (flags & bit != 0).then(hfsplus::format::mac_now);
+            let now = |bit| (flags & bit != 0).then(mac_now);
             let basics = Basics {
                 modified: now(SET_LAST_WRITE_TIME),
                 changed: now(SET_CHANGE_TIME),
@@ -452,10 +449,10 @@ unsafe extern "system" fn set_basic_info(
         let basics = Basics {
             hidden: on(FILE_ATTRIBUTE_HIDDEN),
             read_only: on(FILE_ATTRIBUTE_READONLY),
-            created: mac_time(created),
-            modified: mac_time(modified),
-            changed: mac_time(changed),
-            accessed: mac_time(accessed),
+            created: new_date(created),
+            modified: new_date(modified),
+            changed: new_date(changed),
+            accessed: new_date(accessed),
         };
         put_info(out, &s.fs.set_basics(&opened(ctx).handle, &basics)?);
         Ok(())
@@ -486,7 +483,7 @@ unsafe extern "system" fn get_security(fs: Fs, _ctx: Ctx, out: *mut c_void, size
 /// Everything in a folder, including the entries for the folder itself and the one above.
 fn listing(s: &Shared, o: &Open) -> Result<Vec<Entry>, Error> {
     let mut list = s.fs.list(&o.handle)?;
-    if o.handle.path.len() > 1 {
+    if o.handle.path().len() > 1 {
         let dots = |n: usize| vec![u16::from(b'.'); n];
         list.push(Entry { name: dots(1), info: s.fs.info(&o.handle) });
         list.push(Entry { name: dots(2), info: s.fs.parent_info(&o.handle)? });
@@ -582,9 +579,6 @@ static INTERFACE: Interface = Interface {
     reserved: [0; 31],
 };
 
-/// Name of the file system as Windows shows it.
-pub const FILE_SYSTEM_NAME: &str = "HFS+";
-
 /// A volume with a drive letter.
 pub struct Drive {
     shared: Box<Shared>,
@@ -626,7 +620,7 @@ fn volume_params(fs: &FileSystem, sector: u32) -> VolumeParams {
     // On removable drives, a finished copy has to be a finished copy.
     flags |= if writable { flag::FLUSH_AND_PURGE_ON_CLEANUP } else { flag::READ_ONLY_VOLUME };
     let mut name = [0; 16];
-    for (to, from) in name.iter_mut().zip(FILE_SYSTEM_NAME.encode_utf16()) {
+    for (to, from) in name.iter_mut().zip(fs.format().encode_utf16()) {
         *to = from;
     }
     VolumeParams {
@@ -634,7 +628,7 @@ fn volume_params(fs: &FileSystem, sector: u32) -> VolumeParams {
         sector_size: sector as u16,
         sectors_per_allocation_unit: (fs.block_size() / sector).clamp(1, 0xFFFF) as u16,
         max_component_length: 255,
-        volume_creation_time: filetime(fs.created()),
+        volume_creation_time: fs.created(),
         volume_serial_number: fs.serial(),
         transact_timeout: 0,
         irp_timeout: 0,

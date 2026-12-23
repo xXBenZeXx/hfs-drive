@@ -1,0 +1,491 @@
+//! Reading APFS volumes. The containers are put together in `support/apfs.rs`.
+
+mod support;
+
+use hfsplus::Error;
+use hfsplus::any::FileSystem;
+use hfsplus::apfs::blocks::checksum;
+use hfsplus::apfs::container::Container;
+use hfsplus::device::BlockDevice;
+use hfsplus::fs::{Basics, Info};
+use hfsplus::volume::ReadOnly;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use support::apfs::{self, *};
+use support::*;
+
+fn open(disk: Vec<u8>, number: usize) -> hfsplus::Result<FileSystem> {
+    FileSystem::open_volume(MemDevice::new(disk), Some(number), false)
+}
+
+/// Opens a container with a single volume.
+fn single(blocks: usize, v: Volume) -> FileSystem {
+    open(apfs::Container::with(blocks, vec![v]).disk, 0).unwrap()
+}
+
+#[track_caller]
+fn info(fs: &FileSystem, path: &str) -> Info {
+    fs.lookup(&w(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// Reads a file in steps that do not fit its blocks.
+#[track_caller]
+fn read(fs: &FileSystem, path: &str) -> Result<Vec<u8>, Error> {
+    let (h, info) = fs.open(&w(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let (mut data, mut buf) = (Vec::new(), vec![0; 70_001]);
+    loop {
+        let n = fs.read(&h, data.len() as u64, &mut buf)?;
+        if n == 0 {
+            assert_eq!(data.len() as u64, info.size, "{path}");
+            fs.close(h)?;
+            return Ok(data);
+        }
+        data.extend(&buf[..n]);
+    }
+}
+
+fn read_if(fs: &FileSystem, path: &str) -> Option<Vec<u8>> {
+    let (h, info) = fs.open(&w(path)).ok()?;
+    let mut data = vec![0; info.size as usize];
+    fs.read(&h, 0, &mut data).ok()?;
+    Some(data)
+}
+
+#[track_caller]
+fn has(fs: &FileSystem, path: &str, data: &[u8]) {
+    assert!(read(fs, path).unwrap() == data, "{path} has other contents");
+}
+
+fn names(fs: &FileSystem, folder: &str) -> Vec<String> {
+    let (h, _) = fs.open(&w(folder)).unwrap();
+    let mut list: Vec<String> = fs.list(&h).unwrap().iter().map(|e| s(&e.name)).collect();
+    list.sort();
+    list
+}
+
+#[test]
+fn files_and_folders() {
+    let big = Rng(1).bytes(300_000);
+    let mut v = Volume::new("Meine Daten");
+    v.folder("/Bilder").dates = [1_234_567_890_123_456_789, 0, 1, u64::MAX];
+    v.folder("/Bilder/Sommer");
+    v.file("/Bilder/Sommer/Cafe\u{301}.jpg", &big);
+    v.file("/leer", b"");
+    v.file("/Block", &big[..4096]);
+    let hole = 5 << 20;
+    v.file("/Lücke", b"").parts = vec![Part::Hole(4096), Part::Data(big[..8192].to_vec()), Part::Hole(hole), Part::Data(b"Ende".to_vec())];
+    v.copy("/Kopie", "/Bilder/Sommer/Cafe\u{301}.jpg");
+    v.second_name("/Bilder/zweiter Name", "/Block");
+    let text = "Komprimiert. ".repeat(20_000);
+    v.compressed("/klein", 3, &text.as_bytes()[..3000]);
+    v.compressed("/groß", 4, text.as_bytes()).unpacked = Some(text.len() as u64);
+    let fs = single(2000, v);
+
+    assert_eq!((fs.format(), fs.read_only(), fs.is_case_sensitive()), ("APFS", Some(ReadOnly::Apfs), false));
+    let about = fs.volume_info().unwrap();
+    assert_eq!((s(&about.label).as_str(), about.total), ("Meine Daten", 2000 * 4096));
+    assert!(about.free > 0 && about.free < about.total);
+    assert_eq!(names(&fs, "\\"), ["Bilder", "Block", "Kopie", "Lücke", "groß", "klein", "leer"]);
+    assert_eq!(names(&fs, "\\Bilder"), ["Sommer", "zweiter Name"]);
+    // Neither upper and lower case matter, nor how an accent is written.
+    for path in ["\\Bilder\\Sommer\\Café.jpg", "\\BILDER\\sommer\\CAFE\u{301}.JPG", "\\Kopie"] {
+        has(&fs, path, &big);
+    }
+    let (h, _) = fs.open(&w("\\bilder\\SOMMER\\café.JPG")).unwrap();
+    assert_eq!(s(h.path()), "\\Bilder\\Sommer\\Café.jpg");
+    has(&fs, "\\leer", b"");
+    has(&fs, "\\Block", &big[..4096]);
+    has(&fs, "\\Bilder\\zweiter Name", &big[..4096]);
+    assert_eq!(info(&fs, "\\Block").id, info(&fs, "\\Bilder\\zweiter Name").id);
+    has(&fs, "\\klein", &text.as_bytes()[..3000]);
+    has(&fs, "\\groß", text.as_bytes());
+    let sparse = [&vec![0; 4096], &big[..8192], &vec![0; hole as usize], b"Ende"].concat();
+    has(&fs, "\\Lücke", &sparse);
+    let i = info(&fs, "\\Lücke");
+    assert_eq!((i.size, i.allocated), (sparse.len() as u64, 3 * 4096));
+
+    // In steps of 100 nanoseconds since 1601, and 0 if there is no date.
+    let i = info(&fs, "\\Bilder");
+    let days = 134_774 * 86_400 * 10_000_000;
+    assert_eq!((i.created, i.modified, i.changed, i.accessed), (days + 12_345_678_901_234_567, 0, days, days - 1));
+    assert!(i.folder && i.size == 0);
+
+    assert!(matches!(fs.lookup(&w("\\Bilder\\fehlt")), Err(Error::NotFound)));
+    assert!(matches!(fs.lookup(&w("\\fehlt\\fehlt")), Err(Error::PathNotFound)));
+    assert!(matches!(fs.lookup(&w("\\leer\\fehlt")), Err(Error::PathNotFound)));
+    let (h, _) = fs.open(&w("\\Bilder")).unwrap();
+    assert!(matches!(fs.read(&h, 0, &mut [0; 10]), Err(Error::IsADirectory)));
+    assert_eq!(fs.parent_info(&h).unwrap().id, 2);
+    assert_eq!(s(&fs.entry(&h, &w("SOMMER")).unwrap().name), "Sommer");
+    // Everything that writes is refused.
+    assert!(matches!(fs.create(&w("\\neu"), false, &Basics::default()), Err(Error::ReadOnly)));
+    assert!(matches!(fs.delete(&w("\\leer")), Err(Error::ReadOnly)));
+    assert!(matches!(fs.write(&h, None, b"x", false), Err(Error::ReadOnly)));
+}
+
+#[test]
+fn folders_with_many_files() {
+    const FILES: usize = 6000;
+    let name = |i: usize| format!("Datei mit einem längeren Namen {i}");
+    let mut v = Volume::new("Viele");
+    v.folder("/Ordner");
+    for i in 0..FILES {
+        v.file(&format!("/Ordner/{}", name(i)), format!("Inhalt {i}").as_bytes());
+    }
+    // A short key directly behind a large folder.
+    v.file("/danach", b"danach");
+    let fs = single(FILES * 2 + 2000, v);
+    assert_eq!(names(&fs, "\\Ordner").len(), FILES);
+    for i in (0..FILES).step_by(7) {
+        has(&fs, &format!("\\Ordner\\{}", name(i)), format!("Inhalt {i}").as_bytes());
+    }
+    has(&fs, "\\danach", b"danach");
+}
+
+#[test]
+fn links() {
+    let mut v = Volume::new("Mac/HD");
+    v.folder("/a");
+    v.folder("/a/b");
+    v.file("/a/b/Ziel.txt", b"Ziel");
+    v.link("/relativ", "a/b/Ziel.txt");
+    v.link("/a/b/hinauf", "../../relativ");
+    v.link("/absolut", "/a/./b//Ziel.txt");
+    v.link("/ganz", "/Volumes/Mac:HD/a/b/Ziel.txt");
+    v.link("/Ordner", "a/b");
+    v.link("/durch", "Ordner/Ziel.txt");
+    v.link("/kaputt", "a/fehlt");
+    v.link("/außerhalb", "../../etc/hosts");
+    v.link("/Kreis", "Kreis");
+    v.link("/anderes", "/Volumes/Mac:HD2/a");
+    let fs = single(300, v);
+    for path in ["\\relativ", "\\a\\b\\hinauf", "\\absolut", "\\ganz", "\\durch"] {
+        has(&fs, path, b"Ziel");
+        assert_eq!(info(&fs, path).id, info(&fs, "\\a\\b\\Ziel.txt").id);
+    }
+    // Everything else shows where it leads to.
+    for (path, target) in [
+        ("\\Ordner", "a/b"),
+        ("\\kaputt", "a/fehlt"),
+        ("\\außerhalb", "../../etc/hosts"),
+        ("\\Kreis", "Kreis"),
+        ("\\anderes", "/Volumes/Mac:HD2/a"),
+    ] {
+        assert!(!info(&fs, path).folder);
+        has(&fs, path, target.as_bytes());
+    }
+}
+
+#[test]
+fn marks_and_special_files() {
+    let mut v = Volume::new("Marken");
+    v.file("/unsichtbar", b"").marks = HIDDEN;
+    v.file("/Finder", b"").finder = 0x4000;
+    v.file("/.punkt", b"");
+    v.file("/gesperrt", b"").marks = LOCKED;
+    v.folder("/Ordner").marks = LOCKED;
+    v.file("/Wolke", &[0; 5000]).marks = DATALESS;
+    v.file("/normal", b"");
+    // Two attributes and a name that is a prefix of the other.
+    let f = v.compressed("/komprimiert", 3, b"Inhalt");
+    f.attributes.insert(0, ("com.apple.decmpfs2", b"falsch".to_vec(), false));
+    // A method that does not exist.
+    v.compressed("/unbekannt", 3, b"Inhalt").attributes[0].1[4] = 99;
+    let fs = single(300, v);
+    let marks = |p: &str| {
+        let i = info(&fs, p);
+        (i.hidden, i.read_only, i.offline)
+    };
+    for p in ["\\unsichtbar", "\\Finder", "\\.punkt"] {
+        assert_eq!(marks(p), (true, false, false), "{p}");
+    }
+    assert_eq!(marks("\\gesperrt"), (false, true, false));
+    // For folders, this mark has another meaning in Windows.
+    assert_eq!(marks("\\Ordner"), (false, false, false));
+    assert_eq!(marks("\\normal"), (false, false, false));
+    // The contents are in iCloud. Zeros instead of them would be a lie.
+    assert_eq!(marks("\\Wolke"), (false, false, true));
+    assert_eq!(info(&fs, "\\Wolke").size, 5000);
+    assert!(matches!(read(&fs, "\\Wolke"), Err(Error::OnlyInCloud)));
+    has(&fs, "\\komprimiert", b"Inhalt");
+    assert!(matches!(read(&fs, "\\unbekannt"), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn names_that_windows_does_not_allow() {
+    let long = "🎄".repeat(200);
+    let mut v = Volume::new("Namen");
+    v.features = 0;
+    let all = ["a:b", "Frage?", "Punkt.", "CON", "x", "X", "é", "e\u{301}", "日本語", &long];
+    for n in all {
+        v.file(&format!("/{n}"), n.as_bytes());
+    }
+    let fs = single(300, v);
+    assert!(fs.is_case_sensitive());
+    let shown = names(&fs, "\\");
+    assert_eq!(shown.len(), all.len());
+    let mut found = Vec::new();
+    for n in &shown {
+        assert!(n.encode_utf16().count() <= 255 && !n.contains([':', '?', '/']) && !n.ends_with('.'), "{n}");
+        found.push(String::from_utf8(read(&fs, &format!("\\{n}")).unwrap()).unwrap());
+    }
+    // Every file can be reached under its own name.
+    let mut expected = all.map(String::from).to_vec();
+    (found.sort(), expected.sort());
+    assert_eq!(found, expected);
+    has(&fs, "\\x", b"x");
+    has(&fs, "\\X", b"X");
+}
+
+/// A container the way a Mac starts from it, and with everything else that can be in one.
+fn many_volumes() -> apfs::Container {
+    let volume = |name: &str, change: fn(&mut Volume)| {
+        let mut v = Volume::new(name);
+        v.folder("/Ordner");
+        v.file("/Ordner/Name.txt", name.as_bytes());
+        v.link("/Verweis", "Ordner/Name.txt");
+        change(&mut v);
+        v
+    };
+    let volumes = vec![
+        volume("Macintosh HD", |v| {
+            (v.role, v.features, v.numbers) = (SYSTEM, CASE_INSENSITIVE | SEALED, 0x0800_0000_0000_0000);
+            for i in 0..300 {
+                v.file(&format!("/Ordner/System {i}"), format!("{i}").as_bytes());
+            }
+            v.compressed("/groß", 4, &[7; 200_000]);
+        }),
+        volume("Preboot", |v| v.role = PREBOOT),
+        volume("Macintosh HD - Data", |v| v.role = DATA),
+        volume("Geheim", |v| v.encrypted = true),
+        volume("Groß und klein", |v| v.features = HASHED),
+        volume("Alt", |v| v.features = 0),
+        volume("Begrenzt", |v| v.quota = 100),
+        volume("Zukunft", |v| v.features |= 0x1000),
+    ];
+    apfs::Container::with(3000, volumes)
+}
+
+#[test]
+fn containers_with_several_volumes() {
+    let disk = many_volumes().disk;
+    let c = Container::open(MemDevice::new(disk.clone())).unwrap();
+    let volumes: Vec<_> = c.volumes().into_iter().map(|(n, v)| (n, v.unwrap())).collect();
+    let hidden: Vec<_> = volumes.iter().filter(|v| v.1.is_internal()).map(|v| v.1.label()).collect();
+    assert_eq!(hidden, ["Preboot"]);
+    let mut ids = Vec::new();
+    for (n, header) in &volumes {
+        let name = header.label();
+        let fs = match open(disk.clone(), *n) {
+            Ok(fs) => fs,
+            Err(Error::Encrypted) if name == "Geheim" && header.is_encrypted() => continue,
+            Err(Error::Unsupported(_)) if name == "Zukunft" => continue,
+            Err(e) => panic!("{name}: {e}"),
+        };
+        assert_eq!(s(&fs.volume_info().unwrap().label), name);
+        has(&fs, "\\Ordner\\Name.txt", name.as_bytes());
+        has(&fs, "\\Verweis", name.as_bytes());
+        assert_eq!(fs.lookup(&w("\\ordner\\NAME.TXT")).is_err(), fs.is_case_sensitive(), "{name}");
+        let limit = if name == "Begrenzt" { 100 } else { 3000 };
+        assert_eq!(fs.volume_info().unwrap().total, limit * 4096);
+        ids.push(fs.id());
+    }
+    assert_eq!(ids.len(), 6);
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 6, "every volume has its own number");
+    assert!(matches!(open(disk.clone(), 8), Err(Error::NotFound)));
+
+    let sealed = open(disk, 0).unwrap();
+    assert_eq!(names(&sealed, "\\Ordner").len(), 301);
+    has(&sealed, "\\Ordner\\System 299", b"299");
+    has(&sealed, "\\groß", &[7; 200_000]);
+}
+
+#[test]
+fn the_newest_complete_state_counts() {
+    let mut c = apfs::Container::new(3000);
+    c.volumes.push(Volume::new("Alt"));
+    c.volumes[0].snapshots = true;
+    // More states than there are places for superblocks.
+    for i in 1..=6 {
+        c.volumes[0].file(&format!("/{i}"), b"");
+        c.volumes[0].name = format!("Stand {i}");
+        c.commit();
+    }
+    let before = c.disk.clone();
+    let start = c.next;
+    c.volumes[0].file("/7", b"sieben");
+    c.volumes[0].name = "Stand 7".into();
+    c.commit();
+    let label = |disk: &[u8]| s(&open(disk.to_vec(), 0).unwrap().volume_info().unwrap().label);
+    assert_eq!(label(&c.disk), "Stand 7");
+    let fs = open(c.disk.clone(), 0).unwrap();
+    assert_eq!(names(&fs, "\\"), ["1", "2", "3", "4", "5", "6", "7"]);
+
+    // The first block is only a copy and can be older, even from before the container was enlarged.
+    let mut disk = c.disk.clone();
+    disk[..BLOCK].copy_from_slice(&before[..BLOCK]);
+    disk[40..48].copy_from_slice(&30u64.to_le_bytes());
+    seal(&mut disk[..BLOCK]);
+    assert_eq!(label(&disk), "Stand 7");
+    // The partition can be larger than the container.
+    disk.extend([0xEE; 10 * BLOCK]);
+    let fs = open(disk, 0).unwrap();
+    assert_eq!(names(&fs, "\\").len(), 7);
+    assert_eq!(fs.volume_info().unwrap().total, 3000 * 4096);
+
+    // The power failed before everything was written.
+    let mut older = 0;
+    for no in start..c.next {
+        let at = no as usize * BLOCK;
+        let block = &c.disk[at..at + BLOCK];
+        if block[..8] != checksum(block).to_le_bytes() {
+            continue;
+        }
+        let mut disk = c.disk.clone();
+        disk[at + 100..at + 200].fill(0x55);
+        assert_eq!(label(&disk), "Stand 6", "block {no}");
+        older += 1;
+    }
+    assert_eq!(older, 6, "root of the files, map and its tree, volume, map of the container and its tree");
+
+    // Formatted, used on a Mac, and the same as before.
+    let dev = MemDevice::new(before.clone());
+    let fs = FileSystem::open_volume(dev.clone(), Some(0), false).unwrap();
+    assert!(fs.is_still_there().unwrap() && fs.wake_up().unwrap());
+    dev.replace(c.disk.clone());
+    assert!(!fs.is_still_there().unwrap() && !fs.wake_up().unwrap());
+    dev.replace(vec![0; before.len()]);
+    assert!(fs.is_still_there().is_err());
+}
+
+/// A disk with a block that cannot be read any more.
+struct Scratched {
+    dev: Arc<MemDevice>,
+    block: u64,
+    failures: AtomicUsize,
+}
+
+impl BlockDevice for Scratched {
+    fn size(&self) -> u64 {
+        self.dev.size()
+    }
+    fn sector_size(&self) -> u32 {
+        512
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let at = self.block * BLOCK as u64;
+        if offset < at + BLOCK as u64 && offset + buf.len() as u64 > at {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(std::io::Error::other("bad spot"));
+        }
+        self.dev.read_at(offset, buf)
+    }
+    fn write_at(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        unreachable!()
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn bad_spots_only_affect_what_is_there() {
+    let mut v = Volume::new("Alte Platte");
+    v.folder("/a");
+    for i in 0..400 {
+        v.file(&format!("/a/{i}"), format!("{i}").as_bytes());
+    }
+    let disk = apfs::Container::with(3000, vec![v]).disk;
+    // A leaf in the middle of the tree with the files.
+    let leaves: Vec<u64> = (0..3000).filter(|n| {
+        let b = &disk[n * BLOCK..][..BLOCK];
+        b[24..36] == [3, 0, 0, 0, 0xE, 0, 0, 0, 2, 0, 0, 0]
+    }).map(|n| n as u64).collect();
+    assert!(leaves.len() > 10);
+    let dev = Arc::new(Scratched { dev: MemDevice::new(disk), block: leaves[leaves.len() / 2], failures: AtomicUsize::new(0) });
+    let fs = FileSystem::open_volume(dev.clone(), Some(0), false).unwrap();
+    let whole = |i: &usize| read_if(&fs, &format!("\\a\\{i}")).is_some_and(|d| d == format!("{i}").as_bytes());
+    let readable = (0..400).filter(whole).count();
+    assert!((300..400).contains(&readable), "{readable}");
+    // Once for the whole piece, then only when somebody needs exactly this block.
+    let before = dev.failures.load(Ordering::Relaxed);
+    assert_eq!((0..400).filter(whole).count(), readable);
+    let again = dev.failures.load(Ordering::Relaxed) - before;
+    assert!(again <= 2 * (400 - readable), "{again} failures for {} files", 400 - readable);
+}
+
+#[test]
+fn containers_this_program_cannot_read() {
+    let good = many_volumes().disk;
+    let with = |change: fn(&mut [u8])| {
+        let mut disk = good.clone();
+        for block in disk.chunks_exact_mut(BLOCK).filter(|b| &b[32..36] == b"NXSB") {
+            change(block);
+            seal(block);
+        }
+        Container::open(MemDevice::new(disk)).err()
+    };
+    assert!(with(|_| {}).is_none());
+    assert!(matches!(with(|b| b[65] = 1), Some(Error::Unsupported(_))), "Fusion Drive");
+    assert!(matches!(with(|b| b[64] = 1), Some(Error::Unsupported(_))), "first version");
+    assert!(matches!(with(|b| b[36] = 1), Some(Error::Corrupt(_))), "size of blocks");
+    assert!(matches!(with(|b| b[160..168].fill(0xFF)), Some(Error::Corrupt(_))), "object map");
+    for nothing in [vec![], vec![0; 10], vec![0; 4096], vec![0xFF; 100_000]] {
+        assert!(Container::open(MemDevice::new(nothing)).is_err());
+    }
+}
+
+/// Whatever is on a disk, reading it must end, and it must end without a crash.
+#[test]
+fn damaged_containers_do_no_harm() {
+    let mut v = Volume::new("Schaden");
+    v.folder("/a");
+    for i in 0..150 {
+        v.file(&format!("/a/{i}"), &[1; 5000]);
+    }
+    v.compressed("/klein", 3, b"klein");
+    v.compressed("/groß", 4, &[3; 100_000]);
+    v.link("/Verweis", "a/1");
+    v.link("/Ordner", "a");
+    let mut sealed = Volume::new("Versiegelt");
+    sealed.features |= SEALED;
+    sealed.file("/x", b"x");
+    let good = apfs::Container::with(1000, vec![v, sealed]).disk;
+    let meta: Vec<usize> = (0..1000).filter(|i| {
+        let b = &good[i * BLOCK..][..BLOCK];
+        b[..8] == checksum(b).to_le_bytes() || b[..32] == [0; 32] && b[32..].iter().any(|&b| b != 0)
+    }).collect();
+    assert!(meta.len() > 20);
+
+    let mut rng = Rng(11);
+    let (start, mut opened) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(3) {
+        let mut disk = good.clone();
+        for _ in 0..1 + rng.below(3) {
+            let block = &mut disk[meta[rng.below(meta.len())] * BLOCK..][..BLOCK];
+            for _ in 0..1 + rng.below(5) {
+                // Mostly where the structure is described: at the start and at the end.
+                let at = [8 + rng.below(56), 56 + rng.below(200), BLOCK - 1 - rng.below(300), 8 + rng.below(BLOCK - 8)][rng.below(4)];
+                block[at] = [0, 0xFF, block[at] ^ 1 << rng.below(8), rng.next() as u8][rng.below(4)];
+            }
+            seal(block);
+        }
+        for n in 0..2 {
+            let Ok(fs) = open(disk.clone(), n) else { continue };
+            opened += 1;
+            for folder in ["\\", "\\a"] {
+                let Ok((h, _)) = fs.open(&w(folder)) else { continue };
+                for e in fs.list(&h).unwrap_or_default().into_iter().take(500) {
+                    let path = [&w(folder)[..], &w("\\")[..usize::from(folder.len() > 1)], &e.name].concat();
+                    let Ok((h, _)) = fs.open(&path) else { continue };
+                    let _ = fs.read(&h, 0, &mut [0; 6000]);
+                    let _ = fs.read(&h, u64::MAX - 3, &mut [0; 10]);
+                }
+            }
+        }
+    }
+    assert!(opened > 100, "{opened}");
+}

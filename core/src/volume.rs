@@ -3,6 +3,7 @@
 use crate::btree::{AttrKey, BTree, CatalogKey, ExtentKey, ForkMap};
 use crate::bytes::*;
 use crate::cache::{MetaCache, PAGE};
+use crate::decmpfs::Fork;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::*;
@@ -39,6 +40,8 @@ pub enum ReadOnly {
     Protected,
     /// Writing failed earlier, so nothing more is written.
     WriteFailed,
+    /// This program can only read APFS.
+    Apfs,
 }
 
 /// The journal as found on the volume.
@@ -102,8 +105,11 @@ pub struct ForkReader {
     pub map: ForkMap,
 }
 
-impl ForkReader {
-    pub fn read(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+impl Fork for ForkReader {
+    fn size(&self) -> u64 {
+        self.map.size
+    }
+    fn read(&self, off: u64, buf: &mut [u8]) -> Result<()> {
         let mut done = 0usize;
         for (pos, len) in self.map.locate(self.bs, off, buf.len() as u64)? {
             self.dev.read_at(self.base + pos, &mut buf[done..done + len as usize])?;

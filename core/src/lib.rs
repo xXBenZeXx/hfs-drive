@@ -1,4 +1,4 @@
-//! Reading and writing Mac OS Extended (HFS+) volumes.
+//! Reading and writing Mac OS Extended (HFS+) volumes, and reading APFS volumes.
 //!
 //! This crate knows nothing about Windows. It works on anything that implements
 //! [`device::BlockDevice`], so all of it can be tested with disk images.
@@ -10,8 +10,12 @@
 //! * [`btree`]: the sorted index files HFS+ uses for everything
 //! * [`volume`]: folders, files, free space
 //! * [`fs`]: paths, open files and Windows names on top of a volume
+//! * [`apfs`]: the same for APFS, with layers of its own
+//! * [`any`]: one face for both formats
 #![forbid(unsafe_code)]
 
+pub mod any;
+pub mod apfs;
 pub mod btree;
 pub mod bytes;
 pub mod cache;

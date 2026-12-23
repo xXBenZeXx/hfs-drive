@@ -2,6 +2,8 @@
 //! and Apple's `fsck.hfsplus` judges the results if it is installed (in WSL on Windows).
 #![allow(dead_code)]
 
+pub mod apfs;
+
 use hfsplus::device::BlockDevice;
 use hfsplus::fs::{Basics, FileSystem, Handle};
 use hfsplus::volume::Volume;
@@ -160,6 +162,46 @@ impl Easy for FileSystem {
         self.can_delete(&w(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
         self.delete(&w(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
     }
+}
+
+/// Compresses a file like macOS does: the description of it, and the resource fork if the
+/// method keeps the contents there.
+pub fn packed(method: u32, data: &[u8], pack: impl Fn(&[u8]) -> Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    const CHUNK: usize = 65536;
+    let mut head = b"fpmc".to_vec();
+    head.extend(method.to_le_bytes());
+    head.extend((data.len() as u64).to_le_bytes());
+    let chunks: Vec<Vec<u8>> = data.chunks(CHUNK).map(pack).collect();
+    let mut fork = Vec::new();
+    match method {
+        3 | 7 | 11 => head.extend(&chunks[0]),
+        4 => {
+            let mut body = (chunks.len() as u32).to_le_bytes().to_vec();
+            let mut at = 4 + chunks.len() * 8;
+            for c in &chunks {
+                body.extend((at as u32).to_le_bytes());
+                body.extend((c.len() as u32).to_le_bytes());
+                at += c.len();
+            }
+            body.extend(chunks.concat());
+            let len = body.len() as u32;
+            fork.extend([256, 256 + 4 + len, 4 + len, 50].map(u32::to_be_bytes).concat());
+            fork.resize(256, 0);
+            fork.extend(len.to_be_bytes());
+            fork.extend(body);
+            fork.extend([0; 50]);
+        }
+        _ => {
+            let mut at = (chunks.len() as u32 + 1) * 4;
+            fork.extend(at.to_le_bytes());
+            for c in &chunks {
+                at += c.len() as u32;
+                fork.extend(at.to_le_bytes());
+            }
+            fork.extend(chunks.concat());
+        }
+    }
+    (head, fork)
 }
 
 // ---- partition tables ----

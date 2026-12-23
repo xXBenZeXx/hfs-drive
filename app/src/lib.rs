@@ -1,4 +1,4 @@
-//! Shows HFS+ volumes as drives in Windows Explorer.
+//! Shows HFS+ and APFS volumes as drives in Windows Explorer.
 
 #![cfg(windows)]
 

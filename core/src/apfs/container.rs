@@ -1,0 +1,194 @@
+//! The container: finds its newest complete state, and the volumes in it.
+
+use super::blocks::{Block, Blocks, HEADER, kind};
+use super::tree::ObjectMap;
+use crate::bytes::*;
+use crate::device::BlockDevice;
+use crate::error::{Error, Result};
+use std::sync::Arc;
+
+const MAGIC: &[u8] = b"NXSB";
+const VOLUME_MAGIC: &[u8] = b"APSB";
+const MAX_VOLUMES: usize = 100;
+/// The area with the checkpoints is much smaller, even on the largest disks.
+const MAX_AREA: u32 = 0x10000;
+
+/// Formats of the container this program knows.
+const VERSION_2: u64 = 2;
+/// The container is spread over a hard disk and an SSD.
+const FUSION: u64 = 0x100;
+
+// What a volume is for. Everything a Mac keeps for itself has a role of its own.
+const RECOVERY: u16 = 0x04;
+const VIRTUAL_MEMORY: u16 = 0x08;
+const PREBOOT: u16 = 0x10;
+const BASEBAND: u16 = 0x80;
+const UPDATE: u16 = 0xC0;
+const XART: u16 = 0x100;
+const HARDWARE: u16 = 0x140;
+
+const UNENCRYPTED: u64 = 1;
+
+/// Steps of 100 nanoseconds since 1601, from nanoseconds since 1970. 0 means that there is no date.
+pub(super) fn date(nanoseconds: u64) -> u64 {
+    const BETWEEN: i64 = 116_444_736_000_000_000;
+    match nanoseconds as i64 {
+        0 => 0,
+        n => (n.div_euclid(100) + BETWEEN) as u64,
+    }
+}
+
+/// The superblock of a volume.
+#[derive(Clone)]
+pub struct Header(pub(super) Block);
+
+impl Header {
+    pub fn label(&self) -> String {
+        let raw = &self.0[704..960];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[..end]).into_owned()
+    }
+    /// The number macOS uses to recognise the volume.
+    pub fn id(&self) -> u128 {
+        u128::from(be64(&self.0, 240)) << 64 | u128::from(be64(&self.0, 248))
+    }
+    pub fn is_encrypted(&self) -> bool {
+        le64(&self.0, 264) & UNENCRYPTED == 0
+    }
+    /// Helps to start or repair a Mac. macOS does not show such volumes either.
+    pub fn is_internal(&self) -> bool {
+        let role = le16(&self.0, 964);
+        matches!(role, RECOVERY | VIRTUAL_MEMORY | PREBOOT | BASEBAND | UPDATE | XART | HARDWARE)
+    }
+    /// Date of formatting.
+    pub fn created(&self) -> u64 {
+        date(le64(&self.0, 304))
+    }
+    /// The most the volume may take up, 0 if there is no limit.
+    pub fn quota(&self) -> u64 {
+        le64(&self.0, 80)
+    }
+}
+
+pub struct Container {
+    pub(super) blocks: Arc<Blocks>,
+    head: Block,
+    map: Arc<ObjectMap>,
+}
+
+impl Container {
+    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Container> {
+        let mut first = [0u8; 4096];
+        dev.read_at(0, &mut first)?;
+        let size = le32(&first, 36);
+        if &first[32..36] != MAGIC || !size.is_power_of_two() || !(4096..=65536).contains(&size) {
+            return Err(Error::corrupt("the container has no start"));
+        }
+        let blocks = Arc::new(Blocks::new(dev, size));
+
+        // The first block can be old. The latest ones are in an area of their own.
+        let (count, base) = (le32(&first, 104), le64(&first, 112));
+        if count >> 31 != 0 {
+            return Err(Error::Unsupported("the list of checkpoints is in pieces".into()));
+        }
+        let area = base..base.saturating_add(count.min(MAX_AREA).into()).min(blocks.count());
+        let mut heads: Vec<Block> = std::iter::once(0)
+            .chain(area)
+            .filter_map(|no| blocks.raw(no).ok())
+            .filter(|b| &b[32..36] == MAGIC && b.kind() == kind::CONTAINER && le32(b, 36) == size && b.is_intact())
+            .collect();
+        heads.sort_by_key(|b| std::cmp::Reverse(b.xid()));
+
+        // After a power failure, parts of the latest state may be missing. The one before is
+        // complete then. If it is not, the disk has bad spots, and the latest state is the best.
+        let (mut best, mut error) = (None, Error::corrupt("the container has no valid superblock"));
+        for (i, head) in heads.into_iter().enumerate() {
+            match Self::with(&blocks, head) {
+                Ok(c) if c.is_complete() => return Ok(c),
+                Ok(c) => best = best.or(Some(c)),
+                Err(e) if i == 0 => error = e,
+                Err(_) => {}
+            }
+        }
+        best.ok_or(error)
+    }
+
+    fn with(blocks: &Arc<Blocks>, head: Block) -> Result<Container> {
+        let features = le64(&head, 64);
+        if features & FUSION != 0 {
+            return Err(Error::Unsupported("it is one part of a Fusion Drive".into()));
+        }
+        if features != VERSION_2 {
+            return Err(Error::Unsupported(format!("container with unknown features ({features:#x})")));
+        }
+        let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid())?);
+        Ok(Container { blocks: blocks.clone(), head, map })
+    }
+
+    fn is_complete(&self) -> bool {
+        self.volumes().iter().all(|(_, v)| match v {
+            Ok(h) => h.is_encrypted() || super::volume::Volume::new(self, h.clone()).is_ok(),
+            Err(_) => false,
+        })
+    }
+
+    pub fn id(&self) -> u128 {
+        u128::from(be64(&self.head, 72)) << 64 | u128::from(be64(&self.head, 80))
+    }
+
+    /// The state of the container is that after this change.
+    pub fn xid(&self) -> u64 {
+        self.head.xid()
+    }
+
+    /// All volumes with their numbers. They may be damaged one by one.
+    pub fn volumes(&self) -> Vec<(usize, Result<Header>)> {
+        let used = |i: &usize| le64(&self.head, 184 + i * 8) != 0;
+        (0..MAX_VOLUMES).filter(used).map(|i| (i, self.volume(i))).collect()
+    }
+
+    pub fn volume(&self, index: usize) -> Result<Header> {
+        let oid = if index < MAX_VOLUMES { le64(&self.head, 184 + index * 8) } else { 0 };
+        if oid == 0 {
+            return Err(Error::NotFound);
+        }
+        let b = self.map.load(oid)?;
+        if &b[32..36] != VOLUME_MAGIC || b.kind() != kind::VOLUME {
+            return Err(Error::corrupt("a volume has no superblock"));
+        }
+        Ok(Header(b))
+    }
+
+    /// Size in bytes, shared by all volumes.
+    pub fn size(&self) -> u64 {
+        le64(&self.head, 40).min(self.blocks.count()) * u64::from(self.blocks.size())
+    }
+
+    /// Unused bytes, shared by all volumes. `None` if the disk does not say.
+    pub fn free(&self) -> Option<u64> {
+        let manager = self.find_space_manager()?;
+        // The numbers of the main device follow four general ones.
+        let (count, free) = (le64(&manager, HEADER + 16), le64(&manager, HEADER + 40));
+        (count == le64(&self.head, 40) && free <= count).then(|| free * u64::from(self.blocks.size()))
+    }
+
+    /// Objects that change all the time are only written once per checkpoint. A list next to
+    /// the superblock tells where they are.
+    fn find_space_manager(&self) -> Option<Block> {
+        let h = &self.head;
+        let (area, base, start, len) = (le32(h, 104), le64(h, 112), le32(h, 136), le32(h, 140));
+        let oid = le64(h, 152);
+        for i in 0..len.min(area) {
+            let no = base.checked_add((u64::from(start) + u64::from(i)) % u64::from(area))?;
+            let Ok(map) = self.blocks.at(no, kind::CHECKPOINT_MAP) else { continue };
+            let count = (le32(&map, 36) as usize).min((map.len() - 40) / 40);
+            for e in map[40..].chunks_exact(40).take(count) {
+                if le64(e, 24) == oid && le32(e, 0) as u16 == kind::SPACE_MANAGER {
+                    let b = self.blocks.raw(le64(e, 32)).ok()?;
+                    return (b.oid() == oid && b.kind() == kind::SPACE_MANAGER).then_some(b);
+                }
+            }
+        }
+        None
+    }
+}

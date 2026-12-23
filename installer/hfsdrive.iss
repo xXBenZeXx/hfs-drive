@@ -42,8 +42,8 @@ de.ReadyLabel2a=Klicken Sie auf "Installieren", um mit der Installation zu begin
 [CustomMessages]
 en.Show=Open HFS Drive
 de.Show=HFS Drive öffnen
-en.Ready=HFS Drive shows drives with the format Mac OS Extended (HFS+) in the Explorer.
-de.Ready=HFS Drive zeigt Laufwerke mit dem Format Mac OS Extended (HFS+) im Explorer.
+en.Ready=HFS Drive shows drives with the formats Mac OS Extended (HFS+) and APFS in the Explorer.
+de.Ready=HFS Drive zeigt Laufwerke mit den Formaten Mac OS Extended (HFS+) und APFS im Explorer.
 en.ReadyWinFsp=This program is installed as well, because HFS Drive needs it:%nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos%nhttps://github.com/winfsp/winfsp
 de.ReadyWinFsp=Dieses Programm wird mitinstalliert, weil HFS Drive es braucht:%nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos%nhttps://github.com/winfsp/winfsp
 en.InstallingWinFsp=Installing WinFsp ...
@@ -57,13 +57,16 @@ de.ServiceFailed=Der Hintergrunddienst von HFS Drive konnte nicht gestartet werd
 en.StopFailed=The running HFS Drive could not be closed. Please eject all Mac drives, restart the computer and run this setup again.
 de.StopFailed=Das laufende HFS Drive konnte nicht beendet werden. Bitte alle Mac-Laufwerke auswerfen, den Computer neu starten und dieses Setup noch einmal ausführen.
 
+[InstallDelete]
+; Version 0.1.0 had German instructions as well.
+Type: files; Name: "{app}\LIESMICH.txt"
+
 [Files]
 Source: "{#Bin}\hfsdrive.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\hfsdrive-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
-Source: "..\LIESMICH.md"; DestDir: "{app}"; DestName: "LIESMICH.txt"; Flags: ignoreversion
 Source: "{#WinFsp}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWinFsp
 
 [Icons]

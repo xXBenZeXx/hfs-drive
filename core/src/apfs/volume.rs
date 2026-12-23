@@ -1,0 +1,391 @@
+//! One volume of a container: folders, files and where their contents are.
+
+use super::blocks::Blocks;
+use super::container::{Container, Header, date};
+use super::tree::{ObjectMap, Tree};
+use crate::bytes::*;
+use crate::decmpfs::{self, Compressed, Fork};
+use crate::error::{Error, Result};
+use std::sync::Arc;
+
+/// Number of the top folder.
+const ROOT: u64 = 2;
+/// Added to all numbers on a system volume that belongs together with a data volume.
+const SYSTEM_NUMBERS: u64 = 0x0800_0000_0000_0000;
+
+// Properties of a volume that change how it has to be read.
+const CASE_INSENSITIVE: u64 = 0x1;
+const NORMALIZATION_INSENSITIVE: u64 = 0x8;
+const SEALED: u64 = 0x20;
+const KNOWN: u64 = 0x7F;
+
+/// The tree is found by position, not by a number.
+const PHYSICAL: u32 = 0x4000_0000;
+
+// Kinds of records.
+const INODE: u8 = 3;
+const ATTRIBUTE: u8 = 4;
+const EXTENT: u8 = 8;
+const NAME: u8 = 9;
+
+// Kinds of additional fields of an inode.
+const FINDER_INFO: u8 = 7;
+const CONTENTS: u8 = 8;
+
+const UNCOMPRESSED_SIZE_KNOWN: u64 = 0x40000;
+
+// Marks from the Mac, as in its <sys/stat.h>.
+const USER_IMMUTABLE: u32 = 0x2;
+const COMPRESSED: u32 = 0x20;
+const HIDDEN: u32 = 0x8000;
+const SYSTEM_IMMUTABLE: u32 = 0x2_0000;
+const DATALESS: u32 = 0x4000_0000;
+/// The same as [`HIDDEN`], for the Finder.
+const INVISIBLE: u16 = 0x4000;
+
+const LINK_TARGET: &str = "com.apple.fs.symlink";
+const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+/// Larger attributes would not fit into the tree.
+const SMALL: u64 = 0x1_0000;
+
+fn damaged(what: &str) -> Error {
+    Error::Corrupt(what.into())
+}
+
+/// Number and kind of the record a key belongs to.
+fn owner(key: &[u8]) -> (u64, u8) {
+    let v = le64(key, 0);
+    (v & 0x0FFF_FFFF_FFFF_FFFF, (v >> 60) as u8)
+}
+
+/// Text on disk may end with a zero.
+fn text(raw: &[u8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+/// An entry in a folder.
+#[derive(Clone, Debug)]
+pub struct Child {
+    pub name: String,
+    pub id: u64,
+    pub folder: bool,
+}
+
+/// Everything about a file or folder except its name and contents.
+#[derive(Clone, Debug)]
+pub struct Inode {
+    pub id: u64,
+    pub parent: u64,
+    /// Number under which the contents are found. Copies can share them.
+    stream: u64,
+    pub created: u64,
+    pub modified: u64,
+    pub changed: u64,
+    pub accessed: u64,
+    mode: u16,
+    marks: u32,
+    finder: u16,
+    /// Size of the contents, and of the space they take up.
+    pub size: u64,
+    pub allocated: u64,
+    unpacked: Option<u64>,
+}
+
+impl Inode {
+    pub fn is_folder(&self) -> bool {
+        self.mode & 0o170000 == 0o040000
+    }
+    pub fn is_link(&self) -> bool {
+        self.mode & 0o170000 == 0o120000
+    }
+    pub fn is_hidden(&self) -> bool {
+        self.marks & HIDDEN != 0 || self.finder & INVISIBLE != 0
+    }
+    /// Must not be changed.
+    pub fn is_locked(&self) -> bool {
+        self.marks & (USER_IMMUTABLE | SYSTEM_IMMUTABLE) != 0
+    }
+    /// Only a placeholder, the contents are in iCloud.
+    pub fn is_dataless(&self) -> bool {
+        self.marks & DATALESS != 0
+    }
+    pub fn is_compressed(&self) -> bool {
+        self.marks & COMPRESSED != 0 && !self.is_folder() && !self.is_dataless()
+    }
+
+    fn parse(id: u64, v: &[u8]) -> Result<Inode> {
+        if v.len() < 92 {
+            return Err(damaged("impossible description of a file"));
+        }
+        let mut inode = Inode {
+            id,
+            parent: le64(v, 0),
+            stream: le64(v, 8),
+            created: date(le64(v, 16)),
+            modified: date(le64(v, 24)),
+            changed: date(le64(v, 32)),
+            accessed: date(le64(v, 40)),
+            mode: le16(v, 80),
+            marks: le32(v, 68),
+            finder: 0,
+            size: 0,
+            allocated: 0,
+            unpacked: (le64(v, 48) & UNCOMPRESSED_SIZE_KNOWN != 0).then(|| le64(v, 84)),
+        };
+        if v.len() < 96 {
+            return Ok(inode);
+        }
+        // A list with kind and size of each field comes first, then the fields.
+        let count = usize::from(le16(v, 92));
+        let mut at = 96 + count * 4;
+        for i in 0..count {
+            let Some(e) = v.get(96 + i * 4..100 + i * 4) else { return Err(damaged("impossible list of fields")) };
+            let len = usize::from(le16(e, 2));
+            let Some(field) = v.get(at..at + len) else { return Err(damaged("impossible field")) };
+            match e[0] {
+                CONTENTS if len >= 16 => (inode.size, inode.allocated) = (le64(field, 0), le64(field, 8)),
+                FINDER_INFO if len >= 10 => inode.finder = be16(field, 8),
+                _ => {}
+            }
+            at += len.next_multiple_of(8);
+        }
+        Ok(inode)
+    }
+}
+
+struct Extent {
+    /// Position in the file.
+    at: u64,
+    len: u64,
+    /// First block on the disk, 0 for a part that was never written.
+    block: u64,
+}
+
+/// Where the contents of a file or a large attribute are.
+pub struct Stream {
+    blocks: Arc<Blocks>,
+    pub size: u64,
+    extents: Vec<Extent>,
+}
+
+impl Stream {
+    /// Reads a range that lies inside the stream.
+    pub fn read(&self, mut off: u64, mut buf: &mut [u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let i = self.extents.partition_point(|e| e.at + e.len <= off);
+            let e = self.extents.get(i).filter(|e| e.at <= off).ok_or_else(|| damaged("parts of a file are missing"))?;
+            let n = (e.at + e.len - off).min(buf.len() as u64) as usize;
+            let (part, rest) = std::mem::take(&mut buf).split_at_mut(n);
+            if e.block == 0 {
+                part.fill(0);
+            } else {
+                self.blocks.device().read_at(e.block * u64::from(self.blocks.size()) + (off - e.at), part)?;
+            }
+            off += n as u64;
+            buf = rest;
+        }
+        Ok(())
+    }
+}
+
+impl Fork for Stream {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        Stream::read(self, at, buf)
+    }
+}
+
+/// Additional data of a file, kept under a name.
+pub enum Attribute {
+    Small(Vec<u8>),
+    Large(Stream),
+}
+
+impl Attribute {
+    fn bytes(self) -> Result<Vec<u8>> {
+        match self {
+            Attribute::Small(b) => Ok(b),
+            Attribute::Large(s) if s.size <= SMALL => {
+                let mut b = vec![0; s.size as usize];
+                s.read(0, &mut b)?;
+                Ok(b)
+            }
+            Attribute::Large(_) => Err(damaged("an attribute is too large")),
+        }
+    }
+}
+
+pub struct Volume {
+    blocks: Arc<Blocks>,
+    head: Header,
+    tree: Tree,
+    /// Sealed volumes keep the places of all contents in a separate tree.
+    extents: Option<Tree>,
+    pub root: u64,
+}
+
+impl Volume {
+    pub fn open(container: &Container, index: usize) -> Result<Volume> {
+        Volume::new(container, container.volume(index)?)
+    }
+
+    pub(super) fn new(container: &Container, head: Header) -> Result<Volume> {
+        if head.is_encrypted() {
+            return Err(Error::Encrypted);
+        }
+        let features = le64(&head.0, 56);
+        if features & !KNOWN != 0 {
+            return Err(Error::Unsupported(format!("volume with unknown features ({features:#x})")));
+        }
+        let blocks = &container.blocks;
+        let map = Arc::new(ObjectMap::open(blocks, le64(&head.0, 128), container.xid())?);
+        let tree = |oid: u64, kind: u32| {
+            if kind & PHYSICAL != 0 { Tree::at(blocks, oid) } else { Tree::open(blocks, map.load(oid)?, Some((&map, oid))) }
+        };
+        let extents = match features & SEALED {
+            0 => None,
+            _ => Some(tree(le64(&head.0, 1032), le32(&head.0, 1040))?),
+        };
+        let tree = tree(le64(&head.0, 136), le32(&head.0, 116))?;
+        let mut v = Volume { blocks: blocks.clone(), head, tree, extents, root: ROOT };
+        if let Err(Error::NotFound) = v.inode(ROOT) {
+            v.root |= SYSTEM_NUMBERS;
+            v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
+        }
+        Ok(v)
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.head
+    }
+
+    fn features(&self) -> u64 {
+        le64(&self.head.0, 56)
+    }
+
+    pub fn is_case_sensitive(&self) -> bool {
+        self.features() & CASE_INSENSITIVE == 0
+    }
+
+    /// Goes through all records of one kind that belong to an object.
+    fn each(&self, id: u64, kind: u8, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+        let mut records = self.tree.from(|k| owner(k) < (id, kind))?;
+        while let Some(r) = records.next()? {
+            if owner(r.key()) != (id, kind) {
+                break;
+            }
+            f(r.key(), r.value())?;
+        }
+        Ok(())
+    }
+
+    pub fn inode(&self, id: u64) -> Result<Inode> {
+        match self.tree.last(|k| owner(k) <= (id, INODE))? {
+            Some(r) if owner(r.key()) == (id, INODE) => Inode::parse(id, r.value()),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// Everything in a folder, in no particular order.
+    pub fn children(&self, folder: u64) -> Result<Vec<Child>> {
+        const FOLDER: u16 = 4;
+        // Volumes that treat some names as equal keep a hash in front of every name.
+        let start = if self.features() & (CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE) != 0 { 12 } else { 10 };
+        let mut out = Vec::new();
+        self.each(folder, NAME, |k, v| {
+            if k.len() < start || v.len() < 18 {
+                return Err(damaged("impossible entry in a folder"));
+            }
+            let folder = le16(v, 16) & 0xF == FOLDER;
+            out.push(Child { name: text(&k[start..]), id: le64(v, 0), folder });
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    pub fn attribute(&self, id: u64, name: &str) -> Result<Option<Attribute>> {
+        const LARGE: u16 = 1;
+        let mut found = None;
+        self.each(id, ATTRIBUTE, |k, v| {
+            if k.len() < 10 || v.len() < 4 {
+                return Err(damaged("impossible attribute"));
+            }
+            if found.is_none() && text(&k[10..]) == name {
+                found = Some((le16(v, 0) & LARGE != 0, v[4..].to_vec()));
+            }
+            Ok(())
+        })?;
+        Ok(match found {
+            None => None,
+            Some((false, data)) => Some(Attribute::Small(data)),
+            Some((true, data)) if data.len() >= 16 => {
+                Some(Attribute::Large(self.stream(le64(&data, 0), le64(&data, 8))?))
+            }
+            Some(_) => return Err(damaged("impossible attribute")),
+        })
+    }
+
+    /// Looks up where contents are.
+    fn stream(&self, id: u64, size: u64) -> Result<Stream> {
+        let bytes = u64::from(self.blocks.size());
+        let mut extents: Vec<Extent> = Vec::new();
+        let mut add = |at: u64, v: &[u8]| {
+            if v.len() < 16 {
+                return Err(damaged("impossible place of contents"));
+            }
+            let (len, block) = (le64(v, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(v, 8));
+            let before = extents.last().map_or(0, |e| e.at + e.len);
+            let exists = block == 0 || block.checked_add(len / bytes).is_some_and(|end| end <= self.blocks.count());
+            if at < before || at.checked_add(len).is_none() || len % bytes != 0 || !exists {
+                return Err(damaged("impossible place of contents"));
+            }
+            extents.push(Extent { at, len, block });
+            Ok(())
+        };
+        if size == 0 {
+            // Nothing to look for.
+        } else if let Some(tree) = &self.extents {
+            let mut records = tree.from(|k| le64(k, 0) < id)?;
+            while let Some(r) = records.next()?.filter(|r| le64(r.key(), 0) == id && r.key().len() >= 16) {
+                add(le64(r.key(), 8), r.value())?;
+            }
+        } else {
+            self.each(id, EXTENT, |k, v| {
+                if k.len() < 16 { Err(damaged("impossible place of contents")) } else { add(le64(k, 8), v) }
+            })?;
+        }
+        Ok(Stream { blocks: self.blocks.clone(), size, extents })
+    }
+
+    pub fn contents(&self, inode: &Inode) -> Result<Stream> {
+        self.stream(inode.stream, inode.size)
+    }
+
+    /// Where a symbolic link points to.
+    pub fn link_target(&self, id: u64) -> Result<String> {
+        let target = self.attribute(id, LINK_TARGET)?.ok_or_else(|| damaged("a link has no target"))?;
+        Ok(text(&target.bytes()?))
+    }
+
+    fn compression(&self, id: u64) -> Result<Vec<u8>> {
+        self.attribute(id, decmpfs::ATTRIBUTE)?.ok_or_else(|| damaged("compressed file without a description"))?.bytes()
+    }
+
+    pub fn unpacked_size(&self, inode: &Inode) -> Result<u64> {
+        match inode.unpacked {
+            Some(n) => Ok(n),
+            None => decmpfs::unpacked_size(&self.compression(inode.id)?),
+        }
+    }
+
+    pub fn unpacked(&self, inode: &Inode) -> Result<Compressed> {
+        Compressed::new(&self.compression(inode.id)?, || match self.attribute(inode.id, RESOURCE_FORK)? {
+            Some(Attribute::Large(s)) => Ok(Box::new(s)),
+            Some(Attribute::Small(b)) => Ok(Box::new(b)),
+            None => Err(damaged("the contents of a compressed file are missing")),
+        })
+    }
+}
