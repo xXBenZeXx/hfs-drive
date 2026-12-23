@@ -1,0 +1,37 @@
+//! Reading and writing Mac OS Extended (HFS+) volumes.
+//!
+//! This crate knows nothing about Windows. It works on anything that implements
+//! [`device::BlockDevice`], so all of it can be tested with disk images.
+//!
+//! Layers, bottom to top:
+//! * [`device`]: raw access to a disk or an image file
+//! * [`partition`]: finds Mac partitions on a disk
+//! * [`cache`], [`journal`]: metadata pages in memory, written back as one safe step
+//! * [`btree`]: the sorted index files HFS+ uses for everything
+//! * [`volume`]: folders, files, free space
+//! * [`fs`]: paths, open files and Windows names on top of a volume
+#![forbid(unsafe_code)]
+
+pub mod btree;
+pub mod bytes;
+pub mod cache;
+#[cfg(test)]
+mod crafted;
+pub mod decmpfs;
+pub mod device;
+pub mod error;
+pub mod format;
+pub mod fs;
+pub mod journal;
+mod modify;
+pub mod names;
+pub mod partition;
+mod space;
+pub mod unicode;
+pub mod volume;
+
+pub use error::{Error, Result};
+
+/// The helpers for tests refer to this crate by its name.
+#[cfg(test)]
+extern crate self as hfsplus;

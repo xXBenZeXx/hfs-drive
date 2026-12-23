@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+# A wrong calculation must stop with an error instead of silently writing garbage to a drive.
+overflow-checks = true
+debug = 0
+strip = true
+
+[profile.dev]
+opt-level = 1

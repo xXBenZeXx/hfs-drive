@@ -1,0 +1,140 @@
+//! Questions and messages in the look of Windows.
+
+use crate::text;
+use crate::win::{chars, wide};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// The user closed the dialog without choosing anything.
+pub const NOTHING: i32 = 2;
+/// The user clicked on the link to the page about this program.
+pub const ABOUT: i32 = 3;
+/// First number that can be used for choices.
+pub const CHOICE: i32 = 100;
+
+#[derive(Default)]
+pub struct Dialog {
+    pub headline: String,
+    pub text: String,
+    /// Number, name and explanation of everything the user can choose.
+    pub choices: Vec<(i32, String, String)>,
+    pub warning: bool,
+    pub footer: String,
+}
+
+/// The dialog that is open at the moment. There is never more than one.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Puts the open dialog in front of everything else.
+pub fn is_open() -> bool {
+    let h = OPEN.load(Ordering::Relaxed);
+    if h > 1 {
+        unsafe { SetForegroundWindow(h as HWND) };
+    }
+    h != 0
+}
+
+pub fn program_icon(large: bool) -> HICON {
+    let mut icon = null_mut();
+    let size = if large { LIM_LARGE } else { LIM_SMALL };
+    unsafe { LoadIconMetric(GetModuleHandleW(null()), 1 as *const u16, size, &mut icon) };
+    icon
+}
+
+pub fn open(target: &str) {
+    unsafe { ShellExecuteW(null_mut(), null(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL) };
+}
+
+unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, about: isize) -> i32 {
+    match event {
+        TDN_CREATED => unsafe {
+            OPEN.store(h as usize, Ordering::Relaxed);
+            SetForegroundWindow(h);
+        },
+        TDN_HYPERLINK_CLICKED => {
+            let target = String::from_utf16_lossy(unsafe { chars(l as *const u16) });
+            match target.as_str() {
+                "about" => unsafe {
+                    *(about as *mut bool) = true;
+                    PostMessageW(h, TDM_CLICK_BUTTON as u32, NOTHING as usize, 0);
+                },
+                "log" => open(&crate::service::log_file().to_string_lossy()),
+                web => open(web),
+            }
+        }
+        _ => {}
+    }
+    0
+}
+
+impl Dialog {
+    /// Shows the dialog and returns the number of the choice, [`NOTHING`] or [`ABOUT`].
+    pub fn show(&self) -> i32 {
+        if OPEN.swap(1, Ordering::Relaxed) != 0 {
+            return NOTHING;
+        }
+        // An ampersand would underline the next letter.
+        let choices: Vec<(i32, Vec<u16>)> = self
+            .choices
+            .iter()
+            .map(|(id, name, note)| (*id, wide(format!("{name}\n{note}").trim_end().replace('&', "&&"))))
+            .collect();
+        let buttons: Vec<TASKDIALOG_BUTTON> =
+            choices.iter().map(|(id, t)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: t.as_ptr() }).collect();
+        let [title, headline, text, footer] =
+            [text::NAME, &self.headline, &self.text, &self.footer].map(|t| if t.is_empty() { vec![] } else { wide(t) });
+        let pointer = |t: &Vec<u16>| if t.is_empty() { null() } else { t.as_ptr() };
+        let mut flags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+        if !buttons.is_empty() {
+            flags |= TDF_USE_COMMAND_LINKS;
+        }
+        let icon = if self.warning {
+            TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON }
+        } else {
+            flags |= TDF_USE_HICON_MAIN;
+            TASKDIALOGCONFIG_0 { hMainIcon: program_icon(true) }
+        };
+        let (mut chosen, mut about) = (NOTHING, false);
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: null_mut(),
+            hInstance: null_mut(),
+            dwFlags: flags,
+            dwCommonButtons: if buttons.is_empty() { TDCBF_CLOSE_BUTTON } else { TDCBF_CANCEL_BUTTON },
+            pszWindowTitle: pointer(&title),
+            Anonymous1: icon,
+            pszMainInstruction: pointer(&headline),
+            pszContent: pointer(&text),
+            cButtons: buttons.len() as u32,
+            pButtons: if buttons.is_empty() { null() } else { buttons.as_ptr() },
+            nDefaultButton: 0,
+            cRadioButtons: 0,
+            pRadioButtons: null(),
+            nDefaultRadioButton: 0,
+            pszVerificationText: null(),
+            pszExpandedInformation: null(),
+            pszExpandedControlText: null(),
+            pszCollapsedControlText: null(),
+            Anonymous2: TASKDIALOGCONFIG_1 { pszFooterIcon: null() },
+            pszFooter: pointer(&footer),
+            pfCallback: Some(on_event),
+            lpCallbackData: &raw mut about as isize,
+            cxWidth: 0,
+        };
+        let r = unsafe { TaskDialogIndirect(&config, &mut chosen, null_mut(), null_mut()) };
+        OPEN.store(0, Ordering::Relaxed);
+        if r < 0 {
+            crate::log!("a dialog could not be shown: {r:#x}");
+        }
+        match chosen {
+            _ if about => ABOUT,
+            c if c >= CHOICE => c,
+            _ => NOTHING,
+        }
+    }
+}

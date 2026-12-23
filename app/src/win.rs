@@ -1,0 +1,129 @@
+//! Small helpers around the Windows API.
+
+// Registry keys look like pointers to the checker, but they are only handles.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Registry::*;
+
+/// Text with a zero at the end, as Windows expects it.
+pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// Text up to the first zero.
+pub fn text(b: &[u16]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf16_lossy(&b[..end])
+}
+
+/// The characters of a zero-terminated string.
+///
+/// # Safety
+/// `p` must point to a zero-terminated string that stays valid while the result is used.
+pub unsafe fn chars<'a>(p: *const u16) -> &'a [u16] {
+    if p.is_null() {
+        return &[];
+    }
+    let mut n = 0;
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        std::slice::from_raw_parts(p, n)
+    }
+}
+
+pub fn path(b: &[u16]) -> std::path::PathBuf {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    OsString::from_wide(&b[..end]).into()
+}
+
+/// Closes a Windows handle when it is no longer needed.
+#[derive(Debug)]
+pub struct Owned(pub HANDLE);
+
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+
+impl Owned {
+    /// Takes the result of a function that returns an invalid handle on failure.
+    pub fn check(h: HANDLE) -> io::Result<Owned> {
+        if h == INVALID_HANDLE_VALUE || h.is_null() { Err(io::Error::last_os_error()) } else { Ok(Owned(h)) }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Turns the result of a function that returns 0 on failure into a proper result.
+pub fn ok(r: BOOL) -> io::Result<()> {
+    if r == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Reads a text from the registry.
+pub fn registry_text(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+        )
+    };
+    (r == ERROR_SUCCESS).then(|| text(&buf))
+}
+
+/// Reads a number from the registry.
+pub fn registry_number(root: HKEY, key: &str, name: &str) -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = 4;
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast::<c_void>(),
+            &mut size,
+        )
+    };
+    (r == ERROR_SUCCESS).then_some(value)
+}
+
+/// Writes a number to the registry and creates the key if necessary.
+pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io::Result<()> {
+    let mut h: HKEY = null_mut();
+    unsafe {
+        let r = RegCreateKeyExW(
+            root,
+            wide(key).as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut h,
+            null_mut(),
+        );
+        if r != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(r as i32));
+        }
+        let r = RegSetValueExW(h, wide(name).as_ptr(), 0, REG_DWORD, (&raw const value).cast(), 4);
+        RegCloseKey(h);
+        if r == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
+    }
+}

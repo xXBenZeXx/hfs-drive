@@ -1,0 +1,1042 @@
+//! Paths, open files and Windows names on top of a volume. This is what a drive in Explorer
+//! needs, but without any dependency on Windows.
+//!
+//! Locks are always taken in the order volume, then file. Reading file contents only needs
+//! the lock of that file, so copying does not block browsing.
+
+use crate::btree::ForkMap;
+use crate::bytes::be64;
+use crate::cache::PAGE;
+use crate::decmpfs::{self, Compressed};
+use crate::device::BlockDevice;
+use crate::error::{Error, Result};
+use crate::format::*;
+use crate::names;
+use crate::unicode;
+use crate::volume::{Item, ReadOnly, Volume};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+/// Longest time a finished change waits in memory.
+const COMMIT_AFTER: Duration = Duration::from_secs(4);
+/// After this pause the volume is marked as cleanly ejected, so that unplugging does no harm.
+const CLEAN_AFTER: Duration = Duration::from_secs(2);
+/// Files that grow step by step get at most this much additional space in advance.
+const ADVANCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINK_DEPTH: u32 = 16;
+const BACKSLASH: u16 = b'\\' as u16;
+
+/// What Windows wants to know about a file or folder. Dates count seconds since 1904.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub id: u32,
+    pub folder: bool,
+    pub size: u64,
+    pub allocated: u64,
+    pub created: u32,
+    pub modified: u32,
+    pub changed: u32,
+    pub accessed: u32,
+    pub hidden: bool,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: Vec<u16>,
+    pub info: Info,
+}
+
+/// Values to change, `None` leaves a value as it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Basics {
+    pub hidden: Option<bool>,
+    pub read_only: Option<bool>,
+    pub created: Option<u32>,
+    pub modified: Option<u32>,
+    pub changed: Option<u32>,
+    pub accessed: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VolumeInfo {
+    pub total: u64,
+    pub free: u64,
+    pub label: Vec<u16>,
+}
+
+enum Source {
+    Plain,
+    Compressed(Compressed),
+    /// A symbolic link that cannot be followed shows where it points to.
+    Text(Vec<u8>),
+}
+
+struct Body {
+    /// Part of a Time Machine backup, must not be changed.
+    backup: bool,
+    rec: Record,
+    /// Location on disk. Its size is the one recorded there, which may lag behind.
+    map: ForkMap,
+    size: u64,
+    /// Nothing was written beyond this position yet. The disk still holds old garbage there,
+    /// so it reads as zeros and the recorded size never goes further.
+    valid: u64,
+    source: Source,
+    deleted: bool,
+}
+
+struct File {
+    id: u32,
+    folder: bool,
+    body: RwLock<Body>,
+}
+
+impl File {
+    fn read(&self) -> RwLockReadGuard<'_, Body> {
+        self.body.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write(&self) -> RwLockWriteGuard<'_, Body> {
+        self.body.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// An open file or folder.
+pub struct Handle {
+    file: Arc<File>,
+    /// Names with a leading dot count as hidden.
+    dot: bool,
+    /// Path as it is written on the drive.
+    pub path: Vec<u16>,
+    /// Reached through a link, so the same contents can be open under different names.
+    pub linked: bool,
+}
+
+struct State {
+    vol: Volume,
+    /// Open files by number, with the number of handles.
+    open: HashMap<u32, (Arc<File>, usize)>,
+    last_change: Instant,
+    last_commit: Instant,
+    /// The main header at the time the computer went to sleep. Nothing may be changed until
+    /// it was compared.
+    asleep: Option<Option<[u8; VOLUME_HEADER_SIZE]>>,
+}
+
+pub struct FileSystem {
+    dev: Arc<dyn BlockDevice>,
+    bs: u32,
+    /// Volumes inside an old wrapper do not start at the beginning of the partition.
+    base: u64,
+    state: Mutex<State>,
+    awake: Condvar,
+    /// Newer contents from the journal of a volume that may not be written to.
+    overlay: Vec<(u64, Box<[u8]>)>,
+    /// File contents were written since the last commit.
+    data_written: AtomicBool,
+}
+
+struct Found {
+    /// The entry in its folder, which is what gets renamed or deleted.
+    entry: Item,
+    /// What it stands for once links are followed.
+    rec: Record,
+    /// Target of a symbolic link that cannot be followed.
+    text: Option<Vec<u8>>,
+    path: Vec<u16>,
+}
+
+fn starts_with_dot(name: &[u16]) -> bool {
+    name.first() == Some(&(b'.' as u16))
+}
+
+fn split(path: &[u16]) -> impl DoubleEndedIterator<Item = &[u16]> {
+    path.split(|&c| c == BACKSLASH).filter(|p| !p.is_empty())
+}
+
+impl State {
+    fn blocks_for(&self, size: u64) -> Result<u32> {
+        let blocks = size.div_ceil(u64::from(self.vol.block_size()));
+        u32::try_from(blocks).ok().filter(|&b| b <= self.vol.header().total_blocks()).ok_or(Error::NoSpace)
+    }
+
+    fn info(&mut self, rec: &Record, name: &[u16], text: Option<&[u8]>) -> Info {
+        let mut info = basic_info(rec, starts_with_dot(name));
+        if let Some(t) = text {
+            info.size = t.len() as u64;
+        } else if rec.is_compressed() {
+            info.size = decmpfs::size(&mut self.vol, rec).unwrap_or(0);
+            info.allocated = self.bytes(rec.fork(ForkKind::Resource).blocks);
+        } else if !rec.is_folder() {
+            let fork = rec.fork(ForkKind::Data);
+            (info.size, info.allocated) = (fork.size, self.bytes(fork.blocks));
+        }
+        // An open file may be ahead of its record. If it is busy right now, the record has to do.
+        if let Some((f, _)) = self.open.get(&rec.id())
+            && let Ok(b) = f.body.try_read()
+            && !f.folder
+        {
+            (info.size, info.allocated) = (b.size, self.bytes(b.map.blocks).max(info.allocated));
+        }
+        info
+    }
+
+    fn bytes(&self, blocks: u32) -> u64 {
+        u64::from(blocks) * u64::from(self.vol.block_size())
+    }
+
+    /// Names that look the same on Windows, for comparisons.
+    fn name_key(&self, name: &[u16]) -> Vec<u16> {
+        if self.vol.is_case_sensitive() { name.to_vec() } else { unicode::fold(&unicode::decompose(name)) }
+    }
+
+    /// Everything in a folder with the names Windows gets to see. Those are always unique.
+    fn entries(&mut self, folder: u32) -> Result<Vec<(Item, Vec<u16>)>> {
+        let mut items = self.vol.children(folder)?;
+        items.retain(|i| !self.vol.is_internal(i));
+        let mut list: Vec<(Item, Vec<u16>)> =
+            items.into_iter().map(|i| { let shown = names::to_windows(&i.name); (i, shown) }).collect();
+        let mut taken: HashMap<Vec<u16>, usize> = HashMap::with_capacity(list.len());
+        // Names without replaced characters keep precedence, because they are looked up first.
+        for literal in [true, false] {
+            for (item, shown) in &mut list {
+                if (unicode::decompose(shown) == item.name) != literal {
+                    continue;
+                }
+                let mut key = self.name_key(shown);
+                let mut n = *taken.get(&key).unwrap_or(&0) + 1;
+                taken.insert(key.clone(), n);
+                if n > 1 {
+                    let plain = shown.clone();
+                    while taken.contains_key(&key) {
+                        *shown = names::numbered(&plain, n);
+                        key = self.name_key(shown);
+                        n += 1;
+                    }
+                    taken.insert(key, 1);
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    /// Finds the item Windows means by a name, and the name in its proper spelling.
+    fn child(&mut self, folder: u32, name: &[u16]) -> Result<Option<(Item, Vec<u16>)>> {
+        for c in names::candidates(name) {
+            if let Some(i) = self.vol.find(folder, &c)?
+                && !self.vol.is_internal(&i)
+            {
+                let shown = names::to_windows(&i.name);
+                return Ok(Some((i, shown)));
+            }
+        }
+        if names::needs_folder_scan(name) {
+            let wanted = self.name_key(name);
+            let list = self.entries(folder)?;
+            return Ok(list.into_iter().find(|(_, shown)| self.name_key(shown) == wanted));
+        }
+        Ok(None)
+    }
+
+    /// Finds the entry for a path without following a link at its end.
+    fn locate(&mut self, path: &[u16]) -> Result<(Item, Vec<u16>)> {
+        let mut cur = self.vol.item(ID_ROOT)?.ok_or(Error::NotFound)?;
+        let mut proper = Vec::with_capacity(path.len());
+        let mut parts = split(path).peekable();
+        while let Some(part) = parts.next() {
+            let missing = || if parts.peek().is_some() { Error::PathNotFound } else { Error::NotFound };
+            let folder = self.vol.follow_hard_link(cur)?;
+            if !folder.rec.is_folder() {
+                return Err(Error::PathNotFound);
+            }
+            let (item, shown) = self.child(folder.rec.id(), part)?.ok_or_else(missing)?;
+            proper.push(BACKSLASH);
+            proper.extend(shown);
+            cur = item;
+        }
+        if proper.is_empty() {
+            proper.push(BACKSLASH);
+        }
+        Ok((cur, proper))
+    }
+
+    fn resolve(&mut self, path: &[u16]) -> Result<Found> {
+        let (entry, path) = self.locate(path)?;
+        let (rec, text) = self.follow(&entry)?;
+        Ok(Found { entry, rec, text, path })
+    }
+
+    /// Follows a link to a file. Links to folders are not followed, because copying a folder
+    /// would never end if one of them leads back to it.
+    fn follow(&mut self, entry: &Item) -> Result<(Record, Option<Vec<u8>>)> {
+        if !entry.rec.is_symlink() {
+            return Ok((self.vol.follow_hard_link(entry.clone())?.rec, None));
+        }
+        let text = self.vol.read_small(&entry.rec, 4096)?;
+        match self.walk(entry.parent, &String::from_utf8_lossy(&text), 0) {
+            Ok(Some(target)) if !target.rec.is_folder() => Ok((target.rec, None)),
+            Err(Error::Io(e)) => Err(e.into()),
+            _ => Ok((entry.rec.clone(), Some(text))),
+        }
+    }
+
+    /// Follows a Unix path from a folder. `None` if it leads nowhere on this volume.
+    fn walk(&mut self, folder: u32, path: &str, depth: u32) -> Result<Option<Item>> {
+        if depth > MAX_LINK_DEPTH {
+            return Ok(None);
+        }
+        let mut cur = self.vol.item(folder)?;
+        let mut rest = path;
+        if path.starts_with('/') {
+            cur = self.vol.item(ID_ROOT)?;
+            // On a Mac, the volume itself is a folder below /Volumes.
+            let label = String::from_utf16_lossy(&self.vol.label()?).replace('/', ":");
+            if let Some(inside) = path.strip_prefix("/Volumes/").and_then(|p| p.strip_prefix(label.as_str()))
+                && (inside.is_empty() || inside.starts_with('/'))
+            {
+                rest = inside;
+            }
+        }
+        for part in rest.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            let Some(folder) = cur.filter(|i| i.rec.is_folder()) else { return Ok(None) };
+            if part == ".." {
+                let parent = self.vol.thread(folder.rec.id())?.map_or(ID_ROOT_PARENT, |t| t.parent);
+                cur = if parent == ID_ROOT_PARENT { None } else { self.vol.item(parent)? };
+                continue;
+            }
+            let name: Vec<u16> = part.encode_utf16().map(|c| if c == b':' as u16 { b'/' as u16 } else { c }).collect();
+            let Some(item) = self.vol.find(folder.rec.id(), &unicode::decompose(&name))? else { return Ok(None) };
+            cur = if item.rec.is_symlink() {
+                let text = self.vol.read_small(&item.rec, 4096)?;
+                self.walk(item.parent, &String::from_utf8_lossy(&text), depth + 1)?
+            } else {
+                Some(self.vol.follow_hard_link(item)?)
+            };
+        }
+        Ok(cur)
+    }
+
+    /// Splits a path into its folder and the last name.
+    fn parent_of<'a>(&mut self, path: &'a [u16]) -> Result<(u32, &'a [u16])> {
+        let name = split(path).next_back().ok_or(Error::InvalidName)?;
+        let end = path.len() - path.iter().rev().take_while(|&&c| c == BACKSLASH).count() - name.len();
+        let folder = self.locate(&path[..end]).map_err(|e| match e {
+            Error::NotFound => Error::PathNotFound,
+            e => e,
+        })?;
+        let folder = self.vol.follow_hard_link(folder.0)?;
+        if folder.rec.is_folder() { Ok((folder.rec.id(), name)) } else { Err(Error::PathNotFound) }
+    }
+
+    /// Records the size of an open file, as far as its contents are on disk. This does not count
+    /// as a change. Windows closes files seconds after the last program did, and the volume would
+    /// stay open for longer than necessary.
+    fn save(&mut self, file: &File, b: &mut Body) -> Result<()> {
+        let size = b.size.min(b.valid);
+        if file.folder || b.deleted || b.map.size == size || !matches!(b.source, Source::Plain) {
+            return Ok(());
+        }
+        b.rec = self.vol.edit(file.id, |r| {
+            let mut fork = r.fork(ForkKind::Data);
+            fork.size = size;
+            r.set_fork(ForkKind::Data, &fork);
+        })?;
+        b.map.size = size;
+        Ok(())
+    }
+
+    fn commit(&mut self, wait: bool) -> Result<()> {
+        let files: Vec<Arc<File>> = self.open.values().map(|(f, _)| f.clone()).collect();
+        for f in files {
+            if wait {
+                self.save(&f, &mut f.write())?;
+            } else if let Ok(mut b) = f.body.try_write() {
+                self.save(&f, &mut b)?;
+            }
+        }
+        self.last_commit = Instant::now();
+        self.vol.commit()
+    }
+
+    /// Contents of a deleted file are gone, even if it is still open somewhere.
+    fn forget_deleted(&mut self, id: u32) -> Result<()> {
+        if self.vol.thread(id)?.is_none()
+            && let Some((f, _)) = self.open.get(&id)
+        {
+            let mut b = f.write();
+            b.deleted = true;
+            b.map = ForkMap::default();
+            b.source = Source::Text(Vec::new());
+            (b.size, b.valid) = (0, 0);
+        }
+        Ok(())
+    }
+}
+
+fn basic_info(rec: &Record, dot: bool) -> Info {
+    Info {
+        id: rec.id(),
+        folder: rec.is_folder(),
+        size: 0,
+        allocated: 0,
+        created: rec.create_date(),
+        modified: rec.content_date(),
+        changed: rec.attribute_date(),
+        accessed: rec.access_date(),
+        hidden: dot || rec.is_hidden(),
+        // Windows uses this mark on folders for something else entirely.
+        read_only: !rec.is_folder() && rec.is_locked(),
+    }
+}
+
+impl FileSystem {
+    pub fn new(vol: Volume) -> Self {
+        FileSystem {
+            dev: vol.dev.clone(),
+            bs: vol.block_size(),
+            base: vol.base,
+            overlay: vol.cache.overlay_pages(),
+            state: Mutex::new(State {
+                vol,
+                open: HashMap::new(),
+                last_change: Instant::now(),
+                last_commit: Instant::now(),
+                asleep: None,
+            }),
+            awake: Condvar::new(),
+            data_written: AtomicBool::new(false),
+        }
+    }
+
+    fn lock_even_asleep(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        let s = self.lock_even_asleep();
+        self.awake.wait_while(s, |s| s.asleep.is_some()).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn small_blocks(&self) -> bool {
+        (self.bs as usize) < PAGE
+    }
+
+    // ---- about the volume ----
+
+    pub fn volume_info(&self) -> Result<VolumeInfo> {
+        let mut s = self.lock();
+        let label = names::to_windows(&s.vol.label()?);
+        Ok(VolumeInfo { total: s.vol.header().volume_size(), free: s.vol.free_bytes(), label })
+    }
+
+    pub fn set_label(&self, label: &[u16]) -> Result<()> {
+        let mut s = self.lock();
+        let old = s.vol.label()?;
+        let new = names::for_renamed_item(&old, label)?;
+        s.last_change = Instant::now();
+        s.vol.set_label(&new)
+    }
+
+    pub fn is_case_sensitive(&self) -> bool {
+        self.lock().vol.is_case_sensitive()
+    }
+
+    /// Why nothing can be written, if that is the case.
+    pub fn read_only(&self) -> Option<ReadOnly> {
+        self.lock_even_asleep().vol.read_only()
+    }
+
+    pub fn block_size(&self) -> u32 {
+        self.bs
+    }
+
+    /// Date of formatting, in seconds since 1904.
+    pub fn created(&self) -> u32 {
+        self.lock().vol.header().create_date()
+    }
+
+    /// Identifies the volume, as far as HFS+ allows that.
+    pub fn serial(&self) -> u32 {
+        let s = self.lock();
+        let h = s.vol.header();
+        h.create_date() ^ h.total_blocks().rotate_left(16)
+    }
+
+    /// The number macOS uses to recognise the volume. 0 if no Mac has given it one yet.
+    pub fn mac_id(&self) -> u64 {
+        const IN_FINDER_INFO: usize = 80 + 24;
+        be64(self.lock().vol.header().raw(), IN_FINDER_INFO)
+    }
+
+    // ---- finding and opening ----
+
+    pub fn lookup(&self, path: &[u16]) -> Result<Info> {
+        let mut s = self.lock();
+        let f = s.resolve(path)?;
+        Ok(s.info(&f.rec, &f.entry.name, f.text.as_deref()))
+    }
+
+    pub fn open(&self, path: &[u16]) -> Result<(Handle, Info)> {
+        let mut s = self.lock();
+        let found = s.resolve(path)?;
+        self.open_found(&mut s, found)
+    }
+
+    fn open_found(&self, s: &mut State, found: Found) -> Result<(Handle, Info)> {
+        let Found { entry, rec, text, path } = found;
+        let id = rec.id();
+        let info = s.info(&rec, &entry.name, text.as_deref());
+        let file = match s.open.get(&id) {
+            Some((f, _)) => f.clone(),
+            None => {
+                let mut b = Body {
+                    backup: matches!(s.vol.check_backup(id), Err(Error::Denied(_))),
+                    map: ForkMap::default(),
+                    size: info.size,
+                    valid: info.size,
+                    source: Source::Plain,
+                    deleted: false,
+                    rec: rec.clone(),
+                };
+                if let Some(t) = text {
+                    b.source = Source::Text(t);
+                } else if rec.is_compressed() {
+                    b.source = Source::Compressed(Compressed::open(&mut s.vol, &rec)?);
+                } else if !rec.is_folder() {
+                    b.map = s.vol.map(id, ForkKind::Data, &rec.fork(ForkKind::Data))?;
+                }
+                Arc::new(File { id, folder: rec.is_folder(), body: RwLock::new(b) })
+            }
+        };
+        s.open.entry(id).or_insert_with(|| (file.clone(), 0)).1 += 1;
+        let handle = Handle { file, dot: starts_with_dot(&entry.name), path, linked: id != entry.rec.id() };
+        Ok((handle, info))
+    }
+
+    /// Must be called once for every handle. Brings the file into its final state.
+    pub fn close(&self, h: Handle) -> Result<()> {
+        let filled = self.fill_gap(&h.file);
+        let mut s = self.lock();
+        let id = h.file.id;
+        let last = match s.open.get_mut(&id) {
+            Some((f, n)) if Arc::ptr_eq(f, &h.file) => {
+                *n -= 1;
+                *n == 0
+            }
+            _ => false,
+        };
+        if !last {
+            return filled;
+        }
+        s.open.remove(&id);
+        let mut b = h.file.write();
+        let mut result = filled;
+        if !h.file.folder && !b.deleted && matches!(b.source, Source::Plain) && s.vol.read_only().is_none() {
+            let needed = b.size.div_ceil(u64::from(self.bs)) as u32;
+            if b.map.blocks > needed && b.size == b.valid {
+                // Space reserved in advance.
+                result = result.and(s.vol.resize(id, ForkKind::Data, &mut b.map, needed));
+            }
+            result = result.and(s.save(&h.file, &mut b));
+        }
+        result
+    }
+
+    pub fn info(&self, h: &Handle) -> Info {
+        let b = h.file.read();
+        self.body_info(&h.file, &b, h.dot)
+    }
+
+    fn body_info(&self, f: &File, b: &Body, dot: bool) -> Info {
+        let mut info = basic_info(&b.rec, dot);
+        info.folder = f.folder;
+        info.size = if f.folder { 0 } else { b.size };
+        let kind = if matches!(b.source, Source::Compressed(_)) { ForkKind::Resource } else { ForkKind::Data };
+        let blocks = if kind == ForkKind::Data { b.map.blocks } else { b.rec.fork(kind).blocks };
+        info.allocated = u64::from(blocks) * u64::from(self.bs);
+        info
+    }
+
+    pub fn list(&self, h: &Handle) -> Result<Vec<Entry>> {
+        if !h.file.folder {
+            return Err(Error::NotADirectory);
+        }
+        let mut s = self.lock();
+        let mut out = Vec::new();
+        for (item, name) in s.entries(h.file.id)? {
+            // An unreadable link must not hide the rest of the folder.
+            let (rec, text) = s.follow(&item).unwrap_or_else(|_| (item.rec.clone(), None));
+            out.push(Entry { info: s.info(&rec, &item.name, text.as_deref()), name });
+        }
+        Ok(out)
+    }
+
+    /// One entry of an open folder, with its name in the proper spelling.
+    pub fn entry(&self, h: &Handle, name: &[u16]) -> Result<Entry> {
+        if !h.file.folder {
+            return Err(Error::NotADirectory);
+        }
+        let mut s = self.lock();
+        let (item, name) = s.child(h.file.id, name)?.ok_or(Error::NotFound)?;
+        let (rec, text) = s.follow(&item).unwrap_or_else(|_| (item.rec.clone(), None));
+        Ok(Entry { info: s.info(&rec, &item.name, text.as_deref()), name })
+    }
+
+    /// Info about the folder above, for the entry "..".
+    pub fn parent_info(&self, h: &Handle) -> Result<Info> {
+        let mut s = self.lock();
+        let parent = s.vol.thread(h.file.id)?.map_or(ID_ROOT, |t| t.parent.max(ID_ROOT));
+        let item = s.vol.item(parent)?.ok_or(Error::NotFound)?;
+        Ok(s.info(&item.rec, &item.name, None))
+    }
+
+    // ---- contents ----
+
+    /// Reads up to the end of the file and returns the number of bytes.
+    pub fn read(&self, h: &Handle, off: u64, buf: &mut [u8]) -> Result<usize> {
+        if h.file.folder {
+            return Err(Error::IsADirectory);
+        }
+        let b = h.file.read();
+        let n = b.size.saturating_sub(off).min(buf.len() as u64) as usize;
+        let buf = &mut buf[..n];
+        match &b.source {
+            Source::Compressed(c) => c.read(off, buf)?,
+            Source::Text(t) => buf.copy_from_slice(&t[off as usize..off as usize + n]),
+            Source::Plain => {
+                let known = b.valid.saturating_sub(off).min(n as u64) as usize;
+                let mut done = 0;
+                for (pos, len) in b.map.locate(self.bs, off, known as u64)? {
+                    let piece = &mut buf[done..done + len as usize];
+                    self.dev.read_at(self.base + pos, piece)?;
+                    self.apply_overlay(self.base + pos, piece);
+                    done += len as usize;
+                }
+                buf[known..].fill(0);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Corrects contents read from disk where the journal knows better.
+    fn apply_overlay(&self, off: u64, buf: &mut [u8]) {
+        let end = off + buf.len() as u64;
+        let first = self.overlay.partition_point(|(at, page)| at + page.len() as u64 <= off);
+        for (at, page) in self.overlay[first..].iter().take_while(|(at, _)| *at < end) {
+            let (from, to) = (off.max(*at), end.min(at + page.len() as u64));
+            buf[(from - off) as usize..(to - off) as usize]
+                .copy_from_slice(&page[(from - at) as usize..(to - at) as usize]);
+        }
+    }
+
+    /// Writes contents to blocks the file already has. `vol` is needed for small blocks.
+    fn put(&self, vol: Option<&mut Volume>, map: &ForkMap, off: u64, data: &[u8]) -> Result<()> {
+        let mut done = 0;
+        let mut vol = vol;
+        for (pos, len) in map.locate(self.bs, off, data.len() as u64)? {
+            let piece = &data[done..done + len as usize];
+            self.dev.write_at(self.base + pos, piece)?;
+            if let Some(v) = vol.as_deref_mut() {
+                v.cache.written_directly(self.base + pos, piece);
+            }
+            done += len as usize;
+        }
+        self.data_written.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn put_zeros(&self, mut vol: Option<&mut Volume>, map: &ForkMap, from: u64, to: u64) -> Result<()> {
+        let zero = vec![0u8; (to - from).min(1 << 20) as usize];
+        let mut pos = from;
+        while pos < to {
+            let n = (to - pos).min(zero.len() as u64) as usize;
+            self.put(vol.as_deref_mut(), map, pos, &zero[..n])?;
+            pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Fills the part of a file that was reserved but never written with zeros.
+    fn fill_gap(&self, f: &File) -> Result<()> {
+        if f.folder {
+            return Ok(());
+        }
+        {
+            let b = f.read();
+            if b.valid >= b.size {
+                return Ok(());
+            }
+        }
+        let mut s = self.small_blocks().then(|| self.lock());
+        let mut b = f.write();
+        if b.valid < b.size && matches!(b.source, Source::Plain) {
+            self.put_zeros(s.as_mut().map(|s| &mut s.vol), &b.map, b.valid, b.size)?;
+            b.valid = b.size;
+        }
+        Ok(())
+    }
+
+    /// Gives a file room for `size` bytes, with something extra if it grows step by step.
+    fn make_room(&self, s: &mut State, f: &File, b: &mut Body, size: u64, ahead: bool) -> Result<()> {
+        let needed = s.blocks_for(size)?;
+        if needed <= b.map.blocks {
+            return Ok(());
+        }
+        let extra = if ahead { b.map.blocks.min((ADVANCE_BYTES / u64::from(self.bs)) as u32) } else { 0 };
+        let generous = needed.saturating_add(extra);
+        s.last_change = Instant::now();
+        if extra > 0 && u64::from(generous) * u64::from(self.bs) < s.vol.free_bytes() {
+            match s.vol.resize(f.id, ForkKind::Data, &mut b.map, generous) {
+                Err(Error::NoSpace) => {}
+                r => return r,
+            }
+        }
+        s.vol.resize(f.id, ForkKind::Data, &mut b.map, needed)
+    }
+
+    fn check_writable(&self, s: &State, f: &File) -> Result<()> {
+        if s.vol.read_only().is_some() {
+            Err(Error::ReadOnly)
+        } else if f.folder {
+            Err(Error::IsADirectory)
+        } else if f.read().backup {
+            Err(Error::Denied("Time Machine backups cannot be changed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Before the first change to a compressed file it becomes an ordinary one.
+    fn unpack(&self, s: &mut State, f: &File, b: &mut Body) -> Result<()> {
+        match &b.source {
+            Source::Plain => return Ok(()),
+            Source::Text(_) => return Err(Error::Denied("this link leads to a folder or to nowhere")),
+            Source::Compressed(_) => {}
+        }
+        let Source::Compressed(packed) = std::mem::replace(&mut b.source, Source::Plain) else { return Ok(()) };
+        let mut map = ForkMap::default();
+        let blocks = s.blocks_for(packed.size)?;
+        let mut copy = || -> Result<()> {
+            s.vol.resize(f.id, ForkKind::Data, &mut map, blocks)?;
+            let mut buf = vec![0u8; 1 << 20];
+            let mut pos = 0;
+            while pos < packed.size {
+                let n = (packed.size - pos).min(buf.len() as u64) as usize;
+                packed.read(pos, &mut buf[..n])?;
+                self.put(self.small_blocks().then_some(&mut s.vol), &map, pos, &buf[..n])?;
+                pos += n as u64;
+            }
+            Ok(())
+        };
+        if let Err(e) = copy() {
+            let _ = s.vol.resize(f.id, ForkKind::Data, &mut map, 0);
+            b.source = Source::Compressed(packed);
+            return Err(e);
+        }
+        b.rec = s.vol.drop_compression(f.id)?;
+        b.map = map;
+        (b.size, b.valid) = (packed.size, packed.size);
+        s.save(f, b)
+    }
+
+    /// Writes at a position, or at the end without one. A `constrained` write never makes the
+    /// file longer: Windows writes back whole memory pages that way.
+    pub fn write(&self, h: &Handle, off: Option<u64>, data: &[u8], constrained: bool) -> Result<(usize, Info)> {
+        let f = &h.file;
+        let mut s = self.lock();
+        self.check_writable(&s, f)?;
+        let mut b = f.write();
+        if b.deleted {
+            return Ok((data.len(), self.body_info(f, &b, h.dot)));
+        }
+        let off = off.unwrap_or(b.size);
+        let len = if constrained { b.size.saturating_sub(off).min(data.len() as u64) as usize } else { data.len() };
+        if len == 0 {
+            return Ok((0, self.body_info(f, &b, h.dot)));
+        }
+        let end = off.checked_add(len as u64).ok_or(Error::NoSpace)?;
+        self.unpack(&mut s, f, &mut b)?;
+        self.make_room(&mut s, f, &mut b, end, true)?;
+        s.last_change = Instant::now();
+        // With small blocks, the metadata cache has to hear about the new contents.
+        let mut s = self.small_blocks().then_some(s);
+        if off > b.valid {
+            self.put_zeros(s.as_mut().map(|s| &mut s.vol), &b.map, b.valid, off)?;
+            b.valid = off;
+        }
+        self.put(s.as_mut().map(|s| &mut s.vol), &b.map, off, &data[..len])?;
+        b.valid = b.valid.max(end);
+        b.size = b.size.max(end);
+        Ok((len, self.body_info(f, &b, h.dot)))
+    }
+
+    /// Makes a file shorter or longer.
+    pub fn set_size(&self, h: &Handle, size: u64) -> Result<Info> {
+        let f = &h.file;
+        let mut s = self.lock();
+        self.check_writable(&s, f)?;
+        let mut b = f.write();
+        if !b.deleted && size != b.size {
+            if size == 0 && matches!(b.source, Source::Compressed(_)) {
+                b.rec = s.vol.drop_compression(f.id)?;
+                b.source = Source::Plain;
+                (b.size, b.valid) = (0, 0);
+            }
+            self.unpack(&mut s, f, &mut b)?;
+            if size > b.size {
+                self.make_room(&mut s, f, &mut b, size, false)?;
+            } else {
+                let needed = s.blocks_for(size)?;
+                b.valid = b.valid.min(size);
+                b.size = size;
+                s.save(f, &mut b)?;
+                if needed < b.map.blocks {
+                    s.vol.resize(f.id, ForkKind::Data, &mut b.map, needed)?;
+                }
+            }
+            b.size = size;
+            s.last_change = Instant::now();
+        }
+        Ok(self.body_info(f, &b, h.dot))
+    }
+
+    /// Reserves space without changing the size, unless the file is longer than that.
+    pub fn set_allocation(&self, h: &Handle, bytes: u64) -> Result<Info> {
+        if bytes < h.file.read().size {
+            return self.set_size(h, bytes);
+        }
+        let f = &h.file;
+        let mut s = self.lock();
+        self.check_writable(&s, f)?;
+        let mut b = f.write();
+        if !b.deleted && matches!(b.source, Source::Plain) {
+            self.make_room(&mut s, f, &mut b, bytes, false)?;
+        }
+        Ok(self.body_info(f, &b, h.dot))
+    }
+
+    // ---- changing the tree ----
+
+    pub fn create(&self, path: &[u16], folder: bool, basics: &Basics) -> Result<(Handle, Info)> {
+        let mut s = self.lock();
+        let (parent, name) = s.parent_of(path)?;
+        if s.child(parent, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let raw = names::for_new_item(name)?;
+        s.last_change = Instant::now();
+        let mut item = s.vol.create(parent, &raw, folder)?;
+        if basics.hidden == Some(true) || basics.read_only == Some(true) {
+            item.rec = s.vol.edit(item.rec.id(), |r| apply(r, basics, starts_with_dot(&raw)))?;
+        }
+        let path = s.locate(path)?.1;
+        let found = Found { rec: item.rec.clone(), entry: item, text: None, path };
+        self.open_found(&mut s, found)
+    }
+
+    /// Empties an existing file, because it is about to get new contents.
+    pub fn overwrite(&self, h: &Handle, basics: &Basics) -> Result<Info> {
+        self.set_size(h, 0)?;
+        self.set_basics(h, &Basics { modified: Some(mac_now()), ..*basics })
+    }
+
+    pub fn set_basics(&self, h: &Handle, basics: &Basics) -> Result<Info> {
+        let mut s = self.lock();
+        if s.vol.read_only().is_some() {
+            return Err(Error::ReadOnly);
+        }
+        let mut b = h.file.write();
+        if b.backup {
+            return Err(Error::Denied("Time Machine backups cannot be changed"));
+        }
+        if !b.deleted {
+            b.rec = s.vol.edit(h.file.id, |r| apply(r, basics, h.dot))?;
+            s.last_change = Instant::now();
+        }
+        Ok(self.body_info(&h.file, &b, h.dot))
+    }
+
+    /// Whether [`Self::delete`] would work.
+    pub fn can_delete(&self, path: &[u16]) -> Result<()> {
+        let mut s = self.lock();
+        if s.vol.read_only().is_some() {
+            return Err(Error::ReadOnly);
+        }
+        let (entry, _) = s.locate(path)?;
+        if entry.rec.id() == ID_ROOT {
+            return Err(Error::Denied("this is the volume itself"));
+        }
+        s.vol.check_place(entry.parent)?;
+        if entry.rec.is_folder_hard_link() {
+            return Err(Error::Denied("Time Machine backups cannot be changed"));
+        }
+        if entry.rec.is_folder() && !s.vol.children(entry.rec.id())?.is_empty() {
+            return Err(Error::NotEmpty);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, path: &[u16]) -> Result<()> {
+        let mut s = self.lock();
+        let (entry, _) = s.locate(path)?;
+        if entry.rec.id() == ID_ROOT {
+            return Err(Error::Denied("this is the volume itself"));
+        }
+        let content = s.vol.follow_hard_link(entry.clone())?.rec.id();
+        s.last_change = Instant::now();
+        s.vol.remove(entry.parent, &entry.name)?;
+        s.forget_deleted(content)
+    }
+
+    pub fn rename(&self, path: &[u16], new_path: &[u16], replace: bool) -> Result<()> {
+        let mut s = self.lock();
+        let (entry, _) = s.locate(path)?;
+        if entry.rec.id() == ID_ROOT {
+            return Err(Error::Denied("this is the volume itself"));
+        }
+        let (folder, name) = s.parent_of(new_path)?;
+        let mut raw = names::for_renamed_item(&entry.name, name)?;
+        let mut replaced = None;
+        if let Some((target, _)) = s.child(folder, name)?
+            && target.rec.id() != entry.rec.id()
+        {
+            if !replace {
+                return Err(Error::Exists);
+            }
+            replaced = Some(s.vol.follow_hard_link(target.clone())?.rec.id());
+            if s.vol.find(folder, &raw)?.is_none() {
+                raw = target.name;
+            }
+        }
+        s.last_change = Instant::now();
+        s.vol.rename((entry.parent, &entry.name), (folder, &raw), replace)?;
+        // The date of the change is part of what open handles report.
+        if let Some((f, _)) = s.open.get(&entry.rec.id()).cloned()
+            && let Some(item) = s.vol.item(entry.rec.id())?
+        {
+            f.write().rec = item.rec;
+        }
+        replaced.map_or(Ok(()), |id| s.forget_deleted(id))
+    }
+
+    // ---- keeping the disk up to date ----
+
+    /// Brings one file, or everything, safely to disk.
+    pub fn flush(&self, h: Option<&Handle>) -> Result<()> {
+        if let Some(h) = h {
+            self.fill_gap(&h.file)?;
+        }
+        let mut s = self.lock();
+        if s.vol.read_only().is_some() {
+            return Ok(());
+        }
+        self.data_written.store(false, Ordering::Relaxed);
+        s.commit(true)
+    }
+
+    /// Has to be called about once per second.
+    pub fn tick(&self) -> Result<()> {
+        let Ok(mut s) = self.state.try_lock() else { return Ok(()) };
+        let data = self.data_written.load(Ordering::Relaxed);
+        if s.asleep.is_some() || s.vol.read_only().is_some() || !(data || s.vol.is_in_use()) {
+            return Ok(());
+        }
+        let idle = s.last_change.elapsed() >= CLEAN_AFTER;
+        if idle || s.last_commit.elapsed() >= COMMIT_AFTER {
+            self.data_written.store(false, Ordering::Relaxed);
+            s.commit(false)?;
+            if idle {
+                s.vol.close_cleanly()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether pulling out the drive right now would interrupt something.
+    pub fn is_unfinished(&self) -> bool {
+        let s = self.lock_even_asleep();
+        s.vol.read_only().is_none() && (self.data_written.load(Ordering::Relaxed) || s.vol.is_in_use())
+    }
+
+    /// Finishes everything before the drive goes away.
+    pub fn unmount(&self) -> Result<()> {
+        self.finish(false)
+    }
+
+    /// Finishes everything before the computer sleeps. Changes have to wait until [`Self::wake_up`].
+    pub fn fall_asleep(&self) -> Result<()> {
+        self.finish(true)
+    }
+
+    fn finish(&self, sleep: bool) -> Result<()> {
+        let files: Vec<Arc<File>> = self.lock().open.values().map(|(f, _)| f.clone()).collect();
+        let filled = files.iter().try_for_each(|f| self.fill_gap(f));
+        let mut s = self.lock();
+        let result = filled.and_then(|()| {
+            if s.vol.read_only().is_some() {
+                return Ok(());
+            }
+            s.commit(true)?;
+            s.vol.close_cleanly()
+        });
+        if sleep {
+            s.asleep = Some(self.header_on_disk().ok());
+        }
+        result
+    }
+
+    /// The header changes with every use, so a difference means that somebody else has
+    /// written to the drive.
+    fn header_on_disk(&self) -> Result<[u8; VOLUME_HEADER_SIZE]> {
+        let mut b = [0; VOLUME_HEADER_SIZE];
+        self.dev.read_at(self.base + VOLUME_HEADER_OFFSET, &mut b)?;
+        Ok(b)
+    }
+
+    /// The computer is awake again. In the meantime the drive may have been used on a Mac.
+    /// Then this returns `false`, and nothing is written any more, because everything in memory
+    /// is outdated. With an error the disk does not answer yet and all changes keep waiting.
+    pub fn wake_up(&self) -> Result<bool> {
+        let mut s = self.lock_even_asleep();
+        let Some(before) = &s.asleep else { return Ok(true) };
+        let same = *before == Some(self.header_on_disk()?);
+        if !same {
+            s.vol.read_only = Some(ReadOnly::WriteFailed);
+        }
+        s.asleep = None;
+        self.awake.notify_all();
+        Ok(same)
+    }
+
+    /// Something went badly wrong, or the drive is gone. Nothing more is written from here on.
+    pub fn give_up(&self) {
+        let mut s = self.lock_even_asleep();
+        s.vol.read_only = Some(ReadOnly::WriteFailed);
+        s.asleep = None;
+        self.awake.notify_all();
+    }
+}
+
+fn apply(r: &mut Record, b: &Basics, dot: bool) {
+    if let Some(on) = b.hidden.filter(|_| !dot) {
+        let f = r.finder_flags();
+        r.set_finder_flags(if on { f | FINDER_INVISIBLE } else { f & !FINDER_INVISIBLE });
+    }
+    if let Some(on) = b.read_only.filter(|_| !r.is_folder()) {
+        let (o, f) = (r.owner_flags(), r.flags());
+        r.set_owner_flags(if on { o | BSD_IMMUTABLE } else { o & !BSD_IMMUTABLE });
+        r.set_flags(if on { f | FLAG_LOCKED } else { f & !FLAG_LOCKED });
+    }
+    if let Some(d) = b.created {
+        r.set_create_date(d);
+    }
+    if let Some(d) = b.modified {
+        r.set_content_date(d);
+    }
+    if let Some(d) = b.accessed {
+        r.set_access_date(d);
+    }
+    r.set_attribute_date(b.changed.unwrap_or_else(mac_now));
+}

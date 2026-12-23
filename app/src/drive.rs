@@ -1,0 +1,808 @@
+//! A mounted volume. Translates between WinFsp and the file system.
+
+use crate::mountmgr;
+use crate::win::{self, chars, wide};
+use crate::winfsp::{self, Api, DirInfo, FileInfo, Interface, OpenFileInfo, RawFileSystem, VolumeParams, flag, valid};
+use hfsplus::Error;
+use hfsplus::fs::{Basics, Entry, FileSystem, Handle, Info};
+use hfsplus::volume::ReadOnly;
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Storage::FileSystem::*;
+
+type Fs = *mut RawFileSystem;
+type Ctx = *mut c_void;
+
+/// Everybody may do everything, as on any other removable drive. The owners and permissions
+/// stored on the drive belong to accounts on the Mac and mean nothing here.
+const SECURITY: &str = "O:BAG:BAD:P(A;;FA;;;WD)";
+const FILE_DIRECTORY_FILE: u32 = 1;
+const CHANGES_CONTENT: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
+const USES_CONTENT: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE;
+
+/// Seconds between 1601, where Windows starts counting, and 1904, where the Mac does.
+const MAC_EPOCH: u64 = 9_561_628_800;
+
+fn filetime(mac: u32) -> u64 {
+    // Zero means that the date was never set.
+    if mac == 0 { 0 } else { (u64::from(mac) + MAC_EPOCH) * 10_000_000 }
+}
+
+fn mac_time(filetime: u64) -> Option<u32> {
+    // Zero and -1 both mean "leave it alone".
+    if filetime == 0 || filetime > i64::MAX as u64 {
+        return None;
+    }
+    let seconds = (filetime / 10_000_000).saturating_sub(MAC_EPOCH);
+    Some(u32::try_from(seconds).unwrap_or(u32::MAX))
+}
+
+/// A Windows error code for the result of an operation.
+struct Status(NTSTATUS);
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Self {
+        Status(match &e {
+            Error::Io(e) => match e.raw_os_error().map(|c| c as u32) {
+                Some(ERROR_DEVICE_NOT_CONNECTED | ERROR_NO_SUCH_DEVICE | ERROR_FILE_NOT_FOUND | ERROR_DEV_NOT_EXIST) => {
+                    STATUS_NO_SUCH_DEVICE
+                }
+                Some(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE) => STATUS_NO_MEDIA_IN_DEVICE,
+                Some(ERROR_WRITE_PROTECT) => STATUS_MEDIA_WRITE_PROTECTED,
+                Some(ERROR_CRC) => STATUS_CRC_ERROR,
+                _ => STATUS_IO_DEVICE_ERROR,
+            },
+            Error::Corrupt(_) => STATUS_FILE_CORRUPT_ERROR,
+            Error::Unsupported(_) => STATUS_NOT_SUPPORTED,
+            Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
+            Error::PathNotFound => STATUS_OBJECT_PATH_NOT_FOUND,
+            Error::Exists => STATUS_OBJECT_NAME_COLLISION,
+            Error::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+            Error::NoSpace => STATUS_DISK_FULL,
+            Error::ReadOnly => STATUS_MEDIA_WRITE_PROTECTED,
+            Error::Denied(_) => STATUS_ACCESS_DENIED,
+            Error::InvalidName => STATUS_OBJECT_NAME_INVALID,
+            Error::NameTooLong => STATUS_NAME_TOO_LONG,
+            Error::NotADirectory => STATUS_NOT_A_DIRECTORY,
+            Error::IsADirectory => STATUS_FILE_IS_A_DIRECTORY,
+        })
+    }
+}
+
+type Outcome = Result<(), Status>;
+
+/// Everything the callbacks need. Stays at the same address as long as the drive exists.
+struct Shared {
+    api: &'static Api,
+    fs: FileSystem,
+    security: Vec<u8>,
+    /// Files that programs have open right now.
+    in_use: AtomicUsize,
+    /// Contents could not be written. Windows writes in the background, so the program they
+    /// came from may never hear about it.
+    lost_data: AtomicBool,
+    /// WinFsp ended the drive on its own, for example because it was uninstalled.
+    gone: AtomicBool,
+}
+
+/// An open file or folder, as WinFsp hands it back to every callback.
+struct Open {
+    handle: Handle,
+    /// Contents of a folder while a program reads them. Managed by WinFsp.
+    listing: UnsafeCell<*mut c_void>,
+    /// Counted in `Shared::in_use`.
+    counted: AtomicBool,
+}
+
+/// Runs a callback. An unexpected error in it must not take down the whole program, and
+/// nothing may be written afterwards.
+fn guard(fs: Fs, f: impl FnOnce(&Shared) -> Outcome) -> NTSTATUS {
+    let shared = unsafe { &*(*fs).user_context.cast::<Shared>() };
+    match catch_unwind(AssertUnwindSafe(|| f(shared))) {
+        Ok(Ok(())) => STATUS_SUCCESS,
+        Ok(Err(Status(s))) => s,
+        Err(_) => {
+            let _ = catch_unwind(AssertUnwindSafe(|| shared.fs.give_up()));
+            STATUS_INTERNAL_ERROR
+        }
+    }
+}
+
+unsafe fn opened<'a>(ctx: Ctx) -> &'a Open {
+    unsafe { &*ctx.cast::<Open>() }
+}
+
+fn attributes(i: &Info) -> u32 {
+    let mut a = 0;
+    if i.folder {
+        a |= FILE_ATTRIBUTE_DIRECTORY;
+    }
+    if i.hidden {
+        a |= FILE_ATTRIBUTE_HIDDEN;
+    }
+    if i.read_only {
+        a |= FILE_ATTRIBUTE_READONLY;
+    }
+    if a == 0 { FILE_ATTRIBUTE_NORMAL } else { a }
+}
+
+fn file_info(i: &Info) -> FileInfo {
+    FileInfo {
+        attributes: attributes(i),
+        reparse_tag: 0,
+        allocation_size: i.allocated,
+        file_size: i.size,
+        creation_time: filetime(i.created),
+        last_access_time: filetime(i.accessed),
+        last_write_time: filetime(i.modified),
+        change_time: filetime(i.changed),
+        index_number: u64::from(i.id),
+        hard_links: 0,
+        ea_size: 0,
+    }
+}
+
+unsafe fn put_info(out: *mut FileInfo, i: &Info) {
+    if !out.is_null() {
+        unsafe { out.write(file_info(i)) };
+    }
+}
+
+unsafe fn put_volume(s: &Shared, out: *mut winfsp::VolumeInfo) -> Outcome {
+    let v = s.fs.volume_info()?;
+    let mut len = v.label.len().min(32);
+    // Never cut a character in half.
+    if len < v.label.len() && (0xD800..0xDC00).contains(&v.label[len - 1]) {
+        len -= 1;
+    }
+    let mut label = [0; 32];
+    label[..len].copy_from_slice(&v.label[..len]);
+    unsafe { out.write(winfsp::VolumeInfo { total_size: v.total, free_size: v.free, label_length: len as u16 * 2, label }) };
+    Ok(())
+}
+
+unsafe fn put_security(s: &Shared, out: *mut c_void, size: *mut usize) -> Outcome {
+    if size.is_null() {
+        return Ok(());
+    }
+    unsafe {
+        let room = size.replace(s.security.len());
+        if room < s.security.len() {
+            return Err(Status(STATUS_BUFFER_OVERFLOW));
+        }
+        if !out.is_null() {
+            std::ptr::copy_nonoverlapping(s.security.as_ptr(), out.cast(), s.security.len());
+        }
+    }
+    Ok(())
+}
+
+/// Space for a directory entry with the longest possible name.
+type DirInfoBuf = [u64; (size_of::<DirInfo>() + 256 * 2) / 8];
+
+unsafe fn put_entry(out: *mut DirInfo, info: &Info, name: &[u16]) {
+    let name = &name[..name.len().min(255)];
+    unsafe {
+        out.write(DirInfo {
+            size: (size_of::<DirInfo>() + name.len() * 2) as u16,
+            info: file_info(info),
+            padding: [0; 3],
+        });
+        std::ptr::copy_nonoverlapping(name.as_ptr(), out.add(1).cast::<u16>(), name.len());
+    }
+}
+
+unsafe extern "system" fn get_volume_info(fs: Fs, out: *mut winfsp::VolumeInfo) -> NTSTATUS {
+    guard(fs, |s| unsafe { put_volume(s, out) })
+}
+
+unsafe extern "system" fn set_volume_label(fs: Fs, label: *const u16, out: *mut winfsp::VolumeInfo) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        s.fs.set_label(chars(label))?;
+        put_volume(s, out)
+    })
+}
+
+unsafe extern "system" fn get_security_by_name(
+    fs: Fs,
+    name: *const u16,
+    attr: *mut u32,
+    security: *mut c_void,
+    size: *mut usize,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let info = s.fs.lookup(chars(name))?;
+        if !attr.is_null() {
+            *attr = attributes(&info);
+        }
+        put_security(s, security, size)
+    })
+}
+
+/// Whether two names are the same for Windows, which only disregards upper and lower case.
+fn same_for_windows(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) } == CSTR_EQUAL
+}
+
+/// Hands a new handle over to WinFsp. `name` is the path the program used.
+unsafe fn finish_open(
+    s: &Shared,
+    h: Handle,
+    info: &Info,
+    name: &[u16],
+    access: u32,
+    ctx: *mut Ctx,
+    out: *mut OpenFileInfo,
+) {
+    unsafe {
+        (*out).info = file_info(info);
+        let same = same_for_windows(name, &h.path);
+        let room = usize::from((*out).normalized_name_size) / 2;
+        // WinFsp only accepts a name that differs in case.
+        if same && !(*out).normalized_name.is_null() && h.path.len() <= room {
+            std::ptr::copy_nonoverlapping(h.path.as_ptr(), (*out).normalized_name, h.path.len());
+            (*out).normalized_name_size = h.path.len() as u16 * 2;
+        }
+        if (h.linked || !same) && s.fs.read_only().is_none() {
+            // The same contents can change under a different name, so Windows must not cache them.
+            const DISABLE_CACHE_AT: usize = 124;
+            let context = (s.api.operation_context)();
+            if !context.is_null() {
+                *(*context).response.cast::<u8>().add(DISABLE_CACHE_AT).cast::<u32>() |= 1;
+            }
+        }
+        let counted = !info.folder && access & USES_CONTENT != 0;
+        if counted {
+            s.in_use.fetch_add(1, Ordering::Relaxed);
+        }
+        let open = Open { handle: h, listing: UnsafeCell::new(null_mut()), counted: AtomicBool::new(counted) };
+        *ctx = Box::into_raw(Box::new(open)).cast();
+    }
+}
+
+unsafe extern "system" fn create(
+    fs: Fs,
+    name: *const u16,
+    options: u32,
+    access: u32,
+    attr: u32,
+    _security: *mut c_void,
+    _allocation: u64,
+    ctx: *mut Ctx,
+    out: *mut OpenFileInfo,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let name = chars(name);
+        if is_unwanted(name) {
+            return Err(Status(STATUS_ACCESS_DENIED));
+        }
+        let basics = Basics {
+            hidden: Some(attr & FILE_ATTRIBUTE_HIDDEN != 0),
+            read_only: Some(attr & FILE_ATTRIBUTE_READONLY != 0),
+            ..Basics::default()
+        };
+        let (h, info) = s.fs.create(name, options & FILE_DIRECTORY_FILE != 0, &basics)?;
+        finish_open(s, h, &info, name, access, ctx, out);
+        Ok(())
+    })
+}
+
+/// Folders Windows likes to put on every drive. They mean nothing to a Mac and would only
+/// be in the way there.
+fn is_unwanted(path: &[u16]) -> bool {
+    let name = String::from_utf16_lossy(path);
+    let name = name.trim_matches('\\');
+    ["System Volume Information", "$RECYCLE.BIN"].iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+unsafe extern "system" fn open(
+    fs: Fs,
+    name: *const u16,
+    _options: u32,
+    access: u32,
+    ctx: *mut Ctx,
+    out: *mut OpenFileInfo,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let name = chars(name);
+        let (h, info) = s.fs.open(name)?;
+        if !info.folder && access & CHANGES_CONTENT != 0 && s.fs.read_only().is_some() {
+            s.fs.close(h)?;
+            return Err(Error::ReadOnly.into());
+        }
+        finish_open(s, h, &info, name, access, ctx, out);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn overwrite(
+    fs: Fs,
+    ctx: Ctx,
+    attr: u32,
+    replace: u8,
+    _allocation: u64,
+    out: *mut FileInfo,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let on = |bit: u32| (replace != 0 || attr & bit != 0).then_some(attr & bit != 0);
+        let basics = Basics {
+            hidden: on(FILE_ATTRIBUTE_HIDDEN),
+            read_only: on(FILE_ATTRIBUTE_READONLY),
+            ..Basics::default()
+        };
+        put_info(out, &s.fs.overwrite(&opened(ctx).handle, &basics)?);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn cleanup(fs: Fs, ctx: Ctx, name: *const u16, flags: u32) {
+    use winfsp::cleanup::*;
+    guard(fs, |s| unsafe {
+        let o = opened(ctx);
+        if o.counted.swap(false, Ordering::Relaxed) {
+            s.in_use.fetch_sub(1, Ordering::Relaxed);
+        }
+        if flags & DELETE != 0 {
+            s.fs.delete(chars(name))?;
+        } else if flags & (SET_LAST_WRITE_TIME | SET_CHANGE_TIME) != 0 {
+            let now = |bit| (flags & bit != 0).then(hfsplus::format::mac_now);
+            let basics = Basics {
+                modified: now(SET_LAST_WRITE_TIME),
+                changed: now(SET_CHANGE_TIME),
+                accessed: now(SET_LAST_ACCESS_TIME),
+                ..Basics::default()
+            };
+            s.fs.set_basics(&o.handle, &basics)?;
+        }
+        Ok(())
+    });
+}
+
+unsafe extern "system" fn close(fs: Fs, ctx: Ctx) {
+    guard(fs, |s| unsafe {
+        let mut o = Box::from_raw(ctx.cast::<Open>());
+        if o.counted.swap(false, Ordering::Relaxed) {
+            s.in_use.fetch_sub(1, Ordering::Relaxed);
+        }
+        (s.api.delete_dir_buffer)(o.listing.get_mut());
+        s.fs.close(o.handle)?;
+        Ok(())
+    });
+}
+
+unsafe extern "system" fn read(fs: Fs, ctx: Ctx, buf: *mut u8, off: u64, len: u32, done: *mut u32) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let buf = std::slice::from_raw_parts_mut(buf, len as usize);
+        let n = s.fs.read(&opened(ctx).handle, off, buf)?;
+        *done = n as u32;
+        if n == 0 && len > 0 { Err(Status(STATUS_END_OF_FILE)) } else { Ok(()) }
+    })
+}
+
+unsafe extern "system" fn write(
+    fs: Fs,
+    ctx: Ctx,
+    buf: *const u8,
+    off: u64,
+    len: u32,
+    at_end: u8,
+    constrained: u8,
+    done: *mut u32,
+    out: *mut FileInfo,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let data = std::slice::from_raw_parts(buf, len as usize);
+        let off = (at_end == 0).then_some(off);
+        let result = s.fs.write(&opened(ctx).handle, off, data, constrained != 0);
+        if let Err(Error::Io(e)) = &result
+            && !s.lost_data.swap(true, Ordering::Relaxed)
+        {
+            crate::log!("writing contents failed: {e}");
+        }
+        let (n, info) = result?;
+        *done = n as u32;
+        put_info(out, &info);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn flush(fs: Fs, ctx: Ctx, out: *mut FileInfo) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        if ctx.is_null() {
+            return Ok(s.fs.flush(None)?);
+        }
+        let o = opened(ctx);
+        s.fs.flush(Some(&o.handle))?;
+        put_info(out, &s.fs.info(&o.handle));
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn get_file_info(fs: Fs, ctx: Ctx, out: *mut FileInfo) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        put_info(out, &s.fs.info(&opened(ctx).handle));
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn set_basic_info(
+    fs: Fs,
+    ctx: Ctx,
+    attr: u32,
+    created: u64,
+    accessed: u64,
+    modified: u64,
+    changed: u64,
+    out: *mut FileInfo,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let on = |bit: u32| (attr != INVALID_FILE_ATTRIBUTES).then_some(attr & bit != 0);
+        let basics = Basics {
+            hidden: on(FILE_ATTRIBUTE_HIDDEN),
+            read_only: on(FILE_ATTRIBUTE_READONLY),
+            created: mac_time(created),
+            modified: mac_time(modified),
+            changed: mac_time(changed),
+            accessed: mac_time(accessed),
+        };
+        put_info(out, &s.fs.set_basics(&opened(ctx).handle, &basics)?);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn set_file_size(fs: Fs, ctx: Ctx, size: u64, allocation: u8, out: *mut FileInfo) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let h = &opened(ctx).handle;
+        let info = if allocation != 0 { s.fs.set_allocation(h, size)? } else { s.fs.set_size(h, size)? };
+        put_info(out, &info);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn can_delete(fs: Fs, _ctx: Ctx, name: *const u16) -> NTSTATUS {
+    guard(fs, |s| unsafe { Ok(s.fs.can_delete(chars(name))?) })
+}
+
+unsafe extern "system" fn rename(fs: Fs, _ctx: Ctx, old: *const u16, new: *const u16, replace: u8) -> NTSTATUS {
+    guard(fs, |s| unsafe { Ok(s.fs.rename(chars(old), chars(new), replace != 0)?) })
+}
+
+unsafe extern "system" fn get_security(fs: Fs, _ctx: Ctx, out: *mut c_void, size: *mut usize) -> NTSTATUS {
+    guard(fs, |s| unsafe { put_security(s, out, size) })
+}
+
+/// Everything in a folder, including the entries for the folder itself and the one above.
+fn listing(s: &Shared, o: &Open) -> Result<Vec<Entry>, Error> {
+    let mut list = s.fs.list(&o.handle)?;
+    if o.handle.path.len() > 1 {
+        let dots = |n: usize| vec![u16::from(b'.'); n];
+        list.push(Entry { name: dots(1), info: s.fs.info(&o.handle) });
+        list.push(Entry { name: dots(2), info: s.fs.parent_info(&o.handle)? });
+    }
+    Ok(list)
+}
+
+unsafe extern "system" fn read_directory(
+    fs: Fs,
+    ctx: Ctx,
+    _pattern: *const u16,
+    marker: *const u16,
+    buf: *mut c_void,
+    len: u32,
+    done: *mut u32,
+) -> NTSTATUS {
+    /// The buffer has to be released again, whatever happens.
+    struct Release(&'static Api, *mut *mut c_void);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            unsafe { (self.0.release_dir_buffer)(self.1) };
+        }
+    }
+    guard(fs, |s| unsafe {
+        let o = opened(ctx);
+        let mut status = STATUS_SUCCESS;
+        if (s.api.acquire_dir_buffer)(o.listing.get(), u8::from(marker.is_null()), &mut status) != 0 {
+            let _release = Release(s.api, o.listing.get());
+            let mut space: DirInfoBuf = [0; _];
+            let entry = space.as_mut_ptr().cast::<DirInfo>();
+            for e in listing(s, o)? {
+                put_entry(entry, &e.info, &e.name);
+                if (s.api.fill_dir_buffer)(o.listing.get(), entry, &mut status) == 0 {
+                    break;
+                }
+            }
+        }
+        if status < 0 {
+            return Err(Status(status));
+        }
+        (s.api.read_dir_buffer)(o.listing.get(), marker, buf, len, done);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn get_dir_info_by_name(fs: Fs, ctx: Ctx, name: *const u16, out: *mut DirInfo) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        let e = s.fs.entry(&opened(ctx).handle, chars(name))?;
+        put_entry(out, &e.info, &e.name);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn dispatcher_stopped(fs: Fs, normally: u8) {
+    if normally == 0 {
+        guard(fs, |s| {
+            s.gone.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+    }
+}
+
+static INTERFACE: Interface = Interface {
+    get_volume_info,
+    set_volume_label,
+    get_security_by_name,
+    create,
+    open,
+    overwrite,
+    cleanup,
+    close,
+    read,
+    write,
+    flush,
+    get_file_info,
+    set_basic_info,
+    set_file_size,
+    can_delete,
+    rename,
+    get_security,
+    set_security: 0,
+    read_directory,
+    reparse_points: [0; 4],
+    get_stream_info: 0,
+    get_dir_info_by_name,
+    control: 0,
+    set_delete: 0,
+    create_ex: 0,
+    overwrite_ex: 0,
+    extended_attributes: [0; 2],
+    obsolete: 0,
+    dispatcher_stopped,
+    reserved: [0; 31],
+};
+
+/// Name of the file system as Windows shows it.
+pub const FILE_SYSTEM_NAME: &str = "HFS+";
+
+/// A volume with a drive letter.
+pub struct Drive {
+    shared: Box<Shared>,
+    raw: Fs,
+    letter: char,
+    /// Dropping the sender ends the thread that writes changes to disk every few seconds.
+    ticker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+}
+
+unsafe impl Send for Drive {}
+unsafe impl Sync for Drive {}
+
+fn nt(status: NTSTATUS) -> io::Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32))
+}
+
+fn everybody() -> io::Result<Vec<u8>> {
+    unsafe {
+        let (mut sd, mut size) = (null_mut(), 0);
+        let text = wide(SECURITY);
+        win::ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, &mut size))?;
+        let bytes = std::slice::from_raw_parts(sd.cast::<u8>(), size as usize).to_vec();
+        LocalFree(sd);
+        Ok(bytes)
+    }
+}
+
+fn volume_params(fs: &FileSystem, sector: u32) -> VolumeParams {
+    let sector = sector.clamp(512, 4096).min(fs.block_size().max(512));
+    let writable = fs.read_only().is_none();
+    let mut flags =
+        flag::CASE_PRESERVED_NAMES | flag::UNICODE_ON_DISK | flag::PASS_FILE_NAME | flag::CONTEXT_PER_HANDLE;
+    if fs.is_case_sensitive() {
+        flags |= flag::CASE_SENSITIVE_SEARCH;
+    }
+    // On removable drives, a finished copy has to be a finished copy.
+    flags |= if writable { flag::FLUSH_AND_PURGE_ON_CLEANUP } else { flag::READ_ONLY_VOLUME };
+    let mut name = [0; 16];
+    for (to, from) in name.iter_mut().zip(FILE_SYSTEM_NAME.encode_utf16()) {
+        *to = from;
+    }
+    VolumeParams {
+        version: size_of::<VolumeParams>() as u16,
+        sector_size: sector as u16,
+        sectors_per_allocation_unit: (fs.block_size() / sector).clamp(1, 0xFFFF) as u16,
+        max_component_length: 255,
+        volume_creation_time: filetime(fs.created()),
+        volume_serial_number: fs.serial(),
+        transact_timeout: 0,
+        irp_timeout: 0,
+        irp_capacity: 0,
+        // Nobody else changes the volume, so Windows may remember everything.
+        file_info_timeout: u32::MAX,
+        flags,
+        prefix: [0; 192],
+        file_system_name: name,
+        valid: valid::VOLUME_INFO_TIMEOUT | valid::DIR_INFO_TIMEOUT,
+        volume_info_timeout: 1000,
+        dir_info_timeout: 10_000,
+        security_timeout: 0,
+        stream_info_timeout: 0,
+        ea_timeout: 0,
+        fsext_control_code: 0,
+        reserved32: 0,
+        reserved64: [0; 2],
+    }
+}
+
+impl Drive {
+    /// Gives a volume a drive letter. `sector` is the sector size of the disk. With
+    /// `for_everyone`, all users and programs see the drive, which needs administrator rights.
+    pub fn mount(fs: FileSystem, letter: char, sector: u32, for_everyone: bool) -> io::Result<Drive> {
+        let mut drive = Drive::new(fs, sector)?;
+        drive.assign(letter, for_everyone)?;
+        Ok(drive)
+    }
+
+    /// The volume is ready, but nobody can see it before it has a drive letter.
+    pub fn new(fs: FileSystem, sector: u32) -> io::Result<Drive> {
+        let api = Api::get()?;
+        let params = volume_params(&fs, sector);
+        let shared = Box::new(Shared {
+            api,
+            fs,
+            security: everybody()?,
+            in_use: AtomicUsize::new(0),
+            lost_data: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        });
+        let mut raw = null_mut();
+        unsafe {
+            nt((api.create)(wide(winfsp::DISK_DEVICE).as_ptr(), &params, &INTERFACE, &mut raw))?;
+            (*raw).user_context = (&raw const *shared).cast_mut().cast();
+        }
+        let mut drive = Drive { shared, raw, letter: '?', ticker: None };
+        nt(unsafe { (api.start_dispatcher)(raw, 0) })?;
+        drive.start_ticker()?;
+        Ok(drive)
+    }
+
+    /// Fails if somebody else already uses the letter. Another one can be tried then.
+    pub fn assign(&mut self, letter: char, for_everyone: bool) -> io::Result<()> {
+        let assign = |place: String| nt(unsafe { (self.shared.api.set_mount_point)(self.raw, wide(place).as_ptr()) });
+        if for_everyone {
+            mountmgr::assign(|| assign(format!("\\\\.\\{letter}:")))?;
+        } else {
+            assign(format!("{letter}:"))?;
+        }
+        self.letter = letter;
+        Ok(())
+    }
+
+    fn start_ticker(&mut self) -> io::Result<()> {
+        struct Pointer(*const Shared);
+        unsafe impl Send for Pointer {}
+        let shared = Pointer(&raw const *self.shared);
+        let (tx, rx) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("drive".into()).spawn(move || {
+            let shared = shared;
+            // The thread ends before the drive is dropped.
+            let shared = unsafe { &*shared.0 };
+            while rx.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+                match catch_unwind(AssertUnwindSafe(|| shared.fs.tick())) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => crate::log!("writing back changes failed: {e}"),
+                    Err(_) => shared.fs.give_up(),
+                }
+            }
+        })?;
+        self.ticker = Some((tx, thread));
+        Ok(())
+    }
+
+    pub fn letter(&self) -> char {
+        self.letter
+    }
+
+    pub fn fs(&self) -> &FileSystem {
+        &self.shared.fs
+    }
+
+    pub fn read_only(&self) -> Option<ReadOnly> {
+        self.shared.fs.read_only()
+    }
+
+    /// Number of files that programs have open right now.
+    pub fn files_in_use(&self) -> usize {
+        self.shared.in_use.load(Ordering::Relaxed)
+    }
+
+    /// Something was changed that is not safely on the disk yet.
+    pub fn is_unfinished(&self) -> bool {
+        self.shared.fs.is_unfinished()
+    }
+
+    /// Whether contents were lost since the last call.
+    pub fn take_lost_data(&self) -> bool {
+        self.shared.lost_data.swap(false, Ordering::Relaxed)
+    }
+
+    /// The drive no longer works because WinFsp was stopped.
+    pub fn is_gone(&self) -> bool {
+        self.shared.gone.load(Ordering::Relaxed)
+    }
+
+    /// Asks Windows to hand over everything it still has in memory for this drive.
+    fn write_back(&self) {
+        // The name of the volume follows the version number and the pointer to our data.
+        let name = unsafe { chars(self.raw.cast::<u8>().add(16).cast::<u16>()) };
+        let path = [&wide("\\\\?\\GLOBALROOT")[..14], name, &[0]].concat();
+        unsafe {
+            let h = CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+            if let Err(e) = win::Owned::check(h).and_then(|h| win::ok(FlushFileBuffers(h.0)))
+                && self.files_in_use() > 0
+            {
+                crate::log!("Windows did not flush drive {}: {e}", self.letter);
+            }
+        }
+    }
+
+    /// Finishes all writing and removes the drive letter.
+    pub fn eject(mut self) -> Result<(), Error> {
+        if self.read_only().is_none() && !self.is_gone() {
+            self.write_back();
+        }
+        self.stop();
+        self.shared.fs.unmount()
+    }
+
+    fn stop(&mut self) {
+        if let Some((tx, thread)) = self.ticker.take() {
+            drop(tx);
+            let _ = thread.join();
+        }
+        if !self.raw.is_null() {
+            unsafe {
+                (self.shared.api.remove_mount_point)(self.raw);
+                (self.shared.api.stop_dispatcher)(self.raw);
+                (self.shared.api.delete)(self.raw);
+            }
+            self.raw = null_mut();
+        }
+    }
+}
+
+impl Drop for Drive {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

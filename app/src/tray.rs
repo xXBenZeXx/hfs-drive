@@ -1,0 +1,773 @@
+//! The symbol next to the clock. It shows which Mac drives are there and carries out what the
+//! user wants. The work itself is done by the background service.
+
+use crate::dialog::{self, ABOUT, CHOICE, Dialog};
+use crate::protocol::{Entry, PIPE, Reply, Request, Snapshot, State};
+use crate::win::{self, Owned, wide};
+use crate::{pipe, t, text};
+use hfsplus::volume::ReadOnly;
+use std::cell::RefCell;
+use std::io;
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, QueryDosDeviceW};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS: &str = "HfsDriveTray";
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_NEWS: u32 = WM_APP + 2;
+const WM_ANSWER: u32 = WM_APP + 3;
+const WM_CALL: u32 = WM_APP + 4;
+/// Chosen with the keyboard. Missing in the Windows library for Rust.
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+/// Time for the user to read a message although no drive is left.
+const LINGER: u32 = 20_000;
+
+/// What another program, usually the start menu or the setup, wants from this one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Call {
+    /// Started together with Windows.
+    Nothing,
+    Show,
+    Quit,
+}
+
+impl Call {
+    pub fn parse(args: &[String]) -> Call {
+        match args {
+            [] => Call::Show,
+            [a] if a == "--background" => Call::Nothing,
+            [a] if a == "--quit" => Call::Quit,
+            _ => Call::Show,
+        }
+    }
+    fn number(self) -> usize {
+        match self {
+            Call::Nothing => 0,
+            Call::Show => 1,
+            Call::Quit => 2,
+        }
+    }
+    fn from_number(n: usize) -> Call {
+        match n {
+            1 => Call::Show,
+            2 => Call::Quit,
+            _ => Call::Nothing,
+        }
+    }
+}
+
+struct App {
+    window: HWND,
+    /// `None` if the service does not respond.
+    snapshot: Option<Snapshot>,
+    /// The first answer of the service has arrived.
+    started: bool,
+    visible: bool,
+    lingering: bool,
+    last_notice: u64,
+    /// Drive letters at the last look.
+    letters: u32,
+    /// Volume that the message on the screen is about.
+    message_about: Option<String>,
+    /// Has to wait until the service has answered.
+    waiting: Option<Call>,
+    taskbar_created: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Menus and dialogs let other messages through while they are open. So nothing of that kind
+/// may happen in here.
+fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
+    APP.with_borrow_mut(|a| f(a.as_mut().expect("the window exists")))
+}
+
+fn entries() -> Vec<Entry> {
+    app(|a| a.snapshot.as_ref().map(|s| s.entries.clone()).unwrap_or_default())
+}
+
+fn entry(key: &str) -> Option<Entry> {
+    entries().into_iter().find(|e| e.key == key)
+}
+
+fn copy_text<const N: usize>(to: &mut [u16; N], text: &str) {
+    let mut chars: Vec<u16> = text.encode_utf16().collect();
+    if chars.len() >= N {
+        chars.truncate(N - 2);
+        if chars.last().is_some_and(|c| (0xD800..0xDC00).contains(c)) {
+            chars.pop();
+        }
+        chars.push(0x2026);
+    }
+    to[..chars.len()].copy_from_slice(&chars);
+}
+
+// ---- the symbol ----
+
+fn icon_data(window: HWND) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = window;
+    d.uID = 1;
+    d
+}
+
+/// Shows the symbol if there is something to show, with the drives as its description.
+fn update_icon() {
+    let list = entries();
+    let (window, was_visible, lingering) = app(|a| (a.window, a.visible, a.lingering));
+    let visible = !list.is_empty() || lingering;
+    let mut d = icon_data(window);
+    unsafe {
+        if visible {
+            let lines: Vec<String> =
+                list.iter().map(|e| format!("{}: {}", text::name(e), text::state(e))).collect();
+            let tip = if lines.is_empty() { text::NAME.into() } else { lines.join("\n") };
+            d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            d.uCallbackMessage = WM_TRAY;
+            d.hIcon = dialog::program_icon(false);
+            copy_text(&mut d.szTip, &tip);
+            if !was_visible || Shell_NotifyIconW(NIM_MODIFY, &d) == 0 {
+                Shell_NotifyIconW(NIM_ADD, &d);
+                d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &d);
+            }
+            DestroyIcon(d.hIcon);
+        } else if was_visible {
+            Shell_NotifyIconW(NIM_DELETE, &d);
+        }
+    }
+    app(|a| a.visible = visible);
+}
+
+fn message(about: Option<&Entry>, title: &str, body: &str, warning: bool) {
+    let window = app(|a| {
+        a.message_about = about.map(|e| e.key.clone());
+        a.lingering = true;
+        a.window
+    });
+    unsafe { SetTimer(window, 1, LINGER, None) };
+    update_icon();
+    let mut d = icon_data(window);
+    d.uFlags = NIF_INFO;
+    copy_text(&mut d.szInfoTitle, title);
+    copy_text(&mut d.szInfo, body);
+    unsafe {
+        if warning {
+            d.dwInfoFlags = NIIF_WARNING;
+        } else {
+            d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+            d.hBalloonIcon = dialog::program_icon(true);
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+        if !d.hBalloonIcon.is_null() {
+            DestroyIcon(d.hBalloonIcon);
+        }
+    }
+}
+
+// ---- news from the service ----
+
+fn announce(e: &Entry) {
+    match e.state {
+        State::Ready(None) => message(
+            Some(e),
+            &text::name(e),
+            &t!("Files can be copied and changed. Click here to open the drive.", "Dateien lassen sich kopieren und ändern. Hier klicken, um das Laufwerk zu öffnen."),
+            false,
+        ),
+        State::Ready(Some(ReadOnly::Requested)) => message(
+            Some(e),
+            &text::name(e),
+            &t!("Files can be copied from this drive. Click here to open it.", "Dateien lassen sich von diesem Laufwerk kopieren. Hier klicken, um es zu öffnen."),
+            false,
+        ),
+        State::Opening | State::Ejected => {}
+        _ => message(Some(e), &text::name(e), &text::explanation(e), !matches!(e.state, State::Ready(_))),
+    }
+}
+
+/// The Explorer does not always notice by itself that a drive has come or gone.
+fn tell_explorer(before: &[Entry], after: &[Entry]) {
+    let letters = unsafe { GetLogicalDrives() };
+    let gone = app(|a| std::mem::replace(&mut a.letters, letters)) & !letters;
+    let find = |list: &[Entry], l: char| {
+        list.iter().find(|e| e.letter == Some(l)).map(|e| (e.key.clone(), e.label.clone(), e.state))
+    };
+    for l in 'D'..='Z' {
+        let (old, new) = (find(before, l), find(after, l));
+        // The service takes away letters behind which there is nothing to see.
+        let is_gone = gone >> (l as u32 - 'A' as u32) & 1 != 0;
+        if old == new && !is_gone {
+            continue;
+        }
+        let path = wide(format!("{l}:\\"));
+        let tell = |event: SHCNE_ID| unsafe { SHChangeNotify(event as i32, SHCNF_PATHW, path.as_ptr().cast(), null()) };
+        if old.is_some() || is_gone {
+            tell(SHCNE_DRIVEREMOVED);
+        }
+        if new.is_some() {
+            tell(SHCNE_DRIVEADD);
+        }
+    }
+}
+
+fn on_news(new: Option<Snapshot>) {
+    let (old, first) = app(|a| {
+        let first = !a.started;
+        a.started |= new.is_some();
+        (std::mem::replace(&mut a.snapshot, new.clone()), first)
+    });
+    let old = old.unwrap_or_default();
+    let Some(new) = new else {
+        tell_explorer(&old.entries, &[]);
+        return update_icon();
+    };
+    tell_explorer(&old.entries, &new.entries);
+    update_icon();
+    let last = app(|a| std::mem::replace(&mut a.last_notice, new.notices.last().map_or(0, |n| n.0)));
+    if first {
+        // Everything up to now happened before the user logged in.
+        if let Some(call) = app(|a| a.waiting.take()) {
+            on_call(call);
+        }
+        return;
+    }
+    for e in &new.entries {
+        let before = old.entries.iter().find(|o| o.key == e.key);
+        let is_new = before.is_none_or(|o| o.state == State::Opening);
+        let has_failed = e.state == State::Ready(Some(ReadOnly::WriteFailed));
+        if is_new || has_failed && before.is_some_and(|o| o.state != e.state) {
+            announce(e);
+        }
+    }
+    for (_, kind, label) in new.notices.iter().filter(|n| n.0 > last) {
+        let (title, body) = text::notice(*kind, label);
+        message(None, &title, &body, true);
+    }
+}
+
+/// Letters that only this user has, such as network drives. The service cannot see them.
+fn own_letters() -> u32 {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut own = 0;
+    for i in 3..26u32 {
+        let letter = (b'A' + i as u8) as char;
+        let known = mask >> i & 1 != 0 && unsafe {
+            const DRIVE_REMOTE: u32 = 4;
+            let mut target = [0u16; 512];
+            QueryDosDeviceW(wide(format!("{letter}:")).as_ptr(), target.as_mut_ptr(), 512);
+            GetDriveTypeW(wide(format!("{letter}:\\")).as_ptr()) == DRIVE_REMOTE
+                || win::text(&target).starts_with("\\??\\")
+        };
+        // Network drives that are not connected at the moment.
+        let planned = unsafe {
+            let (key, name) = (wide(format!("Network\\{letter}")), wide("RemotePath"));
+            RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), null_mut())
+                == ERROR_SUCCESS
+        };
+        if known || planned {
+            own |= 1 << i;
+        }
+    }
+    own
+}
+
+fn post<T>(window: usize, message: u32, content: T) {
+    let content = Box::into_raw(Box::new(content));
+    unsafe {
+        if PostMessageW(window as HWND, message, 0, content as LPARAM) == 0 {
+            drop(Box::from_raw(content));
+        }
+    }
+}
+
+/// Stays connected to the service as long as the program runs.
+fn listen(window: usize) {
+    let mut connected = true;
+    loop {
+        let letters = own_letters();
+        if let Ok(mut c) = pipe::Client::connect(PIPE, &Request::Watch(letters)) {
+            while let Ok(s) = c.snapshot() {
+                connected = true;
+                post(window, WM_NEWS, Some(s));
+                if own_letters() != letters {
+                    break;
+                }
+            }
+        }
+        // Being gone for a moment is normal.
+        std::thread::sleep(Duration::from_millis(if connected { 500 } else { 3000 }));
+        if pipe::list(PIPE).is_err() && std::mem::take(&mut connected) {
+            post(window, WM_NEWS, None::<Snapshot>);
+        }
+    }
+}
+
+// ---- commands ----
+
+struct Answer {
+    request: Request,
+    /// The volume as it was before.
+    entry: Entry,
+    reply: io::Result<Reply>,
+    /// Its state afterwards.
+    state: Option<State>,
+}
+
+/// Lets the service do something without blocking the symbol.
+fn perform(request: Request, entry: Entry) {
+    let window = app(|a| a.window) as usize;
+    std::thread::spawn(move || {
+        let reply = match pipe::ask(PIPE, &request) {
+            Ok(Reply::NeedsAdmin) => ask_as_admin(&request),
+            r => r,
+        };
+        let state = pipe::list(PIPE).ok().and_then(|s| s.entries.into_iter().find(|e| e.key == entry.key)).map(|e| e.state);
+        post(window, WM_ANSWER, Answer { request, entry, reply, state });
+    });
+}
+
+/// Windows asks the user for permission first.
+fn ask_as_admin(request: &Request) -> io::Result<Reply> {
+    let Request::Write { key, on: true, force } = request else { return Ok(Reply::NeedsAdmin) };
+    let program = std::env::current_exe()?.with_file_name("hfsdrive.exe");
+    let args = wide(format!("write {key} on{}", if *force { " --force" } else { "" }));
+    let (program, verb) = (wide(program), wide("runas"));
+    unsafe {
+        let mut e: SHELLEXECUTEINFOW = std::mem::zeroed();
+        e.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        e.fMask = SEE_MASK_NOCLOSEPROCESS;
+        e.lpVerb = verb.as_ptr();
+        e.lpFile = program.as_ptr();
+        e.lpParameters = args.as_ptr();
+        e.nShow = SW_HIDE;
+        win::ok(ShellExecuteExW(&mut e))?;
+        let process = Owned::check(e.hProcess)?;
+        WaitForSingleObject(process.0, INFINITE);
+    }
+    Ok(Reply::Done)
+}
+
+fn on_answer(a: Answer) {
+    let name = text::name(&a.entry);
+    let label = text::name(&Entry { letter: None, ..a.entry.clone() });
+    let failure = |headline: String, text: String| {
+        Dialog { headline, text, warning: true, ..Dialog::default() }.show();
+    };
+    match (&a.request, a.reply) {
+        (_, Err(e)) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => {}
+        (_, Err(_)) => failure(t!("That did not work", "Das hat nicht geklappt"), text::no_service()),
+        (Request::Eject { .. }, Ok(Reply::Done)) => message(
+            None,
+            &t!("{label} was ejected", "{label} wurde ausgeworfen"),
+            &if a.entry.external {
+                t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden.")
+            } else {
+                t!("The drive letter is free again.", "Der Laufwerksbuchstabe ist wieder frei.")
+            },
+            false,
+        ),
+        (Request::Eject { .. }, Ok(Reply::DoneStillConnected)) => message(
+            None,
+            &t!("{label} was ejected", "{label} wurde ausgeworfen"),
+            &t!(
+                "Windows still uses the disk. Before you unplug it, use “Safely Remove Hardware” in the taskbar.",
+                "Windows verwendet den Datenträger noch. Vor dem Abziehen „Hardware sicher entfernen“ in der Taskleiste verwenden.",
+            ),
+            false,
+        ),
+        (Request::Write { on: true, .. }, Ok(Reply::Done)) => {
+            let now = Entry { state: a.state.unwrap_or(State::Ejected), write: true, ..a.entry.clone() };
+            match now.state {
+                State::Ready(None) => message(
+                    Some(&now),
+                    &name,
+                    &t!("Writing is allowed now. Always eject the drive before you unplug it.", "Schreiben ist jetzt erlaubt. Das Laufwerk vor dem Abziehen immer auswerfen."),
+                    false,
+                ),
+                // An administrator was asked, but said no in the end.
+                State::Ready(Some(ReadOnly::Requested)) if !now.locked => {}
+                _ => show_entry(&now),
+            }
+        }
+        (request, Ok(Reply::InUse(n))) => {
+            let anyway = match request {
+                Request::Eject { .. } => t!("Eject anyway", "Trotzdem auswerfen"),
+                _ => t!("Continue anyway", "Trotzdem fortfahren"),
+            };
+            let d = Dialog {
+                headline: t!("{name} is in use", "{name} wird noch verwendet"),
+                text: text::files_open(n) + " " + &t!("Save and close them first.", "Bitte zuerst speichern und schließen."),
+                choices: vec![
+                    (CHOICE, t!("Try again", "Noch einmal versuchen"), String::new()),
+                    (CHOICE + 1, anyway, t!("Programs lose access to the open files. Unsaved work is lost.", "Programme verlieren den Zugriff auf die geöffneten Dateien. Nicht Gespeichertes geht verloren.")),
+                ],
+                warning: true,
+                ..Dialog::default()
+            };
+            let forced = match d.show() {
+                CHOICE => false,
+                n if n == CHOICE + 1 => true,
+                _ => return,
+            };
+            let mut again = a.request.clone();
+            if let Request::Eject { force, .. } | Request::Write { force, .. } = &mut again {
+                *force = forced;
+            }
+            perform(again, a.entry);
+        }
+        (_, Ok(Reply::Unknown)) => {
+            failure(t!("{label} is no longer connected", "{label} ist nicht mehr angeschlossen"), String::new())
+        }
+        (_, Ok(Reply::Failed(_))) => failure(
+            t!("Not all changes were written to {label}", "Auf {label} wurden nicht alle Änderungen geschrieben"),
+            t!("The drive reported an error. Check the files that were changed last.", "Das Laufwerk hat einen Fehler gemeldet. Bitte die zuletzt geänderten Dateien prüfen."),
+        ),
+        (_, Ok(_)) => {}
+    }
+}
+
+/// Everything that can be done with a volume.
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Open,
+    Write,
+    Eject,
+    OpenAgain,
+    Explain,
+}
+
+fn actions(e: &Entry) -> Vec<Action> {
+    match e.state {
+        State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
+        State::Ejected => vec![Action::OpenAgain],
+        State::Opening => vec![],
+        State::Unsupported(_) | State::Failed(_) => vec![Action::Explain],
+    }
+}
+
+fn run_action(action: Action, e: &Entry) {
+    let key = e.key.clone();
+    match action {
+        Action::Open => {
+            if let Some(l) = e.letter {
+                dialog::open(&format!("{l}:\\"));
+            }
+        }
+        Action::Write if e.write => perform(Request::Write { key, on: false, force: false }, e.clone()),
+        Action::Write => {
+            let name = text::name(e);
+            let d = Dialog {
+                headline: t!("Allow writing to {name}?", "Schreiben auf {name} erlauben?"),
+                text: t!(
+                    "Programs can then change and delete files on this drive. Deleted files do not go to the recycle bin. Keep a copy of important files somewhere else.",
+                    "Programme können dann Dateien auf diesem Laufwerk ändern und löschen. Gelöschte Dateien landen nicht im Papierkorb. Wichtige Dateien sollten zusätzlich woanders gesichert sein.",
+                ),
+                choices: vec![(
+                    CHOICE,
+                    t!("Allow writing", "Schreiben erlauben"),
+                    t!("This stays switched on for this drive.", "Das bleibt für dieses Laufwerk eingeschaltet."),
+                )],
+                ..Dialog::default()
+            };
+            if d.show() == CHOICE {
+                perform(Request::Write { key, on: true, force: false }, e.clone());
+            }
+        }
+        Action::Eject => perform(Request::Eject { key, force: false }, e.clone()),
+        Action::OpenAgain => perform(Request::Open { key }, e.clone()),
+        Action::Explain => show_entry(e),
+    }
+}
+
+// ---- menu and windows ----
+
+fn show_menu(x: i32, y: i32) {
+    if dialog::is_open() {
+        return;
+    }
+    let list = entries();
+    let window = app(|a| a.window);
+    const ABOUT_ITEM: usize = 1;
+    let chosen = unsafe {
+        let menu = CreatePopupMenu();
+        let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+            AppendMenuW(menu, MF_STRING | flags, id, wide(text.replace('&', "&&")).as_ptr());
+        };
+        for (i, e) in list.iter().enumerate() {
+            add(MF_GRAYED, 0, &text::name(e));
+            if e.state == State::Opening {
+                add(MF_GRAYED, 0, &t!("    is being opened …", "    wird geöffnet …"));
+            }
+            for a in actions(e) {
+                let id = 16 + i * 8 + a as usize;
+                match a {
+                    Action::Open => add(0, id, &t!("    Open", "    Öffnen")),
+                    Action::Write => {
+                        add(if e.write { MF_CHECKED } else { 0 }, id, &t!("    Allow writing", "    Schreiben erlauben"))
+                    }
+                    Action::Eject => add(0, id, &t!("    Eject", "    Auswerfen")),
+                    Action::OpenAgain => add(0, id, &t!("    Open again", "    Wieder öffnen")),
+                    Action::Explain => add(0, id, &t!("    Why can it not be opened?", "    Warum lässt es sich nicht öffnen?")),
+                }
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+        add(0, ABOUT_ITEM, &t!("About HFS Drive", "Info über HFS Drive"));
+        // Otherwise the menu would stay open when the user clicks somewhere else.
+        SetForegroundWindow(window);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
+        let chosen = TrackPopupMenuEx(menu, flags, x, y, window, null()) as usize;
+        PostMessageW(window, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        chosen
+    };
+    if chosen == ABOUT_ITEM {
+        show_about();
+    } else if let Some(e) = chosen.checked_sub(16).and_then(|n| list.get(n / 8)) {
+        if let Some(a) = actions(e).into_iter().find(|a| *a as usize == (chosen - 16) % 8) {
+            run_action(a, e);
+        }
+    }
+}
+
+fn about_link() -> String {
+    t!("<a href=\"about\">About HFS Drive</a>", "<a href=\"about\">Info über HFS Drive</a>")
+}
+
+fn show_about() {
+    let version = env!("CARGO_PKG_VERSION");
+    let (winfsp, link) = (text::WINFSP, text::WINFSP_LINK);
+    Dialog {
+        headline: format!("{} {version}", text::NAME),
+        text: t!(
+            "Shows drives with the Mac format Mac OS Extended (HFS+) in the Explorer.\n\nUses {winfsp}\n<a href=\"{link}\">{link}</a>",
+            "Zeigt Laufwerke mit dem Mac-Format Mac OS Extended (HFS+) im Explorer.\n\nVerwendet {winfsp}\n<a href=\"{link}\">{link}</a>",
+        ),
+        footer: t!("<a href=\"log\">Open the log file</a>", "<a href=\"log\">Protokolldatei öffnen</a>"),
+        ..Dialog::default()
+    }
+    .show();
+}
+
+/// Everything about one volume.
+fn show_entry(e: &Entry) {
+    let mut d = Dialog {
+        headline: text::name(e),
+        text: format!("{}, {}\n\n{}", text::size(e.size), text::state(e), text::explanation(e)),
+        warning: matches!(e.state, State::Failed(_)),
+        footer: about_link(),
+        ..Dialog::default()
+    };
+    let choices = actions(e);
+    for a in choices.iter().filter(|a| **a != Action::Explain) {
+        let (name, note) = match a {
+            Action::Open => (t!("Open", "Öffnen"), t!("Shows the files in the Explorer.", "Zeigt die Dateien im Explorer.")),
+            Action::Write if e.write => {
+                (t!("Stop writing", "Schreiben ausschalten"), t!("Protects the drive against changes.", "Schützt das Laufwerk vor Änderungen."))
+            }
+            Action::Write => (
+                t!("Allow writing", "Schreiben erlauben"),
+                t!("Files can then be changed and copied to the drive.", "Dateien lassen sich dann ändern und auf das Laufwerk kopieren."),
+            ),
+            Action::Eject => (t!("Eject", "Auswerfen"), t!("Do this before you unplug the drive.", "Vor dem Abziehen des Laufwerks.")),
+            _ => (t!("Open again", "Wieder öffnen"), String::new()),
+        };
+        d.choices.push((CHOICE + *a as i32, name, note));
+    }
+    match d.show() {
+        ABOUT => show_about(),
+        n => {
+            if let Some(a) = choices.into_iter().find(|a| CHOICE + *a as i32 == n) {
+                run_action(a, e);
+            }
+        }
+    }
+}
+
+/// Opened from the start menu.
+fn show_all() {
+    if dialog::is_open() {
+        return;
+    }
+    let Some(list) = app(|a| a.snapshot.as_ref().map(|s| s.entries.clone())) else {
+        Dialog { headline: text::NAME.into(), text: text::no_service(), warning: true, footer: about_link(), ..Dialog::default() }.show();
+        return;
+    };
+    if let [only] = &list[..] {
+        return show_entry(only);
+    }
+    let d = Dialog {
+        headline: if list.is_empty() {
+            t!("No Mac drive connected", "Kein Mac-Laufwerk angeschlossen")
+        } else {
+            t!("Mac drives", "Mac-Laufwerke")
+        },
+        text: if list.is_empty() {
+            t!(
+                "Connect a drive with the format Mac OS Extended (HFS+). It then appears in the Explorer with its own drive letter.",
+                "Ein Laufwerk mit dem Format Mac OS Extended (HFS+) anschließen. Es erscheint dann mit einem eigenen Laufwerksbuchstaben im Explorer.",
+            )
+        } else {
+            String::new()
+        },
+        choices: (0..)
+            .zip(&list)
+            .map(|(i, e)| (CHOICE + i, text::name(e), format!("{}, {}", text::size(e.size), text::state(e))))
+            .collect(),
+        footer: about_link(),
+        ..Dialog::default()
+    };
+    match d.show() {
+        ABOUT => show_about(),
+        n => {
+            if let Some(e) = list.get((n - CHOICE) as usize).filter(|_| n >= CHOICE) {
+                show_entry(e);
+            }
+        }
+    }
+}
+
+fn on_call(call: Call) {
+    match call {
+        Call::Nothing => {}
+        Call::Show => show_all(),
+        Call::Quit => unsafe {
+            DestroyWindow(app(|a| a.window));
+        },
+    }
+}
+
+// ---- the program ----
+
+unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => match l as u32 & 0xFFFF {
+            WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT => {
+                show_menu(w as u16 as i16 as i32, (w >> 16) as u16 as i16 as i32);
+            }
+            NIN_BALLOONUSERCLICK => {
+                if let Some(e) = app(|a| a.message_about.take()).and_then(|k| entry(&k)) {
+                    let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested)));
+                    if ready { run_action(Action::Open, &e) } else if !dialog::is_open() { show_entry(&e) }
+                }
+            }
+            _ => {}
+        },
+        WM_NEWS => on_news(*unsafe { Box::from_raw(l as *mut Option<Snapshot>) }),
+        WM_ANSWER => on_answer(*unsafe { Box::from_raw(l as *mut Answer) }),
+        WM_CALL => {
+            let call = Call::from_number(w);
+            let ready = app(|a| {
+                let ready = a.started || call == Call::Quit;
+                if !ready {
+                    a.waiting = Some(call);
+                }
+                ready
+            });
+            if ready {
+                on_call(call);
+            }
+        }
+        WM_TIMER => {
+            unsafe { KillTimer(h, w) };
+            app(|a| a.lingering = false);
+            update_icon();
+            // Without an answer from the service, the user should at least hear about that.
+            if let Some(call) = app(|a| if a.started { None } else { a.waiting.take() }) {
+                on_call(call);
+            }
+        }
+        // The installer closes programs this way.
+        WM_ENDSESSION if w != 0 => unsafe {
+            DestroyWindow(h);
+        },
+        WM_DESTROY => {
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(h)) };
+            unsafe { PostQuitMessage(0) };
+        }
+        _ if msg != 0 && APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.taskbar_created == msg)) => {
+            // The Explorer was restarted and has forgotten all symbols.
+            app(|a| a.visible = false);
+            update_icon();
+        }
+        _ => return unsafe { DefWindowProcW(h, msg, w, l) },
+    }
+    0
+}
+
+/// Hands the call over to a copy of this program that is already running.
+fn forward(call: Call) {
+    for _ in 0..20 {
+        unsafe {
+            let h = FindWindowW(wide(CLASS).as_ptr(), null());
+            if !h.is_null() {
+                let mut process = 0;
+                GetWindowThreadProcessId(h, &mut process);
+                AllowSetForegroundWindow(process);
+                PostMessageW(h, WM_CALL, call.number(), 0);
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn run(call: Call) -> io::Result<()> {
+    let mutex = unsafe { Owned::check(CreateMutexW(null(), 0, wide("Local\\HfsDriveTray").as_ptr())) };
+    if mutex.is_err() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        forward(call);
+        return Ok(());
+    }
+    if call == Call::Quit {
+        return Ok(());
+    }
+    unsafe {
+        let class = wide(CLASS);
+        let instance = GetModuleHandleW(null());
+        let mut c: WNDCLASSW = std::mem::zeroed();
+        c.lpfnWndProc = Some(window_proc);
+        c.hInstance = instance;
+        c.lpszClassName = class.as_ptr();
+        if RegisterClassW(&c) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Never visible, but it has to be a real window to hear about a new taskbar.
+        let name = wide(text::NAME);
+        let window = Owned::check(CreateWindowExW(
+            WS_EX_TOOLWINDOW, class.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), instance, null(),
+        ));
+        let window = std::mem::ManuallyDrop::new(window?).0;
+        let created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        APP.set(Some(App {
+            window,
+            snapshot: None,
+            started: false,
+            visible: false,
+            lingering: false,
+            last_notice: 0,
+            letters: GetLogicalDrives(),
+            message_about: None,
+            waiting: Some(call),
+            taskbar_created: created,
+        }));
+        SetTimer(window, 1, 5000, None);
+        let address = window as usize;
+        std::thread::spawn(move || listen(address));
+        let mut m: MSG = std::mem::zeroed();
+        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    Ok(())
+}

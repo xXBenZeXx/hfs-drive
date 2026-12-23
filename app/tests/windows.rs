@@ -1,0 +1,467 @@
+//! Uses mounted volumes the way ordinary Windows programs do. Needs WinFsp.
+#![cfg(windows)]
+
+#[path = "../../core/tests/support/mod.rs"]
+mod support;
+
+use hfsdrive::drive::Drive;
+use hfsdrive::win::{self, wide};
+use hfsplus::fs::FileSystem;
+use hfsplus::volume::Volume;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use support::*;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Memory::*;
+
+struct Test {
+    dev: Arc<MemDevice>,
+    drive: Option<Drive>,
+    root: PathBuf,
+}
+
+impl Test {
+    fn new(data: Vec<u8>, write: bool) -> Test {
+        let dev = MemDevice::new(data);
+        let vol = Volume::open(dev.clone(), write).unwrap();
+        let mut drive = Drive::new(FileSystem::new(vol), 512).expect("WinFsp has to be installed");
+        // Another test may take a free letter at the same moment, then the next one is tried.
+        let taken = unsafe { GetLogicalDrives() };
+        let letter = ('D'..='Z')
+            .rev()
+            .filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0)
+            .find(|&c| drive.assign(c, false).is_ok())
+            .expect("a free drive letter");
+        Test { dev, drive: Some(drive), root: format!("{letter}:\\").into() }
+    }
+    fn p(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+    fn drive(&self) -> &Drive {
+        self.drive.as_ref().unwrap()
+    }
+    /// Ejects the drive and lets Apple's checker look at the result.
+    fn finish(mut self) -> Vec<u8> {
+        self.drive.take().unwrap().eject().unwrap();
+        let data = self.dev.snapshot();
+        fsck("ejected", data.clone());
+        data
+    }
+}
+
+fn list(p: &Path) -> Vec<String> {
+    let mut v: Vec<String> =
+        fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[track_caller]
+fn code<T: std::fmt::Debug>(r: std::io::Result<T>) -> u32 {
+    r.unwrap_err().raw_os_error().unwrap() as u32
+}
+
+/// The path of an open file as Windows knows it.
+fn final_path(f: &File) -> String {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), 1024, VOLUME_NAME_NONE) };
+    assert!(n > 0, "{}", std::io::Error::last_os_error());
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+#[test]
+fn it_looks_like_any_other_drive() {
+    let t = Test::new(image("journaled"), true);
+    let (mut label, mut system, mut longest, mut flags) = ([0u16; 64], [0u16; 64], 0, 0);
+    let root = wide(&t.root);
+    unsafe {
+        let r = GetVolumeInformationW(
+            root.as_ptr(), label.as_mut_ptr(), 64, null_mut(), &mut longest, &mut flags, system.as_mut_ptr(), 64,
+        );
+        win::ok(r).unwrap();
+        assert_eq!((win::text(&label).as_str(), win::text(&system).as_str(), longest), ("Test Mac", "HFS+", 255));
+        const READ_ONLY_VOLUME: u32 = 0x80000;
+        assert_eq!(flags & READ_ONLY_VOLUME, 0);
+        let (mut free, mut total) = (0, 0);
+        win::ok(GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, null_mut())).unwrap();
+        assert_eq!(total, 64 << 20);
+        assert!(free > 60 << 20 && free < total);
+        // Windows only lets administrators rename a drive.
+        match win::ok(SetVolumeLabelW(root.as_ptr(), wide("Größere Platte").as_ptr())) {
+            Err(e) => assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32)),
+            Ok(()) => {
+                let name = label.as_mut_ptr();
+                GetVolumeInformationW(root.as_ptr(), name, 64, null_mut(), null_mut(), null_mut(), null_mut(), 0);
+                assert_eq!(win::text(&label), "Größere Platte");
+            }
+        }
+    }
+
+    fs::create_dir_all(t.p("Bilder\\Sommer 2024")).unwrap();
+    fs::write(t.p("Bilder\\Sommer 2024\\Café.jpg"), b"Bild").unwrap();
+    // Upper and lower case do not matter, and neither does how an accent is written.
+    for p in ["bilder\\SOMMER 2024\\CAFÉ.JPG", "Bilder\\Sommer 2024\\Cafe\u{301}.jpg"] {
+        assert_eq!(fs::read(t.p(p)).unwrap(), b"Bild", "{p}");
+    }
+    let f = File::open(t.p("bilder\\SOMMER 2024\\CAFÉ.JPG")).unwrap();
+    assert_eq!(final_path(&f), "\\Bilder\\Sommer 2024\\Café.jpg");
+    drop(f);
+    assert_eq!(list(&t.p("Bilder")), ["Sommer 2024"]);
+
+    // Dates to the second, and the usual marks.
+    let f = OpenOptions::new().write(true).open(t.p("Bilder\\Sommer 2024\\Café.jpg")).unwrap();
+    let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    f.set_modified(date).unwrap();
+    drop(f);
+    let m = fs::metadata(t.p("Bilder\\Sommer 2024\\Café.jpg")).unwrap();
+    assert_eq!((m.modified().unwrap(), m.len()), (date, 4));
+    let hidden = wide(t.p("Bilder"));
+    win::ok(unsafe { SetFileAttributesW(hidden.as_ptr(), FILE_ATTRIBUTE_HIDDEN) }).unwrap();
+    assert_eq!(fs::metadata(t.p("Bilder")).unwrap().file_attributes(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY);
+
+    // Error codes programs rely on.
+    assert_eq!(code(fs::read(t.p("fehlt"))), ERROR_FILE_NOT_FOUND);
+    assert_eq!(code(fs::read(t.p("fehlt\\auch"))), ERROR_PATH_NOT_FOUND);
+    assert_eq!(code(fs::create_dir(t.p("Bilder"))), ERROR_ALREADY_EXISTS);
+    assert_eq!(code(fs::remove_dir(t.p("Bilder"))), ERROR_DIR_NOT_EMPTY);
+    // Folders that only mean something to Windows are not created.
+    assert_eq!(code(fs::create_dir(t.p("$RECYCLE.BIN"))), ERROR_ACCESS_DENIED);
+
+    let data = t.finish();
+    let (_, fs) = mount(data, false);
+    assert_eq!(fs.get("\\Bilder\\Sommer 2024\\Café.jpg"), b"Bild");
+}
+
+#[test]
+fn renaming_and_deleting() {
+    let t = Test::new(image("growing"), true);
+    fs::write(t.p("eins.txt"), b"1").unwrap();
+    fs::write(t.p("zwei.txt"), b"2").unwrap();
+    // Only the case changes.
+    fs::rename(t.p("eins.txt"), t.p("EINS.txt")).unwrap();
+    assert_eq!(list(&t.root), ["EINS.txt", "zwei.txt"]);
+    // Editors save like this: write a new file, then put it in place of the old one.
+    fs::rename(t.p("zwei.txt"), t.p("eins.txt")).unwrap();
+    assert_eq!((list(&t.root), fs::read(t.p("eins.txt")).unwrap()), (vec!["eins.txt".to_string()], b"2".to_vec()));
+    let backup = t.p("eins.bak");
+    fs::write(t.p("neu.tmp"), b"3").unwrap();
+    unsafe {
+        let r = ReplaceFileW(
+            wide(t.p("eins.txt")).as_ptr(), wide(t.p("neu.tmp")).as_ptr(), wide(&backup).as_ptr(), 0, null(), null(),
+        );
+        win::ok(r).unwrap();
+    }
+    assert_eq!((fs::read(t.p("eins.txt")).unwrap(), fs::read(&backup).unwrap()), (b"3".to_vec(), b"2".to_vec()));
+
+    fs::create_dir_all(t.p("A\\B\\C")).unwrap();
+    fs::write(t.p("A\\B\\C\\tief.txt"), b"tief").unwrap();
+    fs::rename(t.p("A\\B"), t.p("B")).unwrap();
+    assert_eq!(fs::read(t.p("B\\C\\tief.txt")).unwrap(), b"tief");
+    assert_eq!(code(fs::rename(t.p("B"), t.p("B\\C\\D"))), ERROR_ACCESS_DENIED);
+
+    // Files marked as read-only are protected from programs that do not ask for more.
+    let mut p = fs::metadata(t.p("eins.txt")).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(t.p("eins.txt"), p.clone()).unwrap();
+    assert_eq!(code(OpenOptions::new().write(true).open(t.p("eins.txt"))), ERROR_ACCESS_DENIED);
+    #[allow(clippy::permissions_set_readonly_false)]
+    p.set_readonly(false);
+    fs::set_permissions(t.p("eins.txt"), p).unwrap();
+
+    // Deleted while it is still open: the name disappears with the last handle.
+    let mut f = File::open(t.p("eins.txt")).unwrap();
+    fs::remove_file(t.p("eins.txt")).unwrap();
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).unwrap();
+    assert_eq!(b, b"3");
+    drop(f);
+    assert_eq!(fs::read(t.p("eins.txt")).unwrap_err().kind(), ErrorKind::NotFound);
+
+    // Temporary files that delete themselves.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(t.p("temp"))
+        .unwrap();
+    f.write_all(b"weg").unwrap();
+    drop(f);
+    fs::remove_dir_all(t.p("B")).unwrap();
+    fs::remove_dir(t.p("A")).unwrap();
+    assert_eq!(list(&t.root), ["eins.bak"]);
+    t.finish();
+}
+
+/// Views a file as memory, as many programs do.
+struct View(*mut u8, usize);
+
+impl View {
+    fn new(f: &File, len: usize) -> View {
+        unsafe {
+            let m = win::Owned::check(CreateFileMappingW(f.as_raw_handle(), null(), PAGE_READWRITE, 0, len as u32, null()));
+            let m = m.unwrap();
+            let p = MapViewOfFile(m.0, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, len);
+            assert!(!p.Value.is_null(), "{}", std::io::Error::last_os_error());
+            View(p.Value.cast(), len)
+        }
+    }
+    fn bytes(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.0, self.1) }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0.cast() }) };
+    }
+}
+
+#[repr(align(4096))]
+struct Aligned([u8; 65536]);
+
+/// Every way to change a file, in random order. A copy in memory says what must come out.
+#[test]
+fn random_access_through_all_channels() {
+    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k"]
+        .into_iter()
+        .enumerate()
+        .map(|(n, name)| {
+            std::thread::spawn(move || {
+                let t = Test::new(image(name), true);
+                let mut rng = Rng(99 + n as u64);
+                let path = t.p("Datei mit wechselndem Inhalt");
+                let mut model: Vec<u8> = Vec::new();
+                let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
+                let mut f = open();
+                let direct = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
+                    .open(&path)
+                    .unwrap();
+                const MAX: usize = 1_200_000;
+                for step in 0..1500 {
+                    let at = rng.below(model.len() + 5000).min(MAX);
+                    let most = if rng.below(4) == 0 { 200_000 } else { 9000 };
+                    let len = 1 + rng.below(most);
+                    match rng.below(20) {
+                        0..=6 => {
+                            let data = rng.bytes(len);
+                            assert_eq!(f.seek_write(&data, at as u64).unwrap(), len);
+                            model.resize(model.len().max(at + len), 0);
+                            model[at..at + len].copy_from_slice(&data);
+                        }
+                        7..=11 => {
+                            let mut data = vec![0; len];
+                            let n = f.seek_read(&mut data, at as u64).unwrap();
+                            assert_eq!(n, model.len().saturating_sub(at).min(len), "{name} {step}");
+                            assert!(data[..n] == model[at.min(model.len())..][..n], "{name} {step}: read at {at}");
+                        }
+                        12 => {
+                            f.set_len(at as u64).unwrap();
+                            model.resize(at, 0);
+                        }
+                        13..=14 if !model.is_empty() => {
+                            let mut v = View::new(&f, model.len());
+                            assert!(v.bytes() == &model[..], "{name} {step}: view");
+                            let at = rng.below(model.len());
+                            let n = len.min(model.len() - at);
+                            let data = rng.bytes(n);
+                            v.bytes()[at..at + n].copy_from_slice(&data);
+                            model[at..at + n].copy_from_slice(&data);
+                        }
+                        15..=16 => {
+                            // Past the cache of Windows, in whole sectors.
+                            let mut b = Box::new(Aligned([0; 65536]));
+                            let at = at / 4096 * 4096;
+                            let n = (1 + rng.below(16)) * 4096;
+                            let data = rng.bytes(n);
+                            b.0[..n].copy_from_slice(&data);
+                            assert_eq!(direct.seek_write(&b.0[..n], at as u64).unwrap(), n);
+                            model.resize(model.len().max(at + n), 0);
+                            model[at..at + n].copy_from_slice(&data);
+                        }
+                        17 => {
+                            let mut b = Box::new(Aligned([0; 65536]));
+                            let at = at / 4096 * 4096;
+                            f.flush().unwrap();
+                            let n = match direct.seek_read(&mut b.0, at as u64) {
+                                Ok(n) => n,
+                                Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => 0,
+                                Err(e) => panic!("{e}"),
+                            };
+                            assert_eq!(n, model.len().saturating_sub(at).min(65536), "{name} {step}");
+                            assert!(b.0[..n] == model[at.min(model.len())..][..n], "{name} {step}: direct at {at}");
+                        }
+                        18 => {
+                            drop(f);
+                            f = open();
+                            assert_eq!(f.metadata().unwrap().len(), model.len() as u64);
+                        }
+                        _ => f.sync_all().unwrap(),
+                    }
+                }
+                drop((f, direct));
+                assert!(fs::read(&path).unwrap() == model, "{name}");
+                let (_, fs) = mount(t.finish(), false);
+                assert!(fs.get("\\Datei mit wechselndem Inhalt") == model, "{name}: after ejecting");
+            })
+        })
+        .collect();
+    for j in jobs {
+        j.join().unwrap();
+    }
+}
+
+#[test]
+fn many_programs_at_once() {
+    let t = Test::new(image("big8k"), true);
+    std::thread::scope(|s| {
+        for n in 0..8u64 {
+            let t = &t;
+            s.spawn(move || {
+                let mut rng = Rng(n + 1);
+                let dir = t.p(&format!("Ordner {n}"));
+                fs::create_dir(&dir).unwrap();
+                for i in 0..60 {
+                    let data = { let len = rng.below(120_000); rng.bytes(len) };
+                    let p = dir.join(format!("Datei {i}"));
+                    fs::write(&p, &data).unwrap();
+                    assert!(fs::read(&p).unwrap() == data);
+                    if i % 3 == 0 {
+                        fs::rename(&p, dir.join(format!("umbenannt {i}"))).unwrap();
+                    } else if i % 7 == 0 {
+                        fs::remove_file(&p).unwrap();
+                    }
+                }
+                assert_eq!(list(&dir).len(), 60 - (0..60).filter(|i| i % 3 != 0 && i % 7 == 0).count());
+            });
+        }
+    });
+    assert_eq!(t.drive().files_in_use(), 0);
+    t.finish();
+}
+
+#[test]
+fn large_folders_and_patterns() {
+    let t = Test::new(image("growing"), true);
+    let dir = t.p("viele");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..3000 {
+        File::create(dir.join(format!("Notiz {i:04}.{}", if i % 10 == 0 { "md" } else { "txt" }))).unwrap();
+    }
+    let names = list(&dir);
+    assert_eq!((names.len(), names[0].as_str(), names[2999].as_str()), (3000, "Notiz 0000.md", "Notiz 2999.txt"));
+    let count = |pattern: &str| unsafe {
+        let mut d: WIN32_FIND_DATAW = std::mem::zeroed();
+        let h = FindFirstFileW(wide(dir.join(pattern)).as_ptr(), &mut d);
+        if h == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut n = 1;
+        while FindNextFileW(h, &mut d) != 0 {
+            n += 1;
+        }
+        FindClose(h);
+        n
+    };
+    assert_eq!((count("*.md"), count("notiz 12*"), count("NOTIZ 0010.MD"), count("fehlt.md")), (300, 100, 1, 0));
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(list(&t.root).is_empty());
+    t.finish();
+}
+
+#[test]
+fn a_full_drive_reports_it() {
+    let t = Test::new(image("tiny"), true);
+    let mut f = File::create(t.p("zu groß")).unwrap();
+    let block = vec![7u8; 65536];
+    let e = (0..200).find_map(|_| f.write_all(&block).err()).expect("the drive has only 4 MB");
+    assert_eq!(e.raw_os_error(), Some(ERROR_DISK_FULL as i32));
+    assert_eq!(code(f.set_len(1 << 40)), ERROR_DISK_FULL);
+    drop(f);
+    fs::remove_file(t.p("zu groß")).unwrap();
+    fs::write(t.p("passt"), &block).unwrap();
+    assert!(fs::read(t.p("passt")).unwrap() == block);
+    t.finish();
+}
+
+#[test]
+fn a_read_only_drive_refuses_changes() {
+    let before = image("special");
+    let t = Test::new(before.clone(), false);
+    assert_eq!(code(fs::write(t.p("neu"), b"x")), ERROR_WRITE_PROTECT);
+    assert_eq!(code(fs::create_dir(t.p("neu"))), ERROR_WRITE_PROTECT);
+    assert_eq!(code(fs::remove_file(t.p("Dokumente\\Ziel.txt"))), ERROR_WRITE_PROTECT);
+    assert_eq!(code(fs::rename(t.p("Dokumente"), t.p("Papiere"))), ERROR_WRITE_PROTECT);
+    assert_eq!(code(OpenOptions::new().write(true).open(t.p("Dokumente\\Ziel.txt"))), ERROR_WRITE_PROTECT);
+    assert_eq!(fs::read(t.p("relativ")).unwrap(), b"Inhalt des Ziels");
+    assert_eq!(fs::read(t.p("gepackt\\lzfse")).unwrap().len(), 300_000);
+    assert!(list(&t.root).contains(&"Was？ ＂Ja＂".to_string()));
+    assert!(t.finish() == before, "not a single byte may change");
+}
+
+#[test]
+fn links_to_the_same_contents_stay_in_step() {
+    let t = Test::new(image("special"), true);
+    let mut a = OpenOptions::new().read(true).write(true).open(t.p("Dokumente\\Link A")).unwrap();
+    let mut b = OpenOptions::new().read(true).write(true).open(t.p("Dokumente\\Link B")).unwrap();
+    let mut buf = [0; 6];
+    b.read_exact(&mut buf).unwrap();
+    a.write_all(b"von A!").unwrap();
+    b.seek(SeekFrom::Start(0)).unwrap();
+    b.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"von A!");
+    b.seek(SeekFrom::Start(100)).unwrap();
+    b.write_all(b"von B!").unwrap();
+    a.seek(SeekFrom::Start(100)).unwrap();
+    a.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"von B!");
+    drop((a, b));
+    fs::write(t.p("relativ"), b"durch den Link").unwrap();
+    assert_eq!(fs::read(t.p("Dokumente\\Ziel.txt")).unwrap(), b"durch den Link");
+    fs::remove_file(t.p("relativ")).unwrap();
+    assert_eq!(fs::read(t.p("absolut")).unwrap(), b"durch den Link");
+    t.finish();
+}
+
+#[test]
+fn ejecting_while_a_file_is_open() {
+    let mut t = Test::new(image("journaled"), true);
+    fs::write(t.p("fertig"), vec![1; 100_000]).unwrap();
+    let mut f = File::create(t.p("angefangen")).unwrap();
+    f.write_all(&[2; 50_000]).unwrap();
+    f.sync_all().unwrap();
+    assert_eq!(t.drive().files_in_use(), 1);
+    t.drive.take().unwrap().eject().unwrap();
+    assert!(f.write_all(&[3; 100]).and_then(|_| f.sync_all()).is_err());
+    drop(f);
+    fsck("ejected", t.dev.snapshot());
+    let (_, fs) = mount(t.dev.snapshot(), false);
+    assert!(fs.read_only() == Some(hfsplus::volume::ReadOnly::Requested), "marked as properly ejected");
+    assert_eq!((fs.get("\\fertig").len(), fs.get("\\angefangen")), (100_000, vec![2; 50_000]));
+}
+
+#[test]
+fn a_drive_that_is_pulled_out_reports_errors() {
+    let t = Test::new(image("journaled"), true);
+    fs::write(t.p("Datei"), vec![1; 5_000_000]).unwrap();
+    t.dev.broken.store(true, std::sync::atomic::Ordering::Relaxed);
+    // What Windows still has in memory may be read, but nothing beyond that.
+    let f = OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(t.p("Datei")).unwrap();
+    assert!(f.seek_read(&mut Box::new(Aligned([0; 65536])).0, 0).is_err());
+    drop(f);
+    // Windows writes in the background, so the drive has to remember that something was lost.
+    let r = File::create(t.p("neu")).and_then(|mut f| f.write_all(&vec![2; 5_000_000]).and_then(|_| f.sync_all()));
+    assert!(r.is_err());
+    assert!(t.drive().take_lost_data());
+    let mut t = t;
+    assert!(t.drive.take().unwrap().eject().is_err());
+}

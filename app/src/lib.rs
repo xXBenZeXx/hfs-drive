@@ -1,0 +1,18 @@
+//! Shows HFS+ volumes as drives in Windows Explorer.
+
+#![cfg(windows)]
+
+pub mod dialog;
+pub mod disk;
+pub mod drive;
+pub mod log;
+pub mod manager;
+pub mod mountmgr;
+pub mod pipe;
+pub mod protocol;
+pub mod service;
+pub mod settings;
+pub mod text;
+pub mod tray;
+pub mod win;
+pub mod winfsp;

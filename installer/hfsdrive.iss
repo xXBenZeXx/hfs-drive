@@ -1,0 +1,156 @@
+﻿; Setup for HFS Drive. Built by build.ps1, which passes Version and Bin.
+
+#ifndef Version
+  #error Please use build.ps1
+#endif
+#define WinFsp "winfsp-2.2.26323.msi"
+
+[Setup]
+AppId={{8E1B2C64-3A0D-4F0E-9C55-5C1D3B7A9F21}
+AppName=HFS Drive
+AppVersion={#Version}
+AppVerName=HFS Drive {#Version}
+AppPublisher=HFS Drive
+VersionInfoVersion={#Version}
+DefaultDirName={autopf}\HFS Drive
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+MinVersion=10.0.17763
+OutputDir=output
+OutputBaseFilename=HFS-Drive-Setup-{#Version}
+SetupIconFile=..\app\assets\hfsdrive.ico
+UninstallDisplayIcon={app}\hfsdrive-tray.exe
+UninstallDisplayName=HFS Drive
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ShowLanguageDialog=auto
+CloseApplications=no
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
+
+[Messages]
+; The usual text mentions a button that is not there.
+en.ReadyLabel2a=Click Install to continue with the installation.
+de.ReadyLabel2a=Klicken Sie auf "Installieren", um mit der Installation zu beginnen.
+
+[CustomMessages]
+en.Show=Open HFS Drive
+de.Show=HFS Drive öffnen
+en.Ready=HFS Drive shows drives with the format Mac OS Extended (HFS+) in the Explorer.
+de.Ready=HFS Drive zeigt Laufwerke mit dem Format Mac OS Extended (HFS+) im Explorer.
+en.ReadyWinFsp=This program is installed as well, because HFS Drive needs it:%nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos%nhttps://github.com/winfsp/winfsp
+de.ReadyWinFsp=Dieses Programm wird mitinstalliert, weil HFS Drive es braucht:%nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos%nhttps://github.com/winfsp/winfsp
+en.InstallingWinFsp=Installing WinFsp ...
+de.InstallingWinFsp=WinFsp wird installiert ...
+en.StartingService=Starting HFS Drive ...
+de.StartingService=HFS Drive wird gestartet ...
+en.WinFspFailed=WinFsp could not be installed (error %1). HFS Drive needs it to show drives. Please restart the computer and run this setup again.
+de.WinFspFailed=WinFsp konnte nicht installiert werden (Fehler %1). HFS Drive braucht es, um Laufwerke anzuzeigen. Bitte den Computer neu starten und dieses Setup noch einmal ausführen.
+en.ServiceFailed=The background service of HFS Drive could not be started. Please restart the computer. If that does not help, run this setup again.
+de.ServiceFailed=Der Hintergrunddienst von HFS Drive konnte nicht gestartet werden. Bitte den Computer neu starten. Hilft das nicht, dieses Setup noch einmal ausführen.
+en.StopFailed=The running HFS Drive could not be closed. Please eject all Mac drives, restart the computer and run this setup again.
+de.StopFailed=Das laufende HFS Drive konnte nicht beendet werden. Bitte alle Mac-Laufwerke auswerfen, den Computer neu starten und dieses Setup noch einmal ausführen.
+
+[Files]
+Source: "{#Bin}\hfsdrive.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bin}\hfsdrive-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
+Source: "..\LIESMICH.md"; DestDir: "{app}"; DestName: "LIESMICH.txt"; Flags: ignoreversion
+Source: "{#WinFsp}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWinFsp
+
+[Icons]
+Name: "{autoprograms}\HFS Drive"; Filename: "{app}\hfsdrive-tray.exe"
+
+[Registry]
+Root: HKLM; Subkey: "SOFTWARE\HFS Drive"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "HFS Drive"; ValueData: """{app}\hfsdrive-tray.exe"" --background"; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\hfsdrive-tray.exe"; Parameters: "--background"; Flags: nowait runasoriginaluser
+Filename: "{app}\hfsdrive-tray.exe"; Description: "{cm:Show}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{app}\hfsdrive-tray.exe"; Parameters: "--quit"; RunOnceId: "tray"
+; Copies that belong to other users who are logged in.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM hfsdrive-tray.exe"; Flags: runhidden; RunOnceId: "trays"
+Filename: "{app}\hfsdrive.exe"; Parameters: "service remove"; Flags: runhidden; RunOnceId: "service"
+
+[UninstallDelete]
+Type: files; Name: "{app}\log.txt"
+Type: files; Name: "{app}\log.old.txt"
+
+[Code]
+var
+  Restart: Boolean;
+
+{ The bundled version, or a newer one, is not there yet. }
+function NeedsWinFsp: Boolean;
+var
+  Dir: String;
+  MS, LS: Cardinal;
+begin
+  Result := True;
+  if RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Dir) then
+    if GetVersionNumbers(AddBackslash(Dir) + 'bin\winfsp-x64.dll', MS, LS) then
+      Result := MS < $00020002;
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfo, MemoDir, MemoType, MemoComponents, MemoGroup, MemoTasks: String): String;
+begin
+  Result := CustomMessage('Ready');
+  if NeedsWinFsp then
+    Result := Result + NewLine + NewLine + CustomMessage('ReadyWinFsp');
+end;
+
+{ An older version is still running. Its drives are ejected, then the files can be replaced. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if FileExists(ExpandConstant('{app}\hfsdrive.exe')) then begin
+    if not Exec(ExpandConstant('{app}\hfsdrive.exe'), 'service stop', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Result := CustomMessage('StopFailed');
+    Exec(ExpandConstant('{app}\hfsdrive-tray.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM hfsdrive-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+  Msi: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  Msi := ExpandConstant('{tmp}\{#WinFsp}');
+  if FileExists(Msi) then begin
+    WizardForm.StatusLabel.Caption := CustomMessage('InstallingWinFsp');
+    if not Exec(ExpandConstant('{sys}\msiexec.exe'), '/i "' + Msi + '" /qn /norestart', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Code := -1;
+    Log('WinFsp: ' + IntToStr(Code));
+    { 3010 and 1641 mean that it worked, but the computer has to be restarted. }
+    Restart := (Code = 3010) or (Code = 1641);
+    if (Code <> 0) and not Restart then
+      SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);
+  end;
+  WizardForm.StatusLabel.Caption := CustomMessage('StartingService');
+  if not Exec(ExpandConstant('{app}\hfsdrive.exe'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Log('Service: ' + IntToStr(Code));
+  if Code <> 0 then
+    SuppressibleMsgBox(CustomMessage('ServiceFailed'), mbError, MB_OK, IDOK);
+end;
+
+function NeedRestart: Boolean;
+begin
+  Result := Restart;
+end;

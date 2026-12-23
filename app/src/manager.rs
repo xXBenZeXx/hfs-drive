@@ -1,0 +1,827 @@
+//! Decides which volumes get a drive letter, and carries out what the user asks for.
+//!
+//! Every disk has its own thread. Old disks can take minutes to answer when they have bad
+//! spots, and the others must not have to wait for them.
+
+use crate::disk::{self, Change, DiskInfo, Watch};
+use crate::drive::Drive;
+use crate::mountmgr;
+use crate::protocol::{Entry, Notice, Problem, Reply, Snapshot, State};
+use crate::settings::Settings;
+use crate::winfsp::Api;
+use hfsplus::Error;
+use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
+use hfsplus::fs::FileSystem;
+use hfsplus::partition::{self, Partition};
+use hfsplus::volume::Volume;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+/// How long a command may take. A disk with bad spots can be slow.
+const PATIENCE: Duration = Duration::from_secs(90);
+/// Windows does not wait forever for an answer about removing a device.
+const REMOVAL_PATIENCE: Duration = Duration::from_secs(20);
+const NOTICES: usize = 20;
+/// Seconds after which a computer that wanted to sleep is considered awake.
+const AWAKE_AFTER: u32 = 15;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where volumes come from: a real disk, or a file for tests.
+pub trait Source: Send + 'static {
+    fn info(&self) -> DiskInfo;
+    fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>>;
+    fn has_media(&self) -> bool {
+        true
+    }
+    fn is_write_protected(&self) -> bool {
+        false
+    }
+    /// Reports when Windows wants to remove the disk.
+    fn watch(&self, _: Box<dyn Fn(Change) -> bool + Send + Sync>) -> Option<Watch> {
+        None
+    }
+    /// Switches off the device, so that it can be unplugged.
+    fn eject(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// See [`disk::remove_useless_letters`].
+    fn remove_useless_letters(&self, _volumes: &[(u64, u64)]) -> bool {
+        false
+    }
+}
+
+struct Physical(String);
+
+impl Source for Physical {
+    fn info(&self) -> DiskInfo {
+        disk::info(&self.0)
+    }
+    fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>> {
+        Ok(Arc::new(disk::open(&self.0, write)?))
+    }
+    fn has_media(&self) -> bool {
+        disk::has_media(&self.0)
+    }
+    fn is_write_protected(&self) -> bool {
+        disk::is_write_protected(&self.0)
+    }
+    fn watch(&self, listener: Box<dyn Fn(Change) -> bool + Send + Sync>) -> Option<Watch> {
+        Watch::removal(&self.0, listener).map_err(|e| crate::log!("removal of the disk is not reported: {e}")).ok()
+    }
+    fn eject(&self) -> io::Result<()> {
+        disk::request_eject(&self.0)
+    }
+    fn remove_useless_letters(&self, volumes: &[(u64, u64)]) -> bool {
+        disk::remove_useless_letters(&self.0, volumes)
+    }
+}
+
+/// A disk image that behaves like a disk.
+pub struct Image(pub PathBuf);
+
+impl Source for Image {
+    fn info(&self) -> DiskInfo {
+        DiskInfo { name: "Image".into(), external: true, removable_media: false }
+    }
+    fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>> {
+        Ok(Arc::new(FileDevice::open(&self.0, write)?))
+    }
+}
+
+/// The current state of all volumes, for everybody who wants to show it.
+#[derive(Default)]
+pub struct Board {
+    state: Mutex<BoardState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct BoardState {
+    disks: BTreeMap<u32, Vec<Entry>>,
+    notices: VecDeque<(u64, Notice, String)>,
+    last_notice: u64,
+    version: u64,
+}
+
+impl Board {
+    fn publish(&self, disk: u32, entries: Vec<Entry>) {
+        let mut s = lock(&self.state);
+        if s.disks.get(&disk) != Some(&entries) {
+            s.disks.insert(disk, entries);
+            s.version += 1;
+            self.changed.notify_all();
+        }
+    }
+    fn withdraw(&self, disk: u32) {
+        let mut s = lock(&self.state);
+        if s.disks.remove(&disk).is_some() {
+            s.version += 1;
+            self.changed.notify_all();
+        }
+    }
+    /// Something else has changed that the programs of the users should look at.
+    fn touch(&self) {
+        lock(&self.state).version += 1;
+        self.changed.notify_all();
+    }
+    fn notice(&self, kind: Notice, label: &str) {
+        let mut s = lock(&self.state);
+        s.last_notice += 1;
+        let n = s.last_notice;
+        s.notices.push_back((n, kind, label.to_string()));
+        if s.notices.len() > NOTICES {
+            s.notices.pop_front();
+        }
+        s.version += 1;
+        self.changed.notify_all();
+    }
+    fn snapshot_of(s: &BoardState) -> Snapshot {
+        Snapshot {
+            entries: s.disks.values().flatten().cloned().collect(),
+            notices: s.notices.iter().cloned().collect(),
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        Self::snapshot_of(&lock(&self.state))
+    }
+    /// Waits until something differs from version `seen`, or until the time is over.
+    pub fn wait(&self, seen: u64, at_most: Duration) -> (u64, Snapshot) {
+        let s = lock(&self.state);
+        let (s, _) = self.changed.wait_timeout_while(s, at_most, |s| s.version == seen).unwrap_or_else(|e| e.into_inner());
+        (s.version, Self::snapshot_of(&s))
+    }
+}
+
+/// Drive letters nobody may take.
+#[derive(Default)]
+struct Letters {
+    ours: HashSet<char>,
+    /// Letters in use in the sessions of the users, for example network drives.
+    users: u32,
+}
+
+fn bit(c: char) -> u32 {
+    1 << (c as u32 - 'A' as u32)
+}
+
+impl Letters {
+    fn take(&mut self, preferred: Option<char>, refused: u32, reserved: u32) -> Option<char> {
+        let ours = self.ours.iter().fold(0, |m, &c| m | bit(c));
+        let taken = unsafe { GetLogicalDrives() } | ours | self.users | refused;
+        let letter = choose(preferred, taken, reserved)?;
+        self.ours.insert(letter);
+        Some(letter)
+    }
+}
+
+/// The preferred letter if possible, otherwise the first free one. Letters that Windows keeps for
+/// other drives are only used if nothing else is left.
+fn choose(preferred: Option<char>, taken: u32, reserved: u32) -> Option<char> {
+    let free = |mask: u32| preferred.into_iter().chain('D'..='Z').find(|&c| mask & bit(c) == 0);
+    free(taken | reserved).or_else(|| free(taken))
+}
+
+enum Message {
+    Eject { key: String, force: bool, reply: Sender<Reply> },
+    Open { key: String, reply: Sender<Reply> },
+    Write { key: String, on: bool, force: bool, admin: bool, reply: Sender<Reply> },
+    /// Windows wants to remove the disk, `true` lets it.
+    MayLeave(Sender<bool>),
+    Stays,
+    /// The disk is no longer there.
+    Gone,
+    Sleep(Sender<()>),
+    WakeUp,
+    Stop,
+}
+
+struct Slot {
+    part: Partition,
+    entry: Entry,
+    /// Name for the settings. Known once the volume was opened.
+    id: Option<String>,
+    drive: Option<Drive>,
+    /// Windows asked for the disk, and gets it back if it stays.
+    lent: bool,
+}
+
+struct Worker {
+    number: u32,
+    source: Box<dyn Source>,
+    info: DiskInfo,
+    slots: Vec<Slot>,
+    had_media: bool,
+    /// Seconds the computer has been awake since it announced to go to sleep.
+    asleep: Option<u32>,
+    /// Drive letters of the whole computer at the last look.
+    letters: u32,
+    watch: Option<Watch>,
+    sender: Sender<Message>,
+    shared: Arc<Shared>,
+}
+
+/// What all disks have in common.
+struct Shared {
+    board: Board,
+    letters: Mutex<Letters>,
+    settings: Settings,
+    for_everyone: bool,
+}
+
+fn problem(e: &Error) -> Problem {
+    match e {
+        Error::Io(e) if e.kind() == io::ErrorKind::NotFound => Problem::Other,
+        Error::Io(_) => Problem::Unreadable,
+        Error::Corrupt(_) => Problem::Damaged,
+        Error::Unsupported(_) => Problem::Unsupported,
+        _ => Problem::Other,
+    }
+}
+
+impl Worker {
+    fn run(mut self, messages: Receiver<Message>) {
+        self.search();
+        let mut checks = 0u32;
+        loop {
+            let message = messages.recv_timeout(Duration::from_secs(1));
+            if let Some(n) = &mut self.asleep {
+                // Normally Windows says when the computer is awake. If not, find out anyway.
+                *n += 1;
+                if message.is_err() && *n < AWAKE_AFTER {
+                    continue;
+                }
+                self.wake_up();
+            }
+            match message {
+                Ok(Message::Eject { key, force, reply }) => {
+                    let _ = reply.send(self.eject(&key, force));
+                }
+                Ok(Message::Open { key, reply }) => {
+                    let r = self.slot(&key).map_or(Reply::Unknown, |i| {
+                        self.mount(i);
+                        Reply::Done
+                    });
+                    let _ = reply.send(r);
+                }
+                Ok(Message::Write { key, on, force, admin, reply }) => {
+                    let _ = reply.send(self.set_write(&key, on, force, admin));
+                }
+                Ok(Message::MayLeave(reply)) => {
+                    let _ = reply.send(self.lend());
+                }
+                Ok(Message::Stays) => self.take_back(),
+                Ok(Message::Gone) => {
+                    self.vanished();
+                    break;
+                }
+                Ok(Message::Sleep(done)) => {
+                    self.fall_asleep();
+                    let _ = done.send(());
+                }
+                Ok(Message::WakeUp) => {}
+                Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                    for i in 0..self.slots.len() {
+                        let _ = self.unmount(i);
+                    }
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    checks += 1;
+                    self.check(checks.is_multiple_of(2));
+                }
+            }
+            if self.asleep.is_none() {
+                self.publish();
+            }
+        }
+        self.shared.board.withdraw(self.number);
+    }
+
+    fn publish(&mut self) {
+        for s in &mut self.slots {
+            if let Some(d) = &s.drive {
+                s.entry.state = State::Ready(d.read_only());
+            }
+        }
+        self.shared.board.publish(self.number, self.slots.iter().map(|s| s.entry.clone()).collect());
+    }
+
+    fn slot(&self, key: &str) -> Option<usize> {
+        self.slots.iter().position(|s| s.entry.key == key)
+    }
+
+    /// Looks for Mac volumes on the disk and opens them.
+    fn search(&mut self) {
+        self.slots.clear();
+        self.had_media = !self.info.removable_media || self.source.has_media();
+        if !self.had_media {
+            return;
+        }
+        let mut found = self.partitions();
+        // A disk needs a moment after it was plugged in.
+        for _ in 0..6 {
+            if found.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            found = self.partitions();
+        }
+        let parts = found.unwrap_or_else(|e| {
+            crate::log!("disk {} ({}) could not be read: {e}", self.number, self.info.name);
+            Vec::new()
+        });
+        for part in parts.into_iter().filter(|p| p.content.is_mac()) {
+            let entry = Entry {
+                key: format!("{}.{}", self.number, part.index),
+                letter: None,
+                label: self.info.name.clone(),
+                size: part.len,
+                external: self.info.external,
+                locked: false,
+                write: false,
+                state: if part.content.is_readable() { State::Opening } else { State::Unsupported(part.content) },
+            };
+            crate::log!("disk {} ({}), partition {}: {:?}", self.number, self.info.name, part.index, part.content);
+            self.slots.push(Slot { part, entry, id: None, drive: None, lent: false });
+        }
+        self.publish();
+        self.check_letters();
+        for i in 0..self.slots.len() {
+            self.mount(i);
+            self.publish();
+        }
+    }
+
+    /// Windows may take a moment until it gives a letter to something it cannot read.
+    fn check_letters(&mut self) {
+        let letters = unsafe { GetLogicalDrives() };
+        if self.slots.is_empty() || letters == self.letters {
+            return;
+        }
+        self.letters = letters;
+        let volumes: Vec<(u64, u64)> = self.slots.iter().map(|s| (s.part.offset, s.part.len)).collect();
+        if self.source.remove_useless_letters(&volumes) {
+            self.shared.board.touch();
+        }
+    }
+
+    /// Without this, Windows could not remove the disk safely while it is open here.
+    fn watch_removal(&mut self) {
+        if self.watch.is_some() {
+            return;
+        }
+        let sender = Mutex::new(self.sender.clone());
+        self.watch = self.source.watch(Box::new(move |change| {
+            let sender = lock(&sender).clone();
+            match change {
+                Change::WantsToLeave => {
+                    let (tx, rx) = mpsc::channel();
+                    // Without an answer in time, the disk is still busy.
+                    sender.send(Message::MayLeave(tx)).is_err() || rx.recv_timeout(REMOVAL_PATIENCE).unwrap_or(false)
+                }
+                _ => {
+                    let _ = sender.send(Message::Stays);
+                    true
+                }
+            }
+        }));
+    }
+
+    fn partitions(&self) -> io::Result<Vec<Partition>> {
+        partition::scan(&*self.source.open(false)?)
+    }
+
+    fn mount(&mut self, i: usize) {
+        let slot = &self.slots[i];
+        if slot.drive.is_some() || !slot.part.content.is_readable() {
+            return;
+        }
+        if let Err(e) = Api::get() {
+            crate::log!("{e}");
+            self.slots[i].entry.state = State::Failed(Problem::NoWinFsp);
+            return;
+        }
+        self.watch_removal();
+        let state = match self.open_volume(i) {
+            Ok(drive) => {
+                let s = &mut self.slots[i];
+                let state = State::Ready(drive.read_only());
+                crate::log!("{}: {} ({:?})", s.entry.key, drive.letter(), state);
+                s.entry.letter = Some(drive.letter());
+                s.drive = Some(drive);
+                state
+            }
+            Err((p, message)) => {
+                crate::log!("{} could not be opened: {message}", self.slots[i].entry.key);
+                State::Failed(p)
+            }
+        };
+        self.slots[i].entry.state = state;
+    }
+
+    fn open_volume(&mut self, i: usize) -> Result<Drive, (Problem, String)> {
+        let failed = |e: Error| (problem(&e), e.to_string());
+        let locked = self.source.is_write_protected();
+        let part = self.slots[i].part.clone();
+        let open = |write: bool| -> Result<(FileSystem, u32), Error> {
+            let dev = self.source.open(write)?;
+            let sector = dev.sector_size();
+            Ok((FileSystem::new(Volume::open(Arc::new(SubDevice::new(dev, part.offset, part.len)), write)?), sector))
+        };
+        // An unexpected error in there must not end this thread.
+        let open = |write| {
+            catch_unwind(AssertUnwindSafe(|| open(write))).unwrap_or_else(|_| Err(Error::Corrupt("unexpected contents".into())))
+        };
+        let (mut fs, mut sector) = open(false).map_err(failed)?;
+        let label = fs.volume_info().map_err(failed)?.label;
+        let id = match fs.mac_id() {
+            0 => format!("{:08x}", fs.serial()),
+            n => format!("{n:016x}"),
+        };
+        let write = self.shared.settings.write(&id);
+        if write && !locked {
+            // First closed, then opened again, because both at once would be two opinions about one volume.
+            drop(fs);
+            (fs, sector) = open(true).map_err(failed)?;
+        }
+        let s = &mut self.slots[i];
+        s.entry.label = String::from_utf16_lossy(&label);
+        (s.entry.write, s.entry.locked) = (write, locked);
+        s.id = Some(id.clone());
+        let mut drive = Drive::new(fs, sector).map_err(|e| (Problem::Other, e.to_string()))?;
+        let mut refused = 0;
+        // Without the mount manager, nothing is taken away from other drives.
+        let reserved = if self.shared.for_everyone { mountmgr::reserved_letters() } else { 0 };
+        loop {
+            let letter = lock(&self.shared.letters).take(self.shared.settings.letter(&id), refused, reserved);
+            let Some(letter) = letter else {
+                return Err((Problem::NoFreeLetter, "no free drive letter".into()));
+            };
+            match drive.assign(letter, self.shared.for_everyone) {
+                Ok(()) => {
+                    self.shared.settings.set_letter(&id, letter);
+                    return Ok(drive);
+                }
+                Err(e) => {
+                    crate::log!("letter {letter} was refused: {e}");
+                    lock(&self.shared.letters).ours.remove(&letter);
+                    refused |= bit(letter);
+                }
+            }
+        }
+    }
+
+    /// Finishes writing and gives up the drive letter.
+    fn unmount(&mut self, i: usize) -> Result<(), Error> {
+        let s = &mut self.slots[i];
+        s.entry.letter = None;
+        let Some(drive) = s.drive.take() else { return Ok(()) };
+        let letter = drive.letter();
+        let r = drive.eject();
+        lock(&self.shared.letters).ours.remove(&letter);
+        s.entry.state = State::Ejected;
+        if let Err(e) = &r {
+            crate::log!("{}: ejecting failed: {e}", s.entry.key);
+        }
+        r
+    }
+
+    /// Files that programs have open. Virus scanners and thumbnails get a moment to finish.
+    fn files_in_use_for_long(&self, drives: &[usize]) -> usize {
+        let count = || drives.iter().filter_map(|&i| self.slots[i].drive.as_ref()).map(|d| d.files_in_use()).sum();
+        for _ in 0..20 {
+            if count() == 0 {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        count()
+    }
+
+    /// Ejects the whole disk, because that is what gets unplugged.
+    fn eject(&mut self, key: &str, force: bool) -> Reply {
+        if self.slot(key).is_none() {
+            return Reply::Unknown;
+        }
+        let all: Vec<usize> = (0..self.slots.len()).collect();
+        let n = if force { 0 } else { self.files_in_use_for_long(&all) };
+        if n > 0 {
+            return Reply::InUse(n);
+        }
+        let mut result = Ok(());
+        for i in 0..self.slots.len() {
+            result = result.and(self.unmount(i));
+        }
+        self.publish();
+        if let Err(e) = result {
+            return Reply::Failed(e.to_string());
+        }
+        if !self.info.external {
+            return Reply::Done;
+        }
+        // Windows asks all programs about the removal, but this one has already agreed.
+        self.watch = None;
+        if self.info.removable_media {
+            // Nothing more to do for sticks and cards. Switching off a card reader would make
+            // it unusable for the next card.
+            return Reply::Done;
+        }
+        match self.source.eject() {
+            Ok(()) => Reply::Done,
+            Err(e) => {
+                crate::log!("disk {} stays connected: {e}", self.number);
+                Reply::DoneStillConnected
+            }
+        }
+    }
+
+    fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
+        let Some(i) = self.slot(key) else { return Reply::Unknown };
+        let Some(id) = self.slots[i].id.clone() else { return Reply::Unknown };
+        if on && !self.info.external && !admin {
+            return Reply::NeedsAdmin;
+        }
+        let n = if force { 0 } else { self.files_in_use_for_long(&[i]) };
+        if n > 0 {
+            return Reply::InUse(n);
+        }
+        let mounted = self.slots[i].drive.is_some();
+        if let Err(e) = self.unmount(i) {
+            return Reply::Failed(e.to_string());
+        }
+        self.shared.settings.set_write(&id, on);
+        self.slots[i].entry.write = on;
+        if mounted {
+            self.mount(i);
+        }
+        Reply::Done
+    }
+
+    /// Windows wants to remove the disk safely.
+    fn lend(&mut self) -> bool {
+        let all: Vec<usize> = (0..self.slots.len()).collect();
+        if self.files_in_use_for_long(&all) > 0 {
+            return false;
+        }
+        for i in all {
+            self.slots[i].lent = self.slots[i].drive.is_some();
+            let _ = self.unmount(i);
+        }
+        true
+    }
+
+    fn take_back(&mut self) {
+        for i in 0..self.slots.len() {
+            if std::mem::take(&mut self.slots[i].lent) {
+                self.mount(i);
+            }
+        }
+    }
+
+    /// The disk was unplugged. Whatever was not written yet is lost.
+    fn vanished(&mut self) {
+        for i in 0..self.slots.len() {
+            let unfinished = self.slots[i].drive.as_ref().is_some_and(|d| d.is_unfinished());
+            if unfinished {
+                self.shared.board.notice(Notice::Unplugged, &self.slots[i].entry.label);
+            }
+            if let Some(d) = self.slots[i].drive.take() {
+                d.fs().give_up();
+                lock(&self.shared.letters).ours.remove(&d.letter());
+            }
+        }
+        self.watch = None;
+    }
+
+    fn fall_asleep(&mut self) {
+        for s in &self.slots {
+            let Some(d) = &s.drive else { continue };
+            if let Err(e) = d.fs().fall_asleep() {
+                crate::log!("{}: saving before standby failed: {e}", s.entry.key);
+            }
+            self.asleep = Some(0);
+        }
+    }
+
+    fn wake_up(&mut self) {
+        self.asleep = None;
+        for i in 0..self.slots.len() {
+            let Some(d) = &self.slots[i].drive else { continue };
+            // The disk may need a while.
+            let same = (0..20).find_map(|n| {
+                if n > 0 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                d.fs().wake_up().ok()
+            });
+            if same != Some(true) {
+                crate::log!("{} was changed or does not answer after standby", self.slots[i].entry.key);
+                d.fs().give_up();
+                let _ = self.unmount(i);
+                self.mount(i);
+            }
+        }
+    }
+
+    /// Runs every second.
+    fn check(&mut self, media_too: bool) {
+        self.check_letters();
+        for i in 0..self.slots.len() {
+            let Some(d) = &self.slots[i].drive else { continue };
+            if d.take_lost_data() {
+                self.shared.board.notice(Notice::LostData, &self.slots[i].entry.label);
+            }
+            if self.slots[i].drive.as_ref().is_some_and(|d| d.is_gone()) {
+                let _ = self.unmount(i);
+            }
+        }
+        if media_too && self.info.removable_media {
+            let media = self.source.has_media();
+            if media != self.had_media {
+                if !media {
+                    self.vanished();
+                    self.slots.clear();
+                }
+                self.had_media = media;
+                if media {
+                    self.search();
+                }
+            }
+        }
+    }
+}
+
+struct Disk {
+    number: u32,
+    sender: Sender<Message>,
+    thread: JoinHandle<()>,
+}
+
+pub struct Manager {
+    shared: Arc<Shared>,
+    disks: Mutex<HashMap<String, Disk>>,
+    next: Mutex<u32>,
+    watch: Mutex<Option<Watch>>,
+}
+
+impl Manager {
+    /// With `for_everyone`, all users see the drives. That needs administrator rights.
+    pub fn new(settings: Settings, for_everyone: bool) -> Arc<Manager> {
+        if for_everyone {
+            mountmgr::repair();
+        }
+        Arc::new(Manager {
+            shared: Arc::new(Shared {
+                board: Board::default(),
+                letters: Mutex::default(),
+                settings,
+                for_everyone,
+            }),
+            disks: Mutex::default(),
+            next: Mutex::new(1),
+            watch: Mutex::new(None),
+        })
+    }
+
+    /// Takes care of all disks, now and whenever one is added.
+    pub fn watch_disks(self: &Arc<Self>) -> io::Result<()> {
+        let me = Arc::downgrade(self);
+        let watch = Watch::all_disks(move |change| {
+            let Some(m) = me.upgrade() else { return true };
+            match change {
+                Change::Arrived(path) => m.add(path.clone(), Box::new(Physical(path))),
+                Change::Gone(path) => m.remove(&path),
+                _ => {}
+            }
+            true
+        })?;
+        *lock(&self.watch) = Some(watch);
+        for path in disk::list() {
+            self.add(path.clone(), Box::new(Physical(path)));
+        }
+        Ok(())
+    }
+
+    pub fn add(&self, name: String, source: Box<dyn Source>) {
+        let mut disks = lock(&self.disks);
+        if disks.contains_key(&name) {
+            return;
+        }
+        let number = {
+            let mut n = lock(&self.next);
+            *n += 1;
+            *n - 1
+        };
+        let (sender, messages) = mpsc::channel();
+        let (shared, own_sender) = (self.shared.clone(), sender.clone());
+        let thread = std::thread::Builder::new().name(format!("disk {number}")).spawn(move || {
+            let info = source.info();
+            let slots = Vec::new();
+            Worker { number, source, info, slots, had_media: true, asleep: None, letters: 0, watch: None, sender: own_sender, shared }
+                .run(messages)
+        });
+        match thread {
+            Ok(thread) => {
+                disks.insert(name, Disk { number, sender, thread });
+            }
+            Err(e) => crate::log!("no thread for a new disk: {e}"),
+        }
+    }
+
+    pub fn remove(&self, name: &str) {
+        if let Some(d) = lock(&self.disks).remove(name) {
+            let _ = d.sender.send(Message::Gone);
+        }
+    }
+
+    pub fn board(&self) -> &Board {
+        &self.shared.board
+    }
+
+    /// Drive letters a user already has. The own ones do not count.
+    pub fn letters_of_user(&self, mask: u32) {
+        let mut l = lock(&self.shared.letters);
+        l.users = l.ours.iter().fold(mask, |m, &c| m & !bit(c));
+    }
+
+    fn ask(&self, key: &str, message: impl FnOnce(Sender<Reply>) -> Message) -> Reply {
+        let number = key.split('.').next().and_then(|n| n.parse::<u32>().ok());
+        let sender = lock(&self.disks).values().find(|d| Some(d.number) == number).map(|d| d.sender.clone());
+        let Some(sender) = sender else { return Reply::Unknown };
+        let (tx, rx) = mpsc::channel();
+        if sender.send(message(tx)).is_err() {
+            return Reply::Unknown;
+        }
+        rx.recv_timeout(PATIENCE).unwrap_or_else(|_| Reply::Failed("the disk does not answer".into()))
+    }
+
+    pub fn eject(&self, key: &str, force: bool) -> Reply {
+        self.ask(key, |reply| Message::Eject { key: key.into(), force, reply })
+    }
+
+    pub fn open(&self, key: &str) -> Reply {
+        self.ask(key, |reply| Message::Open { key: key.into(), reply })
+    }
+
+    pub fn set_write(&self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
+        self.ask(key, |reply| Message::Write { key: key.into(), on, force, admin, reply })
+    }
+
+    /// Brings everything to disk before the computer sleeps.
+    pub fn fall_asleep(&self, at_most: Duration) {
+        let (tx, rx) = mpsc::channel();
+        for d in lock(&self.disks).values() {
+            let _ = d.sender.send(Message::Sleep(tx.clone()));
+        }
+        drop(tx);
+        let end = std::time::Instant::now() + at_most;
+        while rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).is_ok() {}
+    }
+
+    pub fn wake_up(&self) {
+        for d in lock(&self.disks).values() {
+            let _ = d.sender.send(Message::WakeUp);
+        }
+    }
+
+    /// Ejects everything.
+    pub fn stop(&self) {
+        *lock(&self.watch) = None;
+        let disks: Vec<Disk> = lock(&self.disks).drain().map(|(_, d)| d).collect();
+        for d in &disks {
+            let _ = d.sender.send(Message::Stop);
+        }
+        for d in disks {
+            let _ = d.thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_of_other_drives_come_last() {
+        let mask = |letters: &str| letters.chars().fold(0, |m, c| m | bit(c));
+        assert_eq!(choose(None, mask("C"), 0), Some('D'));
+        assert_eq!(choose(Some('K'), mask("C"), 0), Some('K'));
+        assert_eq!(choose(Some('K'), mask("CK"), 0), Some('D'));
+        // E belongs to a stick that is not plugged in.
+        assert_eq!(choose(None, mask("CD"), mask("CE")), Some('F'));
+        assert_eq!(choose(Some('E'), mask("C"), mask("CE")), Some('D'));
+        // Nothing else is left.
+        assert_eq!(choose(None, mask("CD"), mask("EFGHIJKLMNOPQRSTUVWXYZ")), Some('E'));
+        assert_eq!(choose(None, mask("DEFGHIJKLMNOPQRSTUVWXYZ"), 0), None);
+    }
+}
