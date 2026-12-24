@@ -2,6 +2,10 @@
 
 An open source alternative to MacDrive. Plug a Mac drive into your Windows PC and it appears in the Explorer like any other drive. Mac disk images and Time Machine backups on a NAS open as well.
 
+**[Download the setup](https://github.com/xXBenZeXx/hfs-drive/releases/latest)**
+
+![A Mac drive in the Explorer, and the menu of HFS Drive with the commands Open, Allow writing and Eject](docs/screenshot.png)
+
 ## What it can do
 
 | Drive or image | Read | Write | Start Windows programs |
@@ -20,7 +24,7 @@ Time Machine backups can be read, but not changed. Mac apps do not run on Window
 
 You need a 64-bit PC with Windows 11 or Windows 10 (version 1809 or later).
 
-Start `HFS-Drive-Setup`. If Windows shows "Windows protected your PC", click "More info" and then "Run anyway". This appears because the setup has no digital signature.
+Download `HFS-Drive-Setup` from the [releases page](https://github.com/xXBenZeXx/hfs-drive/releases/latest) and start it. If Windows shows "Windows protected your PC", click "More info" and then "Run anyway". This appears because the setup has no digital signature.
 
 ## Use
 
@@ -46,7 +50,7 @@ Anything else is in the [details](DETAILS.md).
 
 ## If something does not work
 
-Click the symbol, choose "About HFS Drive" and then "Save a report about an error". This makes a text file on the desktop that helps to find the cause. It contains no passwords and no names of your files or drives. Pass it on with a few words about what happened.
+Click the symbol, choose "About HFS Drive" and then "Save a report about an error". This makes a text file on the desktop that helps to find the cause. It contains no passwords and no names of your files or drives. Add it to a new [issue](https://github.com/xXBenZeXx/hfs-drive/issues/new) with a few words about what happened.
 
 ## No liability
 
