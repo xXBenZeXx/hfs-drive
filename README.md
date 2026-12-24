@@ -48,6 +48,10 @@ Anything else is in the [details](DETAILS.md).
 
 Click the symbol, choose "About HFS Drive" and then "Save a report about an error". This makes a text file on the desktop that helps to find the cause. It contains no passwords and no names of your files or drives. Pass it on with a few words about what happened.
 
+## No liability
+
+You use HFS Drive at your own risk. It comes without any warranty. As far as the law allows, the authors are not liable for lost or damaged files or any other damage. Keep a backup of everything that is important to you.
+
 ## Licence
 
 MIT, see [LICENSE.txt](LICENSE.txt). Licences of the libraries are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
