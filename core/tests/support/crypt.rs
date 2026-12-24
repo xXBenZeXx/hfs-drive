@@ -1,8 +1,8 @@
-//! Encrypts APFS volumes for tests and writes down their keys. The program itself can only do the
-//! opposite.
+//! Encrypts volumes for tests and writes down their keys. This is independent of the program, so
+//! that both have to understand the format in the same way.
 
 use super::Rng;
-use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use sha2::{Digest, Sha256};
 
@@ -11,17 +11,43 @@ pub type Id = [u8; 16];
 pub const FOR_CONTAINER: u32 = u32::from_be_bytes(*b"keys");
 pub const FOR_VOLUME: u32 = u32::from_be_bytes(*b"recs");
 
-/// Encrypts whole units of 512 bytes with AES-XTS. `first` is the number of the first one.
-pub fn encrypt(key: &[u8; 32], first: u64, data: &mut [u8]) {
-    let cipher = |k: &[u8]| Aes128::new_from_slice(k).unwrap();
-    let (contents, places) = (cipher(&key[..16]), cipher(&key[16..]));
-    for (no, unit) in (first..).zip(data.chunks_exact_mut(512)) {
+/// Encrypts whole units with AES-XTS. `first` is the number of the first one. If the length of a
+/// unit is not a multiple of 16, the last two pieces are encrypted in a special way.
+pub fn encrypt(key: &[u8; 32], first: u64, unit: usize, data: &mut [u8]) {
+    let contents = Aes128::new_from_slice(&key[..16]).unwrap();
+    let rest = unit % 16;
+    if rest != 0 {
+        // First without the short piece. Then it takes the place of the start of the last block.
+        assert_eq!((data.len(), first), (unit, 0), "only for whole files");
+        let (whole, short) = data.split_at_mut(unit - rest);
+        encrypt(key, first, whole.len(), whole);
+        let last = whole.len() - 16;
+        whole[last..][..rest].swap_with_slice(short);
+        // The place of this block is one further, so all others are only there to be counted.
+        let mut again = vec![0u8; whole.len() + 16];
+        again[whole.len()..].copy_from_slice(&whole[last..]);
+        encrypt(key, first, again.len(), &mut again);
+        whole[last..].copy_from_slice(&again[last + 16..]);
+        return;
+    }
+    xts(key, first, unit, data, |b| contents.encrypt_block(b));
+}
+
+/// The opposite of [`encrypt`].
+pub fn decrypt(key: &[u8; 32], first: u64, unit: usize, data: &mut [u8]) {
+    let contents = Aes128::new_from_slice(&key[..16]).unwrap();
+    xts(key, first, unit, data, |b| contents.decrypt_block(b));
+}
+
+fn xts(key: &[u8; 32], first: u64, unit: usize, data: &mut [u8], work: impl Fn(&mut aes::Block)) {
+    let places = Aes128::new_from_slice(&key[16..]).unwrap();
+    for (no, unit) in (first..).zip(data.chunks_exact_mut(unit)) {
         let mut mask = Array::from(u128::from(no).to_le_bytes());
         places.encrypt_block(&mut mask);
         let mut mask = u128::from_le_bytes(mask.into());
         for part in unit.chunks_exact_mut(16) {
             let mut block = Array::from((u128::from_le_bytes((&*part).try_into().unwrap()) ^ mask).to_le_bytes());
-            contents.encrypt_block(&mut block);
+            work(&mut block);
             part.copy_from_slice(&(u128::from_le_bytes(block.into()) ^ mask).to_le_bytes());
             mask = (mask << 1) ^ ((mask >> 127) * 0x87);
         }
@@ -103,6 +129,36 @@ impl Encryption {
             key[16..].copy_from_slice(&half[..16]);
         }
         key.try_into().unwrap()
+    }
+
+    /// The key of a volume that was encrypted before there was APFS.
+    pub fn key_for(&self, family: &Id) -> [u8; 32] {
+        let old = Encryption { passwords: Vec::new(), hint: String::new(), short: true, rounds: 0 };
+        old.key(family)
+    }
+
+    fn old_user_key() -> Vec<u8> {
+        Rng(99).bytes(16)
+    }
+
+    /// For every password: the key it opens, as CoreStorage writes it down, and the hint.
+    pub fn users(&self) -> Vec<(Vec<u8>, &str)> {
+        let user = |(i, p): (usize, &String)| {
+            let (salt, mut key) = ([i as u8 + 0x30; 16], [0u8; 16]);
+            pbkdf2::pbkdf2_hmac::<Sha256>(p.as_bytes(), &salt, self.rounds, &mut key);
+            let mut data = [&[3, 0, 0, 0, 16, 0, 0, 0][..], &salt, &[16, 0, 0, 0, 24, 0, 0, 0], &wrap(&key, &Self::old_user_key())].concat();
+            data.resize(284, 0);
+            data[168..172].copy_from_slice(&self.rounds.to_le_bytes());
+            (data, &self.hint[..])
+        };
+        self.passwords.iter().enumerate().map(user).collect()
+    }
+
+    /// The key of a volume, closed with the one of the users, as CoreStorage writes it down.
+    pub fn volume_key(&self, family: &Id) -> Vec<u8> {
+        let mut data = [&[2, 0, 0, 0, 24, 0, 0, 0][..], &wrap(&Self::old_user_key(), &self.key_for(family)[..16])].concat();
+        data.resize(256, 0);
+        data
     }
 
     /// Entry for the keybag of the container, and all entries for the one of the volume.

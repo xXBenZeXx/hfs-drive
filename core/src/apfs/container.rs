@@ -1,10 +1,11 @@
 //! The container: finds its newest complete state, and the volumes in it.
 
 use super::blocks::{Block, Blocks, HEADER, kind};
-use super::crypt::{Id, Key, Keybag};
+use super::keybag::Keybag;
 use super::tree::ObjectMap;
 use super::volume::Volume;
 use crate::bytes::*;
+use crate::crypt::{Id, Key};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ const BASEBAND: u16 = 0x80;
 const UPDATE: u16 = 0xC0;
 const XART: u16 = 0x100;
 const HARDWARE: u16 = 0x140;
+/// Backups of Time Machine.
+const BACKUP: u16 = 0x180;
 
 // How a volume is encrypted.
 const UNENCRYPTED: u64 = 0x1;
@@ -48,6 +51,12 @@ pub(super) fn date(nanoseconds: u64) -> u64 {
 pub struct Header(pub(super) Block);
 
 impl Header {
+    pub(super) fn new(b: Block) -> Result<Header> {
+        if &b[32..36] != VOLUME_MAGIC || b.kind() != kind::VOLUME {
+            return Err(Error::corrupt("a volume has no superblock"));
+        }
+        Ok(Header(b))
+    }
     pub fn label(&self) -> String {
         let raw = &self.0[704..960];
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -74,6 +83,9 @@ impl Header {
     pub fn is_internal(&self) -> bool {
         let role = le16(&self.0, 964);
         matches!(role, RECOVERY | VIRTUAL_MEMORY | PREBOOT | BASEBAND | UPDATE | XART | HARDWARE)
+    }
+    pub fn is_for_backups(&self) -> bool {
+        le16(&self.0, 964) == BACKUP
     }
     /// Date of formatting.
     pub fn created(&self) -> u64 {
@@ -142,7 +154,10 @@ impl Container {
 
     fn is_complete(&self) -> bool {
         self.volumes().into_iter().all(|(_, v)| {
-            matches!(v.and_then(|head| Volume::new(self, head, None)), Ok(_) | Err(Error::Encrypted))
+            v.is_ok_and(|head| {
+                let has_snapshots = Volume::has_list_of_snapshots(&self.blocks, &head);
+                has_snapshots && matches!(Volume::new(self, head, None), Ok(_) | Err(Error::Encrypted))
+            })
         })
     }
 
@@ -166,11 +181,7 @@ impl Container {
         if oid == 0 {
             return Err(Error::NotFound);
         }
-        let b = self.map.load(oid)?;
-        if &b[32..36] != VOLUME_MAGIC || b.kind() != kind::VOLUME {
-            return Err(Error::corrupt("a volume has no superblock"));
-        }
-        Ok(Header(b))
+        Header::new(self.map.load(oid)?)
     }
 
     fn keybag(&self) -> Result<Keybag> {

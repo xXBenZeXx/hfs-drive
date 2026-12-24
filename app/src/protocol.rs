@@ -131,8 +131,9 @@ words!(read_only: ReadOnly {
     ReadOnly::Protected => "protected",
     ReadOnly::WriteFailed => "write-failed",
     ReadOnly::Apfs => "apfs",
+    ReadOnly::Unconfirmed => "unconfirmed",
 });
-const READ_ONLY: [ReadOnly; 11] = [
+const READ_ONLY: [ReadOnly; 12] = [
     ReadOnly::Requested,
     ReadOnly::NotEjected,
     ReadOnly::JournalUnusable,
@@ -144,15 +145,15 @@ const READ_ONLY: [ReadOnly; 11] = [
     ReadOnly::Protected,
     ReadOnly::WriteFailed,
     ReadOnly::Apfs,
+    ReadOnly::Unconfirmed,
 ];
 
 words!(content: Content {
     Content::HfsStandard => "hfs",
-    Content::CoreStorage => "core-storage",
     Content::AppleRaid => "raid",
     _ => "other",
 });
-const CONTENT: [Content; 4] = [Content::HfsStandard, Content::CoreStorage, Content::AppleRaid, Content::Other];
+const CONTENT: [Content; 3] = [Content::HfsStandard, Content::AppleRaid, Content::Other];
 
 words!(problem: Problem {
     Problem::Damaged => "damaged",

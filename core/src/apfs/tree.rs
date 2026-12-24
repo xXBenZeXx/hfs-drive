@@ -4,8 +4,8 @@
 //! an object map. A map is a tree as well. For every object it knows where each version of it is.
 
 use super::blocks::{Block, Blocks, MEMORY, Recent, kind, lock};
-use super::crypt::Cipher;
 use crate::bytes::*;
+use crate::crypt::Cipher;
 use crate::error::{Error, Result};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -232,14 +232,15 @@ impl Records<'_> {
 }
 
 /// Finds objects by their number.
+#[derive(Clone)]
 pub struct ObjectMap {
     blocks: Arc<Blocks>,
-    tree: Tree,
+    tree: Arc<Tree>,
     /// Later versions are not wanted.
     xid: u64,
     /// For the nodes of an encrypted volume, and the ones that were decrypted lately.
     cipher: Option<Arc<Cipher>>,
-    decrypted: Mutex<Recent<Block>>,
+    decrypted: Arc<Mutex<Recent<Block>>>,
 }
 
 impl ObjectMap {
@@ -249,7 +250,13 @@ impl ObjectMap {
         if tree.sizes != (16, 16) || !tree.root.fixed {
             return Err(damaged("unknown kind of object map"));
         }
-        Ok(ObjectMap { blocks: blocks.clone(), tree, xid, cipher, decrypted: Mutex::new(Recent::new(MEMORY)) })
+        let decrypted = Arc::new(Mutex::new(Recent::new(MEMORY)));
+        Ok(ObjectMap { blocks: blocks.clone(), tree: Arc::new(tree), xid, cipher, decrypted })
+    }
+
+    /// The map as it was after an earlier change. Everything a snapshot needs is still in it.
+    pub(super) fn as_of(&self, xid: u64) -> ObjectMap {
+        ObjectMap { xid, ..self.clone() }
     }
 
     /// The newest version of an object.

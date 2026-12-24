@@ -10,9 +10,8 @@ use crate::protocol::{Entry, Notice, Password, Problem, Reply, Snapshot, State};
 use crate::settings::Settings;
 use crate::winfsp::Api;
 use hfsplus::Error;
-use hfsplus::any::FileSystem;
-use hfsplus::apfs::container::Container;
-use hfsplus::apfs::crypt::Key;
+use hfsplus::any::{Container, FileSystem};
+use hfsplus::crypt::Key;
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::partition::{self, Content, Partition};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -210,7 +209,7 @@ enum Message {
 /// A volume.
 struct Slot {
     part: Partition,
-    /// Which one it is in its partition. Only APFS can have several there.
+    /// Which one it is in its partition, if there can be several, see [`Container`].
     number: Option<usize>,
     entry: Entry,
     /// Name for the settings. Known once the volume was opened.
@@ -388,21 +387,20 @@ impl Worker {
     }
 
     fn container(&self, part: &Partition) -> Result<Container, Error> {
-        Container::open(Arc::new(SubDevice::new(self.source.open(false)?, part.offset, part.len)))
+        Container::open(self.source.open(false)?, part)
     }
 
     /// The volumes in a partition that are meant for the user, with their numbers and names.
     fn volumes(&self, part: &Partition) -> Vec<(Option<usize>, String)> {
-        let unnamed = |number| (number, self.info.name.clone());
-        if part.content != Content::Apfs {
-            return vec![unnamed(None)];
+        let unnamed = &self.info.name;
+        if !Container::is_in(part) {
+            return vec![(None, unnamed.clone())];
         }
         let Ok(container) = guarded(|| self.container(part)) else {
             // Opening any volume leads to the same error, and then the user hears about it.
-            return vec![unnamed(Some(0))];
+            return vec![(Some(0), unnamed.clone())];
         };
-        let volumes = container.volumes().into_iter().filter(|(_, v)| !v.as_ref().is_ok_and(|v| v.is_internal()));
-        volumes.map(|(n, v)| v.map_or_else(|_| unnamed(Some(n)), |v| (Some(n), v.label()))).collect()
+        container.volumes().into_iter().map(|(n, name)| (Some(n), name.unwrap_or_else(|| unnamed.clone()))).collect()
     }
 
     /// Something about the drive letters of the computer is different. Windows may take a moment
@@ -507,10 +505,9 @@ impl Worker {
             guarded(|| {
                 let dev = self.source.open(write)?;
                 let sector = dev.sector_size();
-                let part = Arc::new(SubDevice::new(dev, part.offset, part.len));
                 let fs = match number {
-                    None => FileSystem::open_volume(part, None, write),
-                    Some(n) => FileSystem::open_apfs(part, n, key.as_ref()),
+                    None => FileSystem::open_volume(Arc::new(SubDevice::new(dev, part.offset, part.len)), write),
+                    Some(n) => Container::open(dev, &part)?.open_volume(n, key.as_ref(), write),
                 };
                 Ok((fs?, sector))
             })
@@ -525,6 +522,9 @@ impl Worker {
             (fs, sector) = open(true).map_err(failed)?;
         }
         let s = &mut self.slots[i];
+        if let Some(w) = fs.warning() {
+            crate::log!("{}: {w}", s.entry.key);
+        }
         s.entry.label = String::from_utf16_lossy(&label);
         (s.entry.write, s.entry.locked) = (write, locked);
         s.id = Some(id.clone());

@@ -42,6 +42,8 @@ pub enum ReadOnly {
     WriteFailed,
     /// This program can only read APFS.
     Apfs,
+    /// On an encrypted volume, it is not certain enough where everything belongs.
+    Unconfirmed,
 }
 
 /// The journal as found on the volume.

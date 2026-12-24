@@ -19,12 +19,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use support::corestorage::{self, Plan};
 use support::crypt::Encryption;
 use support::*;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
 
-type Listener = Box<dyn Fn(Change) -> bool + Send + Sync>;
+type Listener = dyn Fn(Change) -> bool + Send + Sync;
 
 /// A disk that can do everything a real one can do to us.
 struct Fake {
@@ -35,7 +36,7 @@ struct Fake {
     /// Windows still needs another part of the disk.
     busy: AtomicBool,
     switched_off: AtomicBool,
-    listener: Mutex<Option<Listener>>,
+    listener: Mutex<Option<Arc<Listener>>>,
     /// Volumes for which Windows was asked to take back useless letters, for every time.
     useless_letters: Mutex<Vec<Vec<(u64, u64)>>>,
 }
@@ -60,7 +61,9 @@ impl Fake {
         self.media.lock().unwrap().clone().unwrap()
     }
     fn windows_asks(&self, c: Change) -> bool {
-        (self.listener.lock().unwrap().as_ref().expect("somebody listens"))(c)
+        // The disk has to be able to get another listener during the call.
+        let listener = self.listener.lock().unwrap().clone().expect("somebody listens");
+        listener(c)
     }
     /// Waits until nothing is lost if the disk is pulled out. The disk must not have partitions.
     fn wait_until_closed(&self) {
@@ -104,8 +107,8 @@ impl Source for Connection {
     fn is_write_protected(&self) -> bool {
         self.0.protected.load(Ordering::Relaxed)
     }
-    fn watch(&self, l: Listener) -> Option<Watch> {
-        *self.0.listener.lock().unwrap() = Some(l);
+    fn watch(&self, l: Box<Listener>) -> Option<Watch> {
+        *self.0.listener.lock().unwrap() = Some(l.into());
         None
     }
     fn eject(&self) -> io::Result<()> {
@@ -208,7 +211,7 @@ fn plugging_in_and_allowing_changes() {
     let mut broken = image("tiny");
     // The catalog is gone, but the header is still there.
     broken[8192..].fill(0xA5);
-    let parts: [(_, &[u8]); 5] = [(EFI, &[0; 65536]), (HFS, &a), (CORE_STORAGE, &[0; 65536]), (HFS, &b), (HFS, &broken)];
+    let parts: [(_, &[u8]); 5] = [(EFI, &[0; 65536]), (HFS, &a), (APPLE_RAID, &[0; 65536]), (HFS, &b), (HFS, &broken)];
     let disk = Fake::new(gpt(512, &parts));
     let pc = Computer::new();
     pc.plug_in(&disk);
@@ -216,7 +219,7 @@ fn plugging_in_and_allowing_changes() {
     let s = pc.wait("all volumes", |s| s.entries.len() == 4 && matches!(s.entries[3].state, State::Failed(_)));
     let states: Vec<State> = s.entries.iter().map(|e| e.state).collect();
     let untouched = State::Ready(Some(ReadOnly::Requested));
-    assert_eq!(states, [untouched, State::Unsupported(Content::CoreStorage), untouched, State::Failed(Problem::Damaged)]);
+    assert_eq!(states, [untouched, State::Unsupported(Content::AppleRaid), untouched, State::Failed(Problem::Damaged)]);
     let first = &s.entries[0];
     assert_eq!((first.label.as_str(), first.size, first.external, first.write), ("Test Mac", 64 << 20, true, false));
     assert_ne!(first.letter, s.entries[2].letter);
@@ -388,6 +391,67 @@ fn an_encrypted_volume() {
     assert_eq!(pc.drives(1)[0].state, State::Encrypted);
     pc.manager.stop();
     assert!(disk.medium().snapshot() == gpt(512, &[(APFS, &container.disk)]), "nothing may be written");
+}
+
+/// The way Macs did it before there was APFS. Such a volume can also be changed.
+#[test]
+fn an_encrypted_hfs_volume() {
+    let encrypted = |contents: &[u8]| {
+        let mut e = Encryption::with(&["richtig", "auch richtig"]);
+        e.hint = "wie immer".into();
+        Plan::new(contents, Some(e)).build()
+    };
+    let with = |d: &corestorage::Partition| gpt(512, &[(EFI, &[0; 65536]), (CORE_STORAGE, &d.bytes())]);
+    let drive = encrypted(&image("small512"));
+    let disk = Fake::new(with(&drive));
+    let now = || {
+        let data = disk.medium().snapshot();
+        let p = scan(&*MemDevice::new(data.clone())).unwrap().remove(1);
+        data[p.offset as usize..][..p.len as usize].to_vec()
+    };
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let is_locked = |s: &Snapshot| s.entries.len() == 1 && s.entries[0].state == State::Encrypted;
+    let e = pc.wait("the volume", is_locked).entries.remove(0);
+    assert_eq!((e.label.as_str(), e.letter, e.hint.as_str()), ("Alt & <sicher>", None, "wie immer"));
+    assert_eq!(pc.manager.unlock(&e.key, password("falsch")), Reply::WrongPassword);
+    assert_eq!(pc.manager.unlock(&e.key, password("auch richtig")), Reply::Done);
+    let open = pc.drives(1).remove(0);
+    assert_eq!((open.label.as_str(), open.state), ("Tiny Blocks", State::Ready(Some(ReadOnly::Requested))));
+    let file = root(&open).join("Neu.txt");
+    assert_eq!(code(fs::write(&file, b"x")), WRITE_PROTECT);
+
+    // Allowing changes does not need the password again.
+    assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+    pc.wait("writing", |s| s.entries[0].state == State::Ready(None));
+    fs::write(&file, vec![7; 100_000]).unwrap();
+
+    // Used on a Mac while the computer was asleep.
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    let (dev, mac) = mount(drive.open(&now()), true);
+    assert_eq!(mac.get("\\Neu.txt"), vec![7; 100_000]);
+    mac.put("\\vom Mac", b"neu");
+    mac.unmount().unwrap();
+    disk.medium().replace(with(&encrypted(&dev.snapshot())));
+    pc.manager.wake_up();
+    let new = file.with_file_name("vom Mac");
+    pc.wait("the new file", |_| new.exists());
+    fs::write(&new, b"von Windows").unwrap();
+
+    // Next time, the password is needed again, but the permission to write is still there.
+    assert_eq!(pc.manager.eject(&e.key, false), Reply::Done);
+    pc.pull_out(&disk);
+    pc.wait("empty list", |s| s.entries.is_empty());
+    disk.medium().broken.store(false, Ordering::Relaxed);
+    pc.plug_in(&disk);
+    let key = pc.wait("the volume", is_locked).entries.remove(0).key;
+    assert_eq!(pc.manager.unlock(&key, password("richtig")), Reply::Done);
+    let again = pc.drives(1).remove(0);
+    assert_eq!((again.letter, again.state), (open.letter, State::Ready(None)));
+    assert_eq!(fs::read(&new).unwrap(), b"von Windows");
+    pc.manager.stop();
+    assert!(drive.is_untouched(&now()), "only the contents may change");
+    fsck("ejected", drive.open(&now()));
 }
 
 /// The startup disk of a Mac can have two volumes with the same passwords.

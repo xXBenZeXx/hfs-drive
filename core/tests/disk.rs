@@ -55,7 +55,7 @@ fn all_kinds_of_partition_tables() {
         let expected = [
             (1, Content::Other),
             (2, Content::HfsPlus),
-            (3, Content::Other),
+            (3, Content::Boot),
             (4, Content::Apfs),
             (5, Content::CoreStorage),
             (6, Content::HfsPlus),

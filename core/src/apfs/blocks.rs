@@ -1,10 +1,11 @@
 //! Blocks with metadata. Most of them carry a checksum, which is verified on first use.
 
-use super::crypt::{Cipher, UNIT};
 use crate::bytes::*;
+use crate::crypt::{Cipher, UNIT};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -52,19 +53,19 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Remembers what was used lately. As soon as the younger half is full, the older one is dropped.
-pub(super) struct Recent<V> {
-    young: HashMap<u64, (V, usize)>,
-    old: HashMap<u64, (V, usize)>,
+pub(super) struct Recent<V, K = u64> {
+    young: HashMap<K, (V, usize)>,
+    old: HashMap<K, (V, usize)>,
     /// Weight of the younger half, and what it may weigh.
     weight: usize,
     limit: usize,
 }
 
-impl<V: Clone> Recent<V> {
+impl<V: Clone, K: Copy + Eq + Hash> Recent<V, K> {
     pub fn new(limit: usize) -> Self {
         Recent { young: HashMap::new(), old: HashMap::new(), weight: 0, limit }
     }
-    pub fn get(&mut self, key: u64) -> Option<V> {
+    pub fn get(&mut self, key: K) -> Option<V> {
         if let Some((v, _)) = self.young.get(&key) {
             return Some(v.clone());
         }
@@ -72,7 +73,7 @@ impl<V: Clone> Recent<V> {
         self.put(key, v.clone(), weight);
         Some(v)
     }
-    pub fn put(&mut self, key: u64, value: V, weight: usize) {
+    pub fn put(&mut self, key: K, value: V, weight: usize) {
         if self.weight + weight > self.limit {
             self.old = std::mem::take(&mut self.young);
             self.weight = 0;

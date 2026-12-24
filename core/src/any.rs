@@ -1,12 +1,80 @@
 //! One face for both formats, so that a drive does not have to care which one it shows.
 
-use crate::apfs::crypt::Key;
+use crate::apfs::container::Container as ApfsContainer;
 use crate::apfs::files as apfs;
-use crate::device::BlockDevice;
+use crate::corestorage::CoreStorage;
+use crate::crypt::Key;
+use crate::device::{BlockDevice, SubDevice};
 use crate::error::{Error, Result};
 use crate::fs::{self, Basics, Entry, Info, VolumeInfo};
+use crate::partition::{self, Content, Partition};
 use crate::volume::{ReadOnly, Volume};
 use std::sync::Arc;
+
+/// A partition that can hold several volumes, and encrypted ones.
+pub enum Container {
+    Apfs(ApfsContainer, Arc<dyn BlockDevice>),
+    CoreStorage(CoreStorage),
+}
+
+impl Container {
+    /// Whether a partition is one. Otherwise it is a single volume.
+    pub fn is_in(part: &Partition) -> bool {
+        matches!(part.content, Content::Apfs | Content::CoreStorage)
+    }
+
+    pub fn open(disk: Arc<dyn BlockDevice>, part: &Partition) -> Result<Container> {
+        let inside = |p: &Partition| -> Arc<dyn BlockDevice> { Arc::new(SubDevice::new(disk.clone(), p.offset, p.len)) };
+        if part.content != Content::CoreStorage {
+            return Ok(Container::Apfs(ApfsContainer::open(inside(part))?, inside(part)));
+        }
+        let boot = partition::scan(&*disk)?.iter().filter(|p| p.content == Content::Boot).map(inside).collect();
+        Ok(Container::CoreStorage(CoreStorage::open(inside(part), boot)?))
+    }
+
+    /// The volumes that are meant for the user, with their numbers. Those that are too damaged
+    /// have no name.
+    pub fn volumes(&self) -> Vec<(usize, Option<String>)> {
+        match self {
+            Container::Apfs(c, _) => {
+                let all = c.volumes().into_iter().map(|(n, v)| (n, v.ok()));
+                all.filter(|(_, v)| !v.as_ref().is_some_and(|v| v.is_internal())).map(|(n, v)| (n, v.map(|v| v.label()))).collect()
+            }
+            Container::CoreStorage(c) => (0..c.count()).map(|n| (n, c.name(n).ok())).collect(),
+        }
+    }
+
+    /// Finds the key of an encrypted volume with a password or a recovery key.
+    pub fn unlock(&self, number: usize, password: &str) -> Result<Key> {
+        match self {
+            Container::Apfs(c, _) => c.unlock(number, password),
+            Container::CoreStorage(c) => c.unlock(number, password),
+        }
+    }
+
+    /// What the owner of a volume has written down to remember the password. Often empty.
+    pub fn password_hint(&self, number: usize) -> String {
+        match self {
+            Container::Apfs(c, _) => c.password_hint(number),
+            Container::CoreStorage(c) => c.password_hint(number),
+        }
+    }
+
+    /// Opens a volume. Without the key, this leads to [`Error::Encrypted`] if it needs one.
+    pub fn open_volume(&self, number: usize, key: Option<&Key>, write: bool) -> Result<FileSystem> {
+        match self {
+            Container::Apfs(_, dev) => FileSystem::open_apfs(dev.clone(), number, key),
+            Container::CoreStorage(c) => {
+                let (contents, refused) = c.contents(number, key)?;
+                let mut volume = Volume::open(contents, write && refused.is_none())?;
+                if write && refused.is_some() {
+                    volume.read_only = refused;
+                }
+                Ok(FileSystem::Hfs(fs::FileSystem::new(volume)))
+            }
+        }
+    }
+}
 
 pub enum FileSystem {
     Hfs(fs::FileSystem),
@@ -55,17 +123,12 @@ impl Handle {
 }
 
 impl FileSystem {
-    /// Opens the volume in a partition. APFS can have several, so `number` tells which one, see
-    /// [`Container::volumes`](crate::apfs::container::Container::volumes). It is `None` for HFS+.
-    pub fn open_volume(dev: Arc<dyn BlockDevice>, number: Option<usize>, write: bool) -> Result<FileSystem> {
-        match number {
-            None => Ok(FileSystem::Hfs(fs::FileSystem::new(Volume::open(dev, write)?))),
-            Some(n) => FileSystem::open_apfs(dev, n, None),
-        }
+    /// Opens a partition that is an HFS+ volume.
+    pub fn open_volume(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem> {
+        Ok(FileSystem::Hfs(fs::FileSystem::new(Volume::open(dev, write)?)))
     }
 
-    /// Opens an APFS volume, with the key if it is encrypted, see
-    /// [`Container::unlock`](crate::apfs::container::Container::unlock).
+    /// Opens an APFS volume, with the key if it is encrypted, see [`Container::unlock`].
     pub fn open_apfs(dev: Arc<dyn BlockDevice>, number: usize, key: Option<&Key>) -> Result<FileSystem> {
         Ok(FileSystem::Apfs(apfs::FileSystem::open_volume(dev.clone(), number, key)?, dev))
     }
@@ -122,6 +185,14 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.created(),
             FileSystem::Apfs(fs, _) => fs.created(),
+        }
+    }
+
+    /// Something that could not be read when the volume was opened, but does not prevent using it.
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            FileSystem::Hfs(_) => None,
+            FileSystem::Apfs(fs, _) => fs.warning(),
         }
     }
 

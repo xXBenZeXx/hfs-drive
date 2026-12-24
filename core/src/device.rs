@@ -17,7 +17,7 @@ pub trait BlockDevice: Send + Sync {
     fn flush(&self) -> io::Result<()>;
 }
 
-fn check_range(offset: u64, len: usize, size: u64) -> io::Result<()> {
+pub(crate) fn check_range(offset: u64, len: usize, size: u64) -> io::Result<()> {
     match offset.checked_add(len as u64) {
         Some(end) if end <= size => Ok(()),
         _ => Err(io::Error::new(

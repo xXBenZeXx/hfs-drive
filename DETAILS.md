@@ -1,0 +1,53 @@
+# More details
+
+The basics are in the [README](README.md).
+
+## If something goes wrong
+
+The log file is `C:\Program Files\HFS Drive\log.txt`. The page "About HFS Drive" has a link to it.
+
+You can also open HFS Drive in the start menu. The symbol next to the clock shows why a drive can only be read.
+
+HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it builds on, stays because other programs may use it. It can be removed in the same place.
+
+## Drives
+
+- HFS+ and APFS work with and without case-sensitive names, HFS+ also with and without journal.
+- If an APFS drive has several volumes, each one gets its own drive letter. Volumes that only macOS itself needs are not shown.
+- "Allow writing" is remembered for the drive. Only administrators can choose it for built-in disks, and only they can change the name of a drive.
+- An encrypted drive also opens with its recovery key. Startup disks from before APFS that were encrypted with FileVault work as well.
+- The password of an encrypted drive is needed again after the drive was ejected or unplugged.
+- If a Mac has not finished encrypting or decrypting a drive, only the Mac can open it until that is done.
+- On APFS, every Time Machine backup is a folder with the date and time of the backup as its name. Other snapshots are not shown, for example the hourly ones that a Mac keeps on its own disk.
+
+## Files
+
+- Characters that Windows does not allow in names appear as similar wide characters, such as ？ for ?. The names on the drive stay the same.
+- Some old Mac files, such as fonts and clippings, keep their contents in a second part called the resource fork. This part is not copied.
+- Owners and permissions from the Mac have no effect.
+- Links to folders appear as small text files with the target in them.
+- Files that macOS has compressed can be read normally. The only exception is the LZBITMAP method.
+
+## Command line
+
+`hfsdrive.exe` is in `C:\Program Files\HFS Drive`.
+
+```
+hfsdrive list                shows all Mac drives
+hfsdrive eject E:            ejects a drive
+hfsdrive write E: on         allows writing (or: off)
+hfsdrive unlock NAME         asks for the password of an encrypted drive
+hfsdrive mount IMAGE E:      opens a disk image for reading until it is ejected
+```
+
+## Building
+
+Needed: Rust with the target `x86_64-pc-windows-gnu`, and Inno Setup 6.
+
+```
+powershell -File installer\build.ps1
+```
+
+`core` contains the file systems and does not depend on Windows. `app` contains the service, the symbol next to the clock and the command line.
+
+`cargo test` runs all tests. The tests in `app` need WinFsp. If `fsck.hfsplus` is installed in WSL (package `hfsprogs`), Apple's own checker examines the volumes after the tests have changed them. Set `HFS_REQUIRE_FSCK=1` to make sure that this happens.

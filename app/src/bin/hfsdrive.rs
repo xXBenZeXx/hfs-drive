@@ -6,11 +6,9 @@ use hfsdrive::protocol::{Entry, PIPE, Password, Reply, Request};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
 use hfsdrive::{log, pipe, service, t, text};
-use hfsplus::any::FileSystem;
-use hfsplus::apfs::container::{Container, Header};
-use hfsplus::apfs::crypt::Key;
+use hfsplus::any::{Container, FileSystem};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
-use hfsplus::partition::{self, Content};
+use hfsplus::partition;
 use std::path::Path;
 use std::ptr::null;
 use std::sync::Arc;
@@ -50,13 +48,6 @@ fn event_name(letter: char) -> Vec<u16> {
     wide(format!("Local\\HfsDrive-{letter}"))
 }
 
-/// The first volume of an APFS container that is meant for the user.
-fn first_volume(part: Arc<dyn BlockDevice>) -> Result<Option<usize>, Failure> {
-    let volumes = Container::open(part)?.volumes();
-    let for_user = |v: &(usize, hfsplus::Result<_>)| v.1.as_ref().is_ok_and(|h: &Header| !h.is_internal());
-    Ok(volumes.iter().find(|v| for_user(v)).map(|v| v.0))
-}
-
 /// Reads a password without showing it. It can also come from another program.
 fn read_password() -> Result<Password, Failure> {
     let mut line = String::with_capacity(1024);
@@ -78,42 +69,37 @@ fn read_password() -> Result<Password, Failure> {
     Ok(Password::new(line))
 }
 
-/// The key of an APFS volume in a disk image, if it needs one.
-fn key(part: Arc<dyn BlockDevice>, number: usize) -> Result<Option<Key>, Failure> {
-    let container = Container::open(part)?;
-    if !container.volume(number)?.is_encrypted() {
-        return Ok(None);
-    }
-    container.unlock(number, read_password()?.text()).map(Some).map_err(|e| match e {
-        hfsplus::Error::WrongPassword => wrong_password().into(),
-        e => e.into(),
-    })
-}
-
 fn wrong_password() -> String {
     t!("The password is wrong.", "Das Passwort ist falsch.")
+}
+
+/// Opens the first volume in a disk image that is meant for the user.
+fn open_image(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem, Failure> {
+    let nothing = || t!("There is no Mac volume in this file.", "In dieser Datei ist kein Mac-Volume.");
+    let parts = partition::scan(&*dev)?;
+    let part = parts.iter().find(|p| p.content.is_readable()).ok_or_else(nothing)?;
+    if !Container::is_in(part) {
+        return Ok(FileSystem::open_volume(Arc::new(SubDevice::new(dev, part.offset, part.len)), write)?);
+    }
+    let container = Container::open(dev, part)?;
+    let (number, _) = container.volumes().into_iter().find(|v| v.1.is_some()).ok_or_else(nothing)?;
+    let key = match container.open_volume(number, None, write) {
+        Err(hfsplus::Error::Encrypted) => container.unlock(number, read_password()?.text()),
+        done => return Ok(done?),
+    };
+    let key = key.map_err(|e| match e {
+        hfsplus::Error::WrongPassword => wrong_password().into(),
+        e => Failure::from(e),
+    })?;
+    Ok(container.open_volume(number, Some(&key), write)?)
 }
 
 /// Opens a disk image without the background service.
 fn mount(image: &str, letter: char, write: bool) -> Result<(), Failure> {
     log::catch_crashes();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(Path::new(image), write)?);
-    let parts = partition::scan(&*dev)?;
-    let nothing = || t!("There is no Mac volume in this file.", "In dieser Datei ist kein Mac-Volume.");
-    let Some(part) = parts.iter().find(|p| p.content.is_readable()) else {
-        return Err(nothing().into());
-    };
     let sector = dev.sector_size();
-    let inside = Arc::new(SubDevice::new(dev, part.offset, part.len));
-    let number = match part.content {
-        Content::Apfs => Some(first_volume(inside.clone())?.ok_or_else(nothing)?),
-        _ => None,
-    };
-    let fs = match number {
-        None => FileSystem::open_volume(inside, None, write)?,
-        Some(n) => FileSystem::open_apfs(inside.clone(), n, key(inside, n)?.as_ref())?,
-    };
-    let drive = Drive::mount(fs, letter, sector, false)?;
+    let drive = Drive::mount(open_image(dev, write)?, letter, sector, false)?;
     let state = match drive.read_only() {
         None => t!("reading and writing", "Lesen und Schreiben"),
         Some(_) => t!("reading only", "nur Lesen"),

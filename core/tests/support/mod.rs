@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod apfs;
+pub mod corestorage;
 pub mod crypt;
 
 use hfsplus::device::BlockDevice;
@@ -211,6 +212,7 @@ pub const EFI: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 pub const HFS: &str = "48465300-0000-11AA-AA11-00306543ECAC";
 pub const APFS: &str = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 pub const CORE_STORAGE: &str = "53746F72-6167-11AA-AA11-00306543ECAC";
+pub const APPLE_RAID: &str = "52414944-0000-11AA-AA11-00306543ECAC";
 pub const APPLE_BOOT: &str = "426F6F74-0000-11AA-AA11-00306543ECAC";
 pub const WINDOWS_DATA: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 

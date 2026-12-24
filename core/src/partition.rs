@@ -1,6 +1,7 @@
 //! Finds the volumes on a disk, whatever kind of partition table it uses.
 
 use crate::bytes::*;
+use crate::corestorage;
 use crate::device::BlockDevice;
 use crate::format::{SIG_HFS_PLUS, SIG_HFS_STANDARD, SIG_HFSX, VOLUME_HEADER_OFFSET};
 use std::io;
@@ -23,19 +24,21 @@ pub enum Content {
     /// The predecessor, used until 1998.
     HfsStandard,
     Apfs,
-    /// Container for FileVault encryption and Fusion Drives.
+    /// Layer below encrypted HFS+ volumes and Fusion Drives.
     CoreStorage,
+    /// Helper for starting a Mac or repairing it. macOS does not show it either.
+    Boot,
     AppleRaid,
     Other,
 }
 
 impl Content {
     pub fn is_readable(self) -> bool {
-        matches!(self, Content::HfsPlus | Content::HfsPlusWrapped | Content::Apfs)
+        matches!(self, Content::HfsPlus | Content::HfsPlusWrapped | Content::Apfs | Content::CoreStorage)
     }
     /// Made by a Mac, so the user should hear about it even if it can't be opened.
     pub fn is_mac(self) -> bool {
-        self != Content::Other
+        !matches!(self, Content::Boot | Content::Other)
     }
 }
 
@@ -58,7 +61,6 @@ const GPT_APFS: [u8; 16] = [0xEF, 0x57, 0x34, 0x7C, 0, 0, 0xAA, 0x11, 0xAA, 0x11
 const GPT_CORE_STORAGE: [u8; 16] =
     [0x72, 0x6F, 0x74, 0x53, 0x67, 0x61, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC];
 const GPT_RAID: [u8; 16] = [0x44, 0x49, 0x41, 0x52, 0, 0, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC];
-/// Helper partitions for starting a Mac or repairing it. macOS does not show them either.
 const GPT_BOOT: [u8; 16] = [0x74, 0x6F, 0x6F, 0x42, 0, 0, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC];
 const MBR_HFS: u8 = 0xAF;
 
@@ -78,6 +80,9 @@ fn probe(dev: &dyn BlockDevice, offset: u64) -> Option<Content> {
         _ => {}
     }
     dev.read_at(offset, &mut b).ok()?;
+    if corestorage::is_header(&b) {
+        return Some(Content::CoreStorage);
+    }
     (&b[32..36] == b"NXSB").then_some(Content::Apfs)
 }
 
@@ -116,7 +121,7 @@ fn read_gpt(dev: &dyn BlockDevice, sector: u64) -> io::Result<Option<Vec<Partiti
         let content = match kind {
             k if k == GPT_CORE_STORAGE => Content::CoreStorage,
             k if k == GPT_RAID => Content::AppleRaid,
-            k if k == GPT_BOOT => Content::Other,
+            k if k == GPT_BOOT => Content::Boot,
             k => match probe(dev, offset) {
                 Some(c) => c,
                 None if k == GPT_HFS => Content::HfsPlus,

@@ -159,11 +159,10 @@ pub fn make_unique<T>(
     key: impl Fn(&[u16]) -> Vec<u16>,
 ) {
     let mut taken: HashMap<Vec<u16>, usize> = HashMap::with_capacity(list.len());
+    // Before any name changes.
+    let is_exact: Vec<bool> = list.iter().map(|(item, shown)| exact(item, shown)).collect();
     for turn in [true, false] {
-        for (item, shown) in list.iter_mut() {
-            if exact(item, shown) != turn {
-                continue;
-            }
+        for ((_, shown), _) in list.iter_mut().zip(&is_exact).filter(|(_, e)| **e == turn) {
             let mut k = key(shown);
             let mut n = *taken.get(&k).unwrap_or(&0) + 1;
             taken.insert(k.clone(), n);

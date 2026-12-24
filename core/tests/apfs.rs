@@ -17,7 +17,7 @@ use support::crypt::{self, Encryption};
 use support::*;
 
 fn open(disk: Vec<u8>, number: usize) -> hfsplus::Result<FileSystem> {
-    FileSystem::open_volume(MemDevice::new(disk), Some(number), false)
+    FileSystem::open_apfs(MemDevice::new(disk), number, None)
 }
 
 fn open_with(disk: &[u8], number: usize, password: &str) -> hfsplus::Result<FileSystem> {
@@ -314,7 +314,8 @@ fn containers_with_several_volumes() {
 fn the_newest_complete_state_counts() {
     let mut c = apfs::Container::new(3000);
     c.volumes.push(Volume::new("Alt"));
-    c.volumes[0].snapshots = true;
+    // From now on, old versions of all objects are kept.
+    c.snapshot(0, "Alt", 0);
     // More states than there are places for superblocks.
     for i in 1..=6 {
         c.volumes[0].file(&format!("/{i}"), b"");
@@ -348,7 +349,8 @@ fn the_newest_complete_state_counts() {
     for no in start..c.next {
         let at = no as usize * BLOCK;
         let block = &c.disk[at..at + BLOCK];
-        if block[..8] != checksum(block).to_le_bytes() {
+        // This program does not need the list of snapshots that belongs to the map.
+        if block[..8] != checksum(block).to_le_bytes() || block[28] == 0x13 {
             continue;
         }
         let mut disk = c.disk.clone();
@@ -356,11 +358,11 @@ fn the_newest_complete_state_counts() {
         assert_eq!(label(&disk), "Stand 6", "block {no}");
         older += 1;
     }
-    assert_eq!(older, 6, "root of the files, map and its tree, volume, map of the container and its tree");
+    assert_eq!(older, 7, "root of the files, map and its tree, snapshots, volume, map of the container and its tree");
 
     // Formatted, used on a Mac, and the same as before.
     let dev = MemDevice::new(before.clone());
-    let fs = FileSystem::open_volume(dev.clone(), Some(0), false).unwrap();
+    let fs = FileSystem::open_apfs(dev.clone(), 0, None).unwrap();
     assert!(fs.is_still_there().unwrap() && fs.wake_up().unwrap());
     dev.replace(c.disk.clone());
     assert!(!fs.is_still_there().unwrap() && !fs.wake_up().unwrap());
@@ -413,7 +415,7 @@ fn bad_spots_only_affect_what_is_there() {
     }).map(|n| n as u64).collect();
     assert!(leaves.len() > 10);
     let dev = Arc::new(Scratched { dev: MemDevice::new(disk), block: leaves[leaves.len() / 2], failures: AtomicUsize::new(0) });
-    let fs = FileSystem::open_volume(dev.clone(), Some(0), false).unwrap();
+    let fs = FileSystem::open_apfs(dev.clone(), 0, None).unwrap();
     let whole = |i: &usize| read_if(&fs, &format!("\\a\\{i}")).is_some_and(|d| d == format!("{i}").as_bytes());
     let readable = (0..400).filter(whole).count();
     assert!((300..400).contains(&readable), "{readable}");
@@ -548,7 +550,7 @@ fn a_power_failure_with_an_encrypted_volume() {
             older += 1;
         }
     }
-    assert_eq!(older, 5, "map and its tree, volume, map of the container and its tree");
+    assert_eq!(older, 6, "map and its tree, snapshots, volume, map of the container and its tree");
     has(&open_with(&c.disk, 0, "a").unwrap(), "\\b", b"b");
 }
 
@@ -633,12 +635,150 @@ fn encrypted_volumes_that_cannot_be_opened() {
     assert!(start.elapsed() < Duration::from_secs(2));
 }
 
+fn check_time_machine(fs: &FileSystem) {
+    assert_eq!(fs.warning(), None);
+    let latest = format!("{}.previous", DATES[2]);
+    assert_eq!(names(fs, "\\"), [DATES[0], DATES[1], DATES[2], &latest, "backup_manifest.plist"]);
+    let mut numbers = Vec::new();
+    for (i, date) in DATES.into_iter().enumerate() {
+        assert_eq!(names(fs, &format!("\\{date}")), ["Macintosh HD - Data"]);
+        let data = format!("\\{date}\\Macintosh HD - Data");
+        assert_eq!(names(fs, &data), ["Brief.txt", "Verweis", "immer.txt", &format!("nur {i}.txt")]);
+        has(fs, &format!("{data}\\Brief.txt"), format!("Fassung {i}").repeat(2000).as_bytes());
+        has(fs, &format!("{data}\\Verweis"), format!("Fassung {i}").repeat(2000).as_bytes());
+        has(fs, &format!("{data}\\immer.txt"), b"immer");
+        has(fs, &format!("{data}\\nur {i}.txt"), date.as_bytes());
+        numbers.push(info(fs, &format!("{data}\\Brief.txt")).id);
+
+        // The folder has the date of the backup, and says the same in the list and on its own.
+        let folder = info(fs, &format!("\\{date}"));
+        let day = 116_444_736_000_000_000 + (19_873 + i as u64) * DAY / 100;
+        assert_eq!((folder.created, folder.modified, folder.folder, folder.hidden), (day, day, true, false));
+        let (top, _) = fs.open(&w("\\")).unwrap();
+        assert_eq!(fs.entry(&top, &w(date)).unwrap().info, folder);
+        // The way back up.
+        let (h, _) = fs.open(&w(&data)).unwrap();
+        assert_eq!(fs.parent_info(&h).unwrap(), folder);
+        let (h, _) = fs.open(&w(&format!("\\{date}"))).unwrap();
+        assert_eq!((s(h.path()).as_str(), fs.parent_info(&h).unwrap().id), (format!("\\{date}").as_str(), 2));
+        numbers.push(folder.id);
+    }
+    // Nobody needs to see the latest one twice.
+    assert!(info(fs, &format!("\\{latest}")).hidden);
+    let data = format!("\\{latest}\\Macintosh HD - Data");
+    assert_eq!(names(fs, &data), ["Brief.txt", "Verweis", "immer.txt"]);
+    has(fs, &format!("{data}\\Brief.txt"), "Fassung 2".repeat(2000).as_bytes());
+    numbers.push(info(fs, &format!("{data}\\Brief.txt")).id);
+    // To Windows, files with the same number would be the same file.
+    numbers.sort();
+    numbers.dedup();
+    assert_eq!(numbers.len(), 7);
+    assert!(matches!(fs.lookup(&w("\\2024-05-29-120000")), Err(Error::NotFound)));
+    assert!(matches!(fs.delete(&w(&format!("\\{}", DATES[0]))), Err(Error::ReadOnly)));
+}
+
+#[test]
+fn older_backups_of_time_machine() {
+    check_time_machine(&open(time_machine(None).disk, 0).unwrap());
+    let encrypted = time_machine(Some(Encryption::with(&["a"]))).disk;
+    assert!(matches!(open(encrypted.clone(), 0), Err(Error::Encrypted)));
+    check_time_machine(&open_with(&encrypted, 0, "a").unwrap());
+}
+
+#[test]
+fn snapshots_that_are_no_backups() {
+    let mut v = Volume::new("Daten");
+    v.file("/a", b"a");
+    let mut c = apfs::Container::with(3000, vec![v]);
+    // Made every hour on the disk of a Mac itself, and for updates of macOS.
+    c.snapshot(0, "com.apple.TimeMachine.2024-06-01-120000.local", DAY);
+    c.snapshot(0, "com.apple.os.update-0123", DAY);
+    assert_eq!(names(&open(c.disk.clone(), 0).unwrap(), "\\"), ["a"]);
+
+    // On a drive for backups, everything is shown, also if it looks different than expected.
+    c.volumes[0].role = BACKUP;
+    c.volumes[0].file("/b", b"b");
+    c.snapshot(0, "Name: ohne Datum", DAY);
+    c.volumes[0].remove("/a");
+    c.volumes[0].folder("/x.backup");
+    c.volumes[0].folder("/y.backup");
+    c.snapshot(0, "com.apple.TimeMachine.zwei.backup", DAY);
+    c.volumes[0].file("/zwei", b"steht im Weg");
+    c.commit();
+    let fs = open(c.disk.clone(), 0).unwrap();
+    let list = names(&fs, "\\");
+    let numbered = "zwei⁽2⁾";
+    assert_eq!(list, [
+        "Name／ ohne Datum", "b", "com.apple.TimeMachine.2024-06-01-120000.local", "com.apple.os.update-0123", "x.backup", "y.backup",
+        "zwei", numbered,
+    ]);
+    assert_eq!(names(&fs, "\\Name／ ohne Datum"), ["a", "b"]);
+    has(&fs, "\\Name／ ohne Datum\\a", b"a");
+    // Both things with the same name can be reached.
+    has(&fs, "\\zwei", b"steht im Weg");
+    assert_eq!(names(&fs, &format!("\\{numbered}")), ["b", "x.backup", "y.backup"]);
+
+    // The contents of a snapshot can be gone, or it is just being deleted.
+    c.volumes[0].snapshots[0].flags = 1;
+    c.volumes[0].snapshots[1].flags = 2;
+    c.commit();
+    assert_eq!(names(&open(c.disk.clone(), 0).unwrap(), "\\").len(), 6);
+}
+
+#[test]
+fn hundreds_of_backups() {
+    let mut v = Volume::new("Viele");
+    v.role = BACKUP;
+    v.file("/Stand", b"");
+    let mut c = apfs::Container::with(9000, vec![v]);
+    for i in 0..300 {
+        c.volumes[0].item_at("/Stand").parts = vec![Part::Data(format!("Stand {i}").into_bytes())];
+        c.snapshot(0, &format!("com.apple.TimeMachine.{i:03}.backup"), i * DAY);
+    }
+    let fs = open(c.disk, 0).unwrap();
+    assert_eq!(names(&fs, "\\").len(), 301);
+    for i in (0..300).chain([5, 299, 0]) {
+        has(&fs, &format!("\\{i:03}\\Stand"), format!("Stand {i}").as_bytes());
+    }
+}
+
+#[test]
+fn damaged_snapshots_do_not_hide_the_rest() {
+    let good = time_machine(None).disk;
+    let all = |kind: [u8; 8]| -> Vec<usize> {
+        (0..good.len() / BLOCK).filter(|n| good[n * BLOCK..][24..32] == kind).collect()
+    };
+    let copies = all([0xD, 0, 0, 0x40, 0, 0, 0, 0]);
+    let lists = all([2, 0, 0, 0x40, 0x10, 0, 0, 0]);
+    let mut disk = good.clone();
+    disk[lists.last().unwrap() * BLOCK + 60] ^= 1;
+    // The state before is complete, and has the same snapshots.
+    let fs = open(disk.clone(), 0).unwrap();
+    assert_eq!((fs.warning(), names(&fs, "\\").len()), (None, 5));
+    // In no state the snapshots can be found any more.
+    lists.iter().for_each(|n| disk[n * BLOCK + 61] ^= 1);
+    let fs = open(disk, 0).unwrap();
+    assert!(fs.warning().is_some());
+    let latest = format!("{}.previous", DATES[2]);
+    assert_eq!(names(&fs, "\\"), [&latest, "backup_manifest.plist"]);
+    assert!(!info(&fs, &format!("\\{latest}")).hidden, "now it is the only one");
+
+    // One superblock is damaged, then the other backups can still be read.
+    assert_eq!(copies.len(), 3);
+    let mut disk = good.clone();
+    disk[copies[1] * BLOCK + 60] ^= 1;
+    let fs = open(disk, 0).unwrap();
+    assert_eq!(names(&fs, "\\").len(), 5);
+    assert!(matches!(fs.open(&w(&format!("\\{}\\x", DATES[1]))), Err(Error::Corrupt(_))));
+    assert_eq!(names(&fs, &format!("\\{}", DATES[2])), ["Macintosh HD - Data"]);
+}
+
 /// Whatever is on a disk, reading it must end, and it must end without a crash.
 #[test]
 fn damaged_containers_do_no_harm() {
     let mut v = Volume::new("Schaden");
     v.folder("/a");
-    for i in 0..150 {
+    for i in 0..70 {
         v.file(&format!("/a/{i}"), &[1; 5000]);
     }
     v.compressed("/klein", 3, b"klein");
@@ -648,16 +788,22 @@ fn damaged_containers_do_no_harm() {
     let mut sealed = Volume::new("Versiegelt");
     sealed.features |= SEALED;
     sealed.file("/x", b"x");
-    let good = apfs::Container::with(1000, vec![v, sealed]).disk;
-    let meta: Vec<usize> = (0..1000).filter(|i| {
+    let mut backups = Volume::new("Backups");
+    backups.role = BACKUP;
+    backups.folder("/a.backup");
+    backups.file("/a.backup/a", b"a");
+    let mut c = apfs::Container::with(2000, vec![v, sealed, backups]);
+    (0..5).for_each(|i| c.snapshot(2, &format!("com.apple.TimeMachine.{i}.backup"), i));
+    let good = c.disk;
+    let meta: Vec<usize> = (0..c.next as usize).filter(|i| {
         let b = &good[i * BLOCK..][..BLOCK];
         b[..8] == checksum(b).to_le_bytes() || b[..32] == [0; 32] && b[32..].iter().any(|&b| b != 0)
     }).collect();
     assert!(meta.len() > 20);
 
     let mut rng = Rng(11);
-    let (start, mut opened) = (Instant::now(), 0);
-    while start.elapsed() < Duration::from_secs(3) {
+    let mut opened = 0;
+    for _ in 0..300 {
         let mut disk = good.clone();
         for _ in 0..1 + rng.below(3) {
             let block = &mut disk[meta[rng.below(meta.len())] * BLOCK..][..BLOCK];
@@ -668,10 +814,10 @@ fn damaged_containers_do_no_harm() {
             }
             seal(block);
         }
-        for n in 0..2 {
+        for n in 0..3 {
             let Ok(fs) = open(disk.clone(), n) else { continue };
             opened += 1;
-            for folder in ["\\", "\\a"] {
+            for folder in ["\\", "\\a", "\\0", "\\4"] {
                 let Ok((h, _)) = fs.open(&w(folder)) else { continue };
                 for e in fs.list(&h).unwrap_or_default().into_iter().take(500) {
                     let path = [&w(folder)[..], &w("\\")[..usize::from(folder.len() > 1)], &e.name].concat();

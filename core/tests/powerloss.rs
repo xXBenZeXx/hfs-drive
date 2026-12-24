@@ -2,9 +2,13 @@
 //! have reached the disk or not, in any order and in parts. With a journal, the volume must
 //! come back in the state of the last commit or the one that was in progress.
 mod support;
+use hfsplus::any::{Container, FileSystem as AnyFileSystem};
 use hfsplus::fs::{Basics, FileSystem};
-use hfsplus::volume::Volume;
+use hfsplus::partition::scan;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use support::corestorage::{Partition, Plan};
+use support::crypt::Encryption;
 use support::*;
 
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
@@ -94,16 +98,38 @@ fn crash(before: &[u8], log: &[Op], cut: usize, rng: &mut Rng) -> Vec<u8> {
     disk
 }
 
+/// Opens the volume on a disk, which can be encrypted.
+fn open_any(drive: &Option<Partition>, dev: &Arc<MemDevice>, write: bool) -> FileSystem {
+    let fs = if drive.is_none() {
+        AnyFileSystem::open_volume(dev.clone(), write)
+    } else {
+        let c = Container::open(dev.clone(), &scan(&**dev).unwrap()[0]).unwrap();
+        c.open_volume(0, Some(&c.unlock(0, "geheim").unwrap()), write)
+    };
+    let AnyFileSystem::Hfs(fs) = fs.unwrap() else { panic!("this is not HFS+") };
+    fs
+}
+
+fn mount_any(drive: &Option<Partition>, disk: Vec<u8>, write: bool) -> (Arc<MemDevice>, FileSystem) {
+    let dev = MemDevice::new(disk);
+    let fs = open_any(drive, &dev, write);
+    (dev, fs)
+}
+
 #[test]
 fn power_loss_at_any_moment() {
-    let jobs: Vec<_> = [("tiny", 60), ("tiny512", 60), ("tinyx", 60)]
+    let jobs: Vec<_> = [("tiny", 60, false), ("tiny512", 60, false), ("tinyx", 60, false), ("tiny", 60, true)]
         .into_iter()
         .enumerate()
-        .map(|(seed, (name, commits))| {
+        .map(|(seed, (name, commits, encrypted))| {
             std::thread::spawn(move || {
                 let mut rng = Rng(77 + seed as u64);
-                let before = image(name);
-                let (dev, fs) = mount(before.clone(), true);
+                let plain = image(name);
+                let encryption = Some(Encryption { rounds: 1, ..Encryption::with(&["geheim"]) });
+                let drive = encrypted.then(|| Plan { with_base: true, ..Plan::new(&plain, encryption) }.build());
+                let before = drive.as_ref().map_or(plain, |d| d.bytes());
+                let name = if encrypted { "encrypted" } else { name };
+                let (dev, fs) = mount_any(&drive, before.clone(), true);
                 dev.start_log();
                 let mut model = Tree::new();
                 // (length of the log, contents of the volume that are guaranteed from there on)
@@ -133,7 +159,7 @@ fn power_loss_at_any_moment() {
                     let context = format!("{name}, crash {no} after {cut} of {} steps", log.len());
 
                     // Looking at it without write access must work and change nothing.
-                    let (dev, fs) = mount(disk.clone(), false);
+                    let (dev, fs) = mount_any(&drive, disk.clone(), false);
                     let mut seen = Tree::new();
                     tree(&fs, "", &mut seen);
                     assert!(allowed.contains(&&seen), "{context}: read-only view shows a mixture");
@@ -142,7 +168,7 @@ fn power_loss_at_any_moment() {
                     // The repair itself can be interrupted as well.
                     let dev = MemDevice::new(disk.clone());
                     dev.start_log();
-                    drop(Volume::open(dev.clone(), true).unwrap());
+                    drop(open_any(&drive, &dev, true));
                     let repair = dev.take_log();
                     let disk = if repair.is_empty() || no % 2 == 0 {
                         disk
@@ -151,7 +177,7 @@ fn power_loss_at_any_moment() {
                         crash(&disk, &repair, cut, &mut rng)
                     };
 
-                    let (dev, fs) = mount(disk, true);
+                    let (dev, fs) = mount_any(&drive, disk, true);
                     assert_eq!(fs.read_only(), None, "{context}");
                     let mut found = Tree::new();
                     tree(&fs, "", &mut found);
@@ -162,7 +188,9 @@ fn power_loss_at_any_moment() {
                     }
                     fs.unmount().unwrap();
                     if no % 5 == 0 {
-                        images.push((format!("{name}-{no}"), dev.snapshot()));
+                        let disk = dev.snapshot();
+                        assert!(drive.as_ref().is_none_or(|d| d.is_untouched(&disk)));
+                        images.push((format!("{name}-{no}"), drive.as_ref().map_or_else(|| disk.clone(), |d| d.open(&disk))));
                     }
                 }
                 images

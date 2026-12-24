@@ -1,10 +1,10 @@
 //! One volume of a container: folders, files and where their contents are.
 
-use super::blocks::Blocks;
+use super::blocks::{Blocks, kind};
 use super::container::{Container, Header, date};
-use super::crypt::{Cipher, Key, UNIT};
 use super::tree::{ObjectMap, Tree};
 use crate::bytes::*;
+use crate::crypt::{Cipher, Key, UNIT};
 use crate::decmpfs::{self, Compressed, Fork};
 use crate::error::{Error, Result};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ const KNOWN: u64 = 0x7F;
 const PHYSICAL: u32 = 0x4000_0000;
 
 // Kinds of records.
+const SNAPSHOT: u8 = 1;
 const INODE: u8 = 3;
 const ATTRIBUTE: u8 = 4;
 const EXTENT: u8 = 8;
@@ -46,6 +47,10 @@ const INVISIBLE: u16 = 0x4000;
 
 const LINK_TARGET: &str = "com.apple.fs.symlink";
 const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+/// Snapshots without contents, and those that are just being deleted.
+const SNAPSHOT_UNUSABLE: u32 = 0x1 | 0x2;
+/// Time Machine deletes old ones long before there are so many.
+const MOST_SNAPSHOTS: usize = 10_000;
 /// Larger attributes would not fit into the tree.
 const SMALL: u64 = 0x1_0000;
 
@@ -241,9 +246,20 @@ impl Attribute {
     }
 }
 
+/// The state of a volume at some time. A Mac makes one for every backup of Time Machine.
+pub struct Snapshot {
+    pub name: String,
+    pub created: u64,
+    /// The last change that belongs to it.
+    xid: u64,
+    /// Block with a copy of the superblock.
+    superblock: u64,
+}
+
 pub struct Volume {
     blocks: Arc<Blocks>,
     head: Header,
+    map: Arc<ObjectMap>,
     tree: Tree,
     /// Sealed volumes keep the places of all contents in a separate tree.
     extents: Option<Tree>,
@@ -258,38 +274,85 @@ impl Volume {
     }
 
     pub(super) fn new(container: &Container, head: Header, key: Option<&Key>) -> Result<Volume> {
-        let features = le64(&head.0, 56);
-        if features & !KNOWN != 0 {
-            return Err(Error::Unsupported(format!("volume with unknown features ({features:#x})")));
-        }
+        Volume::check(&head)?;
         if head.is_half_encrypted() {
             return Err(Error::HalfEncrypted);
         }
-        if head.is_encrypted() && (!head.has_one_key() || features & SEALED != 0) {
+        if head.is_encrypted() && (!head.has_one_key() || le64(&head.0, 56) & SEALED != 0) {
             return Err(Error::Unsupported("unknown kind of encryption".into()));
         }
         let key = key.filter(|k| head.is_encrypted() && k.is_for(&head.uuid()));
-        let cipher = key.map(|k| Arc::new(Cipher::new(k)));
-        let blocks = &container.blocks;
-        let map = Arc::new(ObjectMap::open(blocks, le64(&head.0, 128), container.xid(), cipher.clone())?);
+        let cipher = key.map(|k| Arc::new(Cipher::new(k, UNIT)));
+        let map = ObjectMap::open(&container.blocks, le64(&head.0, 128), container.xid(), cipher.clone())?;
         if head.is_encrypted() && cipher.is_none() {
             // Up to here, everything can be checked without a key.
             return Err(Error::Encrypted);
         }
-        let tree = |oid: u64, kind: u32| {
-            if kind & PHYSICAL != 0 { Tree::at(blocks, oid) } else { Tree::open(blocks, map.load(oid)?, Some((&map, oid))) }
-        };
-        let extents = match features & SEALED {
+        Volume::with(&container.blocks, head, map, cipher)
+    }
+
+    fn check(head: &Header) -> Result<()> {
+        let features = le64(&head.0, 56);
+        if features & !KNOWN != 0 {
+            return Err(Error::Unsupported(format!("volume with unknown features ({features:#x})")));
+        }
+        Ok(())
+    }
+
+    /// `map` has the objects in the versions that belong to the superblock.
+    fn with(blocks: &Arc<Blocks>, head: Header, map: ObjectMap, cipher: Option<Arc<Cipher>>) -> Result<Volume> {
+        let map = Arc::new(map);
+        let extents = match le64(&head.0, 56) & SEALED {
             0 => None,
-            _ => Some(tree(le64(&head.0, 1032), le32(&head.0, 1040))?),
+            _ => Some(Volume::tree(blocks, &map, le64(&head.0, 1032), le32(&head.0, 1040))?),
         };
-        let tree = tree(le64(&head.0, 136), le32(&head.0, 116))?;
-        let mut v = Volume { blocks: blocks.clone(), head, tree, extents, cipher, root: ROOT };
+        let tree = Volume::tree(blocks, &map, le64(&head.0, 136), le32(&head.0, 116))?;
+        let mut v = Volume { blocks: blocks.clone(), head, map, tree, extents, cipher, root: ROOT };
         if let Err(Error::NotFound) = v.inode(ROOT) {
             v.root |= SYSTEM_NUMBERS;
             v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
         }
         Ok(v)
+    }
+
+    fn tree(blocks: &Arc<Blocks>, map: &Arc<ObjectMap>, oid: u64, kind: u32) -> Result<Tree> {
+        if kind & PHYSICAL != 0 { Tree::at(blocks, oid) } else { Tree::open(blocks, map.load(oid)?, Some((map, oid))) }
+    }
+
+    /// Whether the list of snapshots is there, even if it is empty.
+    pub(super) fn has_list_of_snapshots(blocks: &Arc<Blocks>, head: &Header) -> bool {
+        let (oid, kind) = (le64(&head.0, 152), le32(&head.0, 124));
+        oid == 0 || kind & PHYSICAL == 0 || Tree::at(blocks, oid).is_ok()
+    }
+
+    /// All snapshots, starting with the oldest one.
+    pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
+        let mut out = Vec::new();
+        let oid = le64(&self.head.0, 152);
+        if oid == 0 {
+            return Ok(out);
+        }
+        let tree = Volume::tree(&self.blocks, &self.map, oid, le32(&self.head.0, 124))?;
+        let mut records = tree.from(|_| false)?;
+        while let Some(r) = records.next()? {
+            // Behind them, there is a list that is sorted by name.
+            let (xid, SNAPSHOT) = owner(r.key()) else { break };
+            let v = r.value();
+            if v.len() < 50 || out.len() == MOST_SNAPSHOTS {
+                return Err(damaged("impossible snapshot"));
+            }
+            if le32(v, 44) & SNAPSHOT_UNUSABLE == 0 {
+                out.push(Snapshot { name: text(&v[50..]), created: date(le64(v, 16)), xid, superblock: le64(v, 8) });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The volume as it was at the time of a snapshot.
+    pub fn at(&self, snapshot: &Snapshot) -> Result<Volume> {
+        let head = Header::new(self.blocks.at(snapshot.superblock, kind::VOLUME)?)?;
+        Volume::check(&head)?;
+        Volume::with(&self.blocks, head, self.map.as_of(snapshot.xid), self.cipher.clone())
     }
 
     pub fn header(&self) -> &Header {

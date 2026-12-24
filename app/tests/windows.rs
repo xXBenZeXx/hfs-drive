@@ -8,6 +8,7 @@ use hfsdrive::drive::Drive;
 use hfsdrive::win::{self, wide};
 use hfsplus::any::FileSystem;
 use hfsplus::apfs::container::Container;
+use hfsplus::partition::scan;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use support::corestorage::{Partition, Plan};
 use support::crypt::Encryption;
 use support::*;
 use windows_sys::Win32::Foundation::*;
@@ -26,12 +28,23 @@ struct Test {
     dev: Arc<MemDevice>,
     drive: Option<Drive>,
     root: PathBuf,
+    /// What is around an encrypted HFS+ volume.
+    layer: Option<Partition>,
 }
 
 impl Test {
     fn new(data: Vec<u8>, write: bool) -> Test {
         let dev = MemDevice::new(data);
-        Test::with(dev.clone(), FileSystem::open_volume(dev, None, write).unwrap())
+        Test::with(dev.clone(), FileSystem::open_volume(dev, write).unwrap())
+    }
+    /// The same volume, but encrypted.
+    fn encrypted(data: &[u8]) -> Test {
+        let encryption = Some(Encryption::with(&["geheim"]));
+        let layer = Plan { with_base: true, ..Plan::new(data, encryption) }.build();
+        let dev = MemDevice::new(layer.bytes());
+        let c = hfsplus::any::Container::open(dev.clone(), &scan(&*dev).unwrap()[0]).unwrap();
+        let fs = c.open_volume(0, Some(&c.unlock(0, "geheim").unwrap()), true).unwrap();
+        Test { layer: Some(layer), ..Test::with(dev, fs) }
     }
     fn apfs(data: Vec<u8>, number: usize, password: Option<&str>) -> Test {
         let dev = MemDevice::new(data);
@@ -49,7 +62,7 @@ impl Test {
             .filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0)
             .find(|&c| drive.assign(c, false).is_ok())
             .expect("a free drive letter");
-        Test { dev, drive: Some(drive), root: format!("{letter}:\\").into() }
+        Test { dev, drive: Some(drive), root: format!("{letter}:\\").into(), layer: None }
     }
     fn p(&self, name: &str) -> PathBuf {
         self.root.join(name)
@@ -57,10 +70,14 @@ impl Test {
     fn drive(&self) -> &Drive {
         self.drive.as_ref().unwrap()
     }
-    /// Ejects the drive and lets Apple's checker look at the result.
+    /// Ejects the drive and lets Apple's checker look at the volume.
     fn finish(mut self) -> Vec<u8> {
         self.drive.take().unwrap().eject().unwrap();
-        let data = self.dev.snapshot();
+        let mut data = self.dev.snapshot();
+        if let Some(layer) = &self.layer {
+            assert!(layer.is_untouched(&data));
+            data = layer.open(&data);
+        }
         fsck("ejected", data.clone());
         data
     }
@@ -239,12 +256,12 @@ struct Aligned([u8; 65536]);
 /// Every way to change a file, in random order. A copy in memory says what must come out.
 #[test]
 fn random_access_through_all_channels() {
-    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k"]
+    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k", "encrypted"]
         .into_iter()
         .enumerate()
         .map(|(n, name)| {
             std::thread::spawn(move || {
-                let t = Test::new(image(name), true);
+                let t = if name == "encrypted" { Test::encrypted(&image("journaled")) } else { Test::new(image(name), true) };
                 let mut rng = Rng(99 + n as u64);
                 let path = t.p("Datei mit wechselndem Inhalt");
                 let mut model: Vec<u8> = Vec::new();
@@ -495,6 +512,51 @@ fn check_apfs(password: Option<&str>) {
     assert_eq!(code(fs::remove_file(t.p("gepackt"))), ERROR_WRITE_PROTECT);
     assert_eq!(code(fs::rename(t.p("Bilder"), t.p("Fotos"))), ERROR_WRITE_PROTECT);
     assert_eq!(code(OpenOptions::new().write(true).open(t.p("gepackt"))), ERROR_WRITE_PROTECT);
+    t.drive.take().unwrap().eject().unwrap();
+    assert!(t.dev.snapshot() == before, "not a single byte may change");
+}
+
+/// The number of a file. Programs take files with the same number for the same file.
+fn number(p: &Path) -> u64 {
+    let f = File::open(p).unwrap();
+    unsafe {
+        let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        win::ok(GetFileInformationByHandle(f.as_raw_handle(), &mut i)).unwrap();
+        u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow)
+    }
+}
+
+#[test]
+fn older_backups_of_time_machine() {
+    let before = apfs::time_machine(Some(Encryption::with(&["a"]))).disk;
+    let mut t = Test::apfs(before.clone(), 0, Some("a"));
+    let latest = format!("{}.previous", apfs::DATES[2]);
+    let [first, second, third] = apfs::DATES;
+    assert_eq!(list(&t.root), [first, second, third, &latest, "backup_manifest.plist"]);
+    let mut numbers = Vec::new();
+    // Programs have them all open at the same time.
+    let open: Vec<File> = apfs::DATES.map(|d| File::open(t.p(d).join("Macintosh HD - Data\\Brief.txt")).unwrap()).into();
+    for (i, date) in apfs::DATES.into_iter().enumerate() {
+        let folder = t.p(date);
+        let day = SystemTime::UNIX_EPOCH + Duration::from_nanos((19_873 + i as u64) * apfs::DAY);
+        let m = fs::metadata(&folder).unwrap();
+        assert_eq!((m.is_dir(), m.modified().unwrap(), m.created().unwrap()), (true, day, day));
+        let data = folder.join("Macintosh HD - Data");
+        let expected = format!("Fassung {i}").repeat(2000);
+        assert_eq!(fs::read_to_string(data.join("Brief.txt")).unwrap(), expected);
+        let mut whole = String::new();
+        (&open[i]).read_to_string(&mut whole).unwrap();
+        assert_eq!(whole, expected);
+        assert_eq!(final_path(&open[i]), format!("\\{date}\\Macintosh HD - Data\\Brief.txt"));
+        assert_eq!(list(&data), ["Brief.txt", "Verweis", "immer.txt", &format!("nur {i}.txt")]);
+        assert_eq!(code(fs::write(data.join("neu"), b"x")), ERROR_WRITE_PROTECT);
+        numbers.push(number(&data.join("Brief.txt")));
+    }
+    numbers.push(number(&t.p(&latest).join("Macintosh HD - Data\\Brief.txt")));
+    numbers.sort();
+    numbers.dedup();
+    assert_eq!(numbers.len(), 4);
+    drop(open);
     t.drive.take().unwrap().eject().unwrap();
     assert!(t.dev.snapshot() == before, "not a single byte may change");
 }

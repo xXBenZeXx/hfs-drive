@@ -23,6 +23,7 @@ pub const SEALED: u64 = 0x20;
 pub const SYSTEM: u16 = 0x1;
 pub const PREBOOT: u16 = 0x10;
 pub const DATA: u16 = 0x40;
+pub const BACKUP: u16 = 0x180;
 
 // Marks of files, as in <sys/stat.h> on a Mac.
 pub const LOCKED: u32 = 0x2;
@@ -84,6 +85,17 @@ type Records = BTreeMap<(u64, u8, u64, Vec<u8>), (Vec<u8>, Vec<u8>)>;
 /// Properties and place of every version of an object.
 type Map = BTreeMap<(u64, u64), (u32, u64)>;
 
+/// The state of a volume that stays when it changes.
+pub struct Snapshot {
+    pub name: String,
+    /// In nanoseconds since 1970.
+    pub time: u64,
+    /// 1 if the contents are gone, 2 while it is being deleted.
+    pub flags: u32,
+    xid: u64,
+    superblock: u64,
+}
+
 pub struct Volume {
     pub name: String,
     pub role: u16,
@@ -93,8 +105,8 @@ pub struct Volume {
     pub quota: u64,
     /// Added to the number of every file.
     pub numbers: u64,
-    /// Old versions of all objects stay in the map, as if every state had a snapshot.
-    pub snapshots: bool,
+    /// As long as there are any, old versions of all objects stay in the map.
+    pub snapshots: Vec<Snapshot>,
     items: Vec<Item>,
     /// Folder, name, and number of the item.
     names: Vec<(u64, String, u64)>,
@@ -111,7 +123,7 @@ impl Volume {
             encryption: None,
             quota: 0,
             numbers: 0,
-            snapshots: false,
+            snapshots: Vec::new(),
             items: Vec::new(),
             names: vec![(1, "root".into(), ROOT), (1, "private-dir".into(), ROOT + 1)],
             paths: HashMap::from([(String::new(), ROOT)]),
@@ -141,7 +153,7 @@ impl Volume {
 
     fn add(&mut self, path: &str, mode: u16) -> &mut Item {
         let (folder, name) = path.rsplit_once('/').unwrap();
-        let (parent, id) = (self.paths[folder], 16 + self.items.len() as u64);
+        let (parent, id) = (self.paths[folder], self.items.iter().map(|i| i.id).max().unwrap().max(15) + 1);
         self.names.push((parent, name.into(), id));
         self.paths.insert(path.into(), id);
         self.item(id, parent, mode)
@@ -189,6 +201,32 @@ impl Volume {
         self.names.push((self.paths[folder], name.into(), self.paths[original]));
     }
 
+    /// Something that already exists.
+    pub fn item_at(&mut self, path: &str) -> &mut Item {
+        let id = self.paths[path];
+        self.items.iter_mut().find(|i| i.id == id).unwrap()
+    }
+
+    /// Gives a file or folder another name in the same folder.
+    pub fn rename(&mut self, path: &str, name: &str) {
+        let (folder, _) = path.rsplit_once('/').unwrap();
+        let (parent, id, new) = (self.paths[folder], self.paths[path], format!("{folder}/{name}"));
+        self.names.iter_mut().find(|n| n.0 == parent && n.2 == id).unwrap().1 = name.into();
+        let below = format!("{path}/");
+        let paths = std::mem::take(&mut self.paths).into_iter();
+        self.paths = paths.map(|(p, id)| match p.strip_prefix(&below) {
+            Some(rest) => (format!("{new}/{rest}"), id),
+            None if p == path => (new.clone(), id),
+            None => (p, id),
+        }).collect();
+    }
+
+    pub fn remove(&mut self, path: &str) {
+        let id = self.paths.remove(path).unwrap();
+        self.names.retain(|n| n.2 != id);
+        self.items.retain(|i| i.id != id);
+    }
+
     /// The number in front of a name, which decides about the order of names in a folder.
     fn hash(&self, name: &str) -> u32 {
         let units = unicode::decompose(&name.encode_utf16().collect::<Vec<u16>>());
@@ -216,6 +254,8 @@ const FILES: Tree = Tree { kind: 0xE, properties: 0x40, fixed: None };
 const SEALED_FILES: Tree = Tree { kind: 0xE, properties: 0x40 | 0x80 | 0x100, fixed: None };
 const PLACES: Tree = Tree { kind: 0x1F, properties: 0x10, fixed: Some((16, 16)) };
 const OBJECTS: Tree = Tree { kind: 0xB, properties: 0x10 | 0x2, fixed: Some((16, 16)) };
+const SNAPSHOTS: Tree = Tree { kind: 0x10, properties: 0x40 | 0x10 | 0x2, fixed: None };
+const MAP_SNAPSHOTS: Tree = Tree { kind: 0x13, properties: 0x10, fixed: Some((8, 16)) };
 
 pub struct Container {
     pub disk: Vec<u8>,
@@ -276,7 +316,7 @@ impl Container {
     /// Encrypts blocks as if they were at another place. Returns that place.
     fn encrypt(&mut self, key: &[u8; 32], first: u64, count: u64, place: u64) -> u64 {
         let blocks = &mut self.disk[first as usize * BLOCK..][..count as usize * BLOCK];
-        crypt::encrypt(key, place * (BLOCK / 512) as u64, blocks);
+        crypt::encrypt(key, place * (BLOCK / 512) as u64, 512, blocks);
         place
     }
 
@@ -386,7 +426,7 @@ impl Container {
         }
     }
 
-    fn object_map(&mut self, map: &Map, flags: u32) -> u64 {
+    fn object_map(&mut self, map: &Map, flags: u32, snapshots: &[Snapshot]) -> u64 {
         let record = |(&(oid, xid), &(flags, no)): (&(u64, u64), &(u32, u64))| {
             let value = [&flags.to_le_bytes()[..], &(BLOCK as u32).to_le_bytes(), &no.to_le_bytes()].concat();
             ([oid.to_le_bytes(), xid.to_le_bytes()].concat(), value)
@@ -397,8 +437,29 @@ impl Container {
         p32(&mut b, 40, 2 | PHYSICAL);
         p32(&mut b, 44, 2 | PHYSICAL);
         p64(&mut b, 48, root);
+        if let Some(newest) = snapshots.last() {
+            let times = snapshots.iter().map(|s| (s.xid.to_le_bytes().to_vec(), vec![0; 16])).collect();
+            p32(&mut b, 36, snapshots.len() as u32);
+            p64(&mut b, 56, self.tree(&MAP_SNAPSHOTS, times, None));
+            p64(&mut b, 64, newest.xid);
+        }
         let no = self.new_block();
         self.object(no, None, (0xB | PHYSICAL, 0), b)
+    }
+
+    /// Writes the list of snapshots, first by their time and then by their names.
+    fn snapshots(&mut self, list: &[Snapshot]) -> u64 {
+        let key = |id: u64, kind: u64| (id | kind << 60).to_le_bytes();
+        let name = |s: &Snapshot| [&(s.name.len() as u16 + 1).to_le_bytes()[..], s.name.as_bytes(), &[0]].concat();
+        let mut records: Vec<_> = list.iter().map(|s| {
+            let numbers = [0, s.superblock, s.time, s.time, 0].map(u64::to_le_bytes).concat();
+            let value = [&numbers[..], &(2 | PHYSICAL).to_le_bytes(), &s.flags.to_le_bytes(), &name(s)].concat();
+            (key(s.xid, 1).to_vec(), value)
+        }).collect();
+        let mut names: Vec<_> = list.iter().map(|s| (s.name.clone(), [&key((1 << 60) - 1, 11)[..], &name(s)].concat(), s.xid)).collect();
+        names.sort();
+        records.extend(names.into_iter().map(|(_, key, xid)| (key, xid.to_le_bytes().to_vec())));
+        self.tree(&SNAPSHOTS, records, None)
     }
 
     /// Stores the contents of a file or attribute, and notes where they are.
@@ -437,7 +498,7 @@ impl Container {
         let mut streams: HashMap<u64, (u64, u64, u64)> = HashMap::new();
         let number = |id: u64| if id == 1 { 1 } else { id | v.numbers };
         // Behind the numbers of all files.
-        let mut next_id = 16 + v.items.len() as u64;
+        let mut next_id = v.items.iter().map(|i| i.id).max().unwrap().max(15) + 1;
         for i in &v.items {
             let id = number(i.id);
             if i.mode == FILE && !streams.contains_key(&i.stream) {
@@ -519,7 +580,7 @@ impl Container {
             put_named(&mut files, number(*folder), 9, if hashed { hash.into() } else { 0 }, raw, &key, value.concat());
         }
 
-        let mut map = if v.snapshots { std::mem::take(&mut v.map) } else { Map::new() };
+        let mut map = if v.snapshots.is_empty() { Map::new() } else { std::mem::take(&mut v.map) };
         let root = FIRST_VOLUME + 100 + index as u64;
         let files: Vec<_> = files.into_values().collect();
         self.tree(if sealed { &SEALED_FILES } else { &FILES }, files, Some((&mut map, root)));
@@ -547,8 +608,6 @@ impl Container {
         p32(&mut b, 116, 2);
         p32(&mut b, 120, 2 | PHYSICAL);
         p32(&mut b, 124, 2 | PHYSICAL);
-        let place = self.object_map(&map, 0);
-        p64(&mut b, 128, place);
         p64(&mut b, 136, root);
         p64(&mut b, 176, number(next_id));
         [FILE, FOLDER, LINK].iter().enumerate().for_each(|(n, m)| p64(&mut b, 184 + n * 8, count(*m)));
@@ -558,6 +617,17 @@ impl Container {
         p64(&mut b, 304, 1_704_100_000_000_000_000);
         b[704..704 + v.name.len()].copy_from_slice(v.name.as_bytes());
         p16(&mut b, 964, v.role);
+        if let Some(i) = v.snapshots.iter().position(|s| s.superblock == 0) {
+            // The snapshot gets a copy of the superblock without the map and the other snapshots.
+            let no = self.new_block();
+            self.object(no, None, (0xD | PHYSICAL, 0), b.clone());
+            (v.snapshots[i].xid, v.snapshots[i].superblock) = (self.xid, no);
+        }
+        let place = self.object_map(&map, 0, &v.snapshots);
+        p64(&mut b, 128, place);
+        let place = self.snapshots(&v.snapshots);
+        p64(&mut b, 152, place);
+        p64(&mut b, 216, v.snapshots.len() as u64);
         v.map = map;
         let no = self.new_block();
         self.object(no, Some(FIRST_VOLUME + index as u64), (0xD, 0), b)
@@ -572,6 +642,12 @@ impl Container {
         self.encrypt(&[*id, *id].concat().try_into().unwrap(), no, 1, no)
     }
 
+    /// Writes everything as a new state, and makes a snapshot of a volume.
+    pub fn snapshot(&mut self, volume: usize, name: &str, time: u64) {
+        self.volumes[volume].snapshots.push(Snapshot { name: name.into(), time, flags: 0, xid: 0, superblock: 0 });
+        self.commit();
+    }
+
     /// Writes everything as a new state. The blocks of the earlier states do not change.
     pub fn commit(&mut self) {
         self.xid += 1;
@@ -580,7 +656,7 @@ impl Container {
         for (i, v) in volumes.iter_mut().enumerate() {
             map.insert((FIRST_VOLUME + i as u64, self.xid), (0, self.volume(v, i)));
         }
-        let map = self.object_map(&map, 1);
+        let map = self.object_map(&map, 1, &[]);
         let count = (self.disk.len() / BLOCK) as u64;
         let mut keys = Vec::new();
         for (i, e) in volumes.iter().enumerate().filter_map(|(i, v)| Some((i, v.encryption.as_ref()?))) {
@@ -648,4 +724,39 @@ fn put(r: &mut Records, id: u64, kind: u8, order: u64, key: &[u8], value: Vec<u8
 fn put_named(r: &mut Records, id: u64, kind: u8, order: u64, name: Vec<u8>, key: &[u8], value: Vec<u8>) {
     let key = [&(id | u64::from(kind) << 60).to_le_bytes()[..], key].concat();
     assert!(r.insert((id, kind, order, name), (key, value)).is_none(), "record {id}/{kind} exists twice");
+}
+
+/// The dates of the backups in [`time_machine`]. The first one is from day 19873 since 1970.
+pub const DATES: [&str; 3] = ["2024-05-30-120000", "2024-05-31-120000", "2024-06-01-120000"];
+pub const DAY: u64 = 86_400_000_000_000;
+
+/// A drive of Time Machine. For every backup, it changes the files in one folder, gives it the
+/// date as its name, makes a snapshot, and then uses the same folder again for the next one.
+pub fn time_machine(encryption: Option<Encryption>) -> Container {
+    let mut c = Container::new(4000);
+    let mut v = Volume::new("Backups von Mac");
+    (v.role, v.features, v.encryption) = (BACKUP, HASHED, encryption);
+    v.file("/backup_manifest.plist", b"<plist/>").marks = HIDDEN;
+    v.folder("/neu");
+    v.folder("/neu/Macintosh HD - Data");
+    v.file("/neu/Macintosh HD - Data/immer.txt", b"immer");
+    v.file("/neu/Macintosh HD - Data/Brief.txt", b"");
+    v.link("/neu/Macintosh HD - Data/Verweis", "Brief.txt");
+    c.volumes.push(v);
+    let mut folder = "/neu".to_string();
+    for (i, date) in DATES.into_iter().enumerate() {
+        let v = &mut c.volumes[0];
+        v.rename(&folder, &format!("{date}.backup"));
+        let data = format!("/{date}.backup/Macintosh HD - Data");
+        v.item_at(&format!("{data}/Brief.txt")).parts = vec![Part::Data(format!("Fassung {i}").repeat(2000).into_bytes())];
+        v.file(&format!("{data}/nur {i}.txt"), date.as_bytes());
+        c.snapshot(0, &format!("com.apple.TimeMachine.{date}.backup"), (19_873 + i as u64) * DAY);
+        let v = &mut c.volumes[0];
+        v.rename(&format!("/{date}.backup"), &format!("{date}.previous"));
+        folder = format!("/{date}.previous");
+        // The next backup starts without this file.
+        v.remove(&format!("{folder}/Macintosh HD - Data/nur {i}.txt"));
+    }
+    c.commit();
+    c
 }

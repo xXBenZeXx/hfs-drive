@@ -113,6 +113,10 @@ pub fn explanation(e: &Entry) -> String {
                 "Writing was stopped because the drive reported an error. Files can still be copied from it.",
                 "Das Schreiben wurde beendet, weil das Laufwerk einen Fehler gemeldet hat. Dateien lassen sich weiterhin davon kopieren.",
             ),
+            ReadOnly::Unconfirmed => t!(
+                "Files can be copied from this drive. Writing is not possible because HFS Drive does not know exactly how the encrypted contents are arranged.",
+                "Dateien lassen sich von diesem Laufwerk kopieren. Schreiben geht nicht, weil HFS Drive nicht genau weiß, wie der verschlüsselte Inhalt angeordnet ist.",
+            ),
             ReadOnly::Apfs => t!(
                 "Files can be copied from this drive. HFS Drive cannot change anything on it, because it uses APFS, the format of newer Macs.",
                 "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts, weil es APFS verwendet, das Format neuerer Macs.",
@@ -125,10 +129,6 @@ pub fn explanation(e: &Entry) -> String {
         ),
         State::Ejected => t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden."),
         State::Unsupported(c) => match c {
-            Content::CoreStorage => t!(
-                "This drive was encrypted the way Macs did it before APFS, or it belongs to a Fusion Drive. HFS Drive cannot open it.",
-                "Dieses Laufwerk ist so verschlüsselt, wie Macs es vor APFS gemacht haben, oder es gehört zu einem Fusion Drive. HFS Drive kann es nicht öffnen.",
-            ),
             Content::AppleRaid => t!(
                 "This drive belongs to a RAID that was set up on a Mac. HFS Drive cannot open it.",
                 "Dieses Laufwerk gehört zu einem RAID, das an einem Mac eingerichtet wurde. HFS Drive kann es nicht öffnen.",

@@ -1,4 +1,5 @@
-//! Reading and writing Mac OS Extended (HFS+) volumes, and reading APFS volumes.
+//! Reading and writing Mac OS Extended (HFS+) volumes, and reading APFS volumes. Both can be
+//! encrypted.
 //!
 //! This crate knows nothing about Windows. It works on anything that implements
 //! [`device::BlockDevice`], so all of it can be tested with disk images.
@@ -6,6 +7,8 @@
 //! Layers, bottom to top:
 //! * [`device`]: raw access to a disk or an image file
 //! * [`partition`]: finds Mac partitions on a disk
+//! * [`crypt`]: keys and encryption
+//! * [`corestorage`]: shows encrypted partitions as if they were ordinary ones
 //! * [`cache`], [`journal`]: metadata pages in memory, written back as one safe step
 //! * [`btree`]: the sorted index files HFS+ uses for everything
 //! * [`volume`]: folders, files, free space
@@ -19,8 +22,10 @@ pub mod apfs;
 pub mod btree;
 pub mod bytes;
 pub mod cache;
+pub mod corestorage;
 #[cfg(test)]
 mod crafted;
+pub mod crypt;
 pub mod decmpfs;
 pub mod device;
 pub mod error;
@@ -30,6 +35,7 @@ pub mod journal;
 mod modify;
 pub mod names;
 pub mod partition;
+mod plist;
 mod space;
 pub mod unicode;
 pub mod volume;

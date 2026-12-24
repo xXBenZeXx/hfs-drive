@@ -6,7 +6,7 @@
 //!
 //! Follows Apple's "Apple File System Reference". Layers, bottom to top:
 //! * [`blocks`]: metadata in memory, checked against its checksums
-//! * [`crypt`]: keys and decryption
+//! * [`keybag`]: the keys of encrypted volumes
 //! * [`tree`]: the sorted records APFS uses for everything
 //! * [`container`]: finds the newest state and the volumes
 //! * [`volume`]: folders, files and their contents
@@ -14,7 +14,7 @@
 
 pub mod blocks;
 pub mod container;
-pub mod crypt;
 pub mod files;
+pub mod keybag;
 pub mod tree;
 pub mod volume;

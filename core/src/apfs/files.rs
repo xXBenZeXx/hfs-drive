@@ -1,11 +1,14 @@
 //! Paths and open files on an APFS volume, the way Windows sees them.
 //!
 //! The volume does not change while it is open here, so everything that was read once stays valid.
+//!
+//! On a drive of Time Machine, the volume itself only holds the latest backup. The older ones are
+//! snapshots, and each of them appears here as a folder with its date, like in the Finder.
 
 use super::blocks::{Recent, lock};
 use super::container::Container;
-use super::crypt::Key;
-use super::volume::{Child, Inode, Stream, Volume};
+use super::volume::{Child, Inode, Snapshot, Stream, Volume};
+use crate::crypt::Key;
 use crate::decmpfs::Compressed;
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
@@ -18,6 +21,10 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Number of names that stay in memory for sure. It can be twice as much.
 const NAMES: usize = 50_000;
+/// Number of backups that stay open for sure.
+const OPEN_BACKUPS: usize = 16;
+/// Marks the number of a backup in a folder. Those of files only have 60 bits.
+const BACKUP: u64 = 1 << 63;
 
 /// Contents of a folder, with the names Windows gets to see. Those are always unique.
 struct Folder {
@@ -32,8 +39,29 @@ enum Contents {
     Text(Vec<u8>),
 }
 
+/// The volume at a certain time.
+struct Moment {
+    vol: Volume,
+    /// 0 for the current state, otherwise the number of the backup.
+    nth: u64,
+    /// The folder that is shown as the top one.
+    top: u64,
+}
+
+/// What a path leads to, before links are followed.
+struct Located {
+    moment: Arc<Moment>,
+    inode: Inode,
+    /// Name on the Mac, and the number of the folder it is in.
+    name: String,
+    folder: u64,
+    /// The path in its proper spelling.
+    path: Vec<u16>,
+}
+
 /// An open file or folder.
 pub struct Handle {
+    moment: Arc<Moment>,
     inode: Inode,
     info: Info,
     /// Many files are only opened to look at their properties, so this waits for the first read.
@@ -44,9 +72,14 @@ pub struct Handle {
 
 pub struct FileSystem {
     container: Container,
-    vol: Volume,
+    now: Arc<Moment>,
+    /// Older backups of Time Machine, with their dates as names.
+    backups: Vec<Snapshot>,
+    opened: Mutex<Recent<Arc<Moment>>>,
     free: u64,
-    folders: Mutex<Recent<Arc<Folder>>>,
+    /// Folders by the time and their number.
+    folders: Mutex<Recent<Arc<Folder>, (u64, u64)>>,
+    warning: Option<String>,
 }
 
 /// The name in the form Windows programs expect.
@@ -56,10 +89,27 @@ fn shown(name: &str) -> Vec<u16> {
     names::shortened(names::allowed(name.encode_utf16().collect()))
 }
 
+/// The backups on a volume, with their dates as names. On other volumes, snapshots are only kept
+/// for some hours, and macOS does not show them either.
+fn backups(vol: &Volume) -> Result<Vec<Snapshot>> {
+    let mut list = vol.snapshots()?;
+    list.retain_mut(|s| {
+        let date = s.name.strip_prefix("com.apple.TimeMachine.").and_then(|n| n.strip_suffix(".backup"));
+        match date.map(String::from) {
+            Some(date) => s.name = date,
+            None => return vol.header().is_for_backups(),
+        }
+        true
+    });
+    Ok(list)
+}
+
 /// What a file system knows about an inode before links are followed.
-fn info(inode: &Inode, name: &str) -> Info {
+fn info(m: &Moment, inode: &Inode, name: &str) -> Info {
     Info {
-        id: inode.id,
+        // Windows takes files with the same number for the same file, but in every backup they can
+        // have other contents.
+        id: inode.id.wrapping_add(m.nth << 48),
         folder: inode.is_folder(),
         size: if inode.is_folder() { 0 } else { inode.size },
         allocated: inode.allocated,
@@ -82,13 +132,26 @@ impl FileSystem {
         let vol = Volume::open(&container, index, key)?;
         // Without a usable number, nothing is free. Nobody can write anyway.
         let free = container.free().unwrap_or(0);
-        Ok(FileSystem { container, vol, free, folders: Mutex::new(Recent::new(NAMES)) })
+        // The latest backup is still worth something if the others cannot be found.
+        let (backups, warning) = match backups(&vol) {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(format!("the snapshots could not be read: {e}"))),
+        };
+        Ok(FileSystem {
+            container,
+            now: Arc::new(Moment { top: vol.root, vol, nth: 0 }),
+            backups,
+            opened: Mutex::new(Recent::new(OPEN_BACKUPS)),
+            free,
+            folders: Mutex::new(Recent::new(NAMES)),
+            warning,
+        })
     }
 
     // ---- about the volume ----
 
     pub fn volume_info(&self) -> VolumeInfo {
-        let head = self.vol.header();
+        let head = self.now.vol.header();
         let total = self.container.size();
         // A limit counts as the size of the volume.
         let limit = u64::from(self.block_size()).saturating_mul(head.quota());
@@ -97,7 +160,7 @@ impl FileSystem {
     }
 
     pub fn is_case_sensitive(&self) -> bool {
-        self.vol.is_case_sensitive()
+        self.now.vol.is_case_sensitive()
     }
 
     pub fn block_size(&self) -> u32 {
@@ -106,12 +169,17 @@ impl FileSystem {
 
     /// Date of formatting.
     pub fn created(&self) -> u64 {
-        self.vol.header().created()
+        self.now.vol.header().created()
     }
 
     /// The number macOS uses to recognise the volume.
     pub fn id(&self) -> u128 {
-        self.vol.header().id()
+        self.now.vol.header().id()
+    }
+
+    /// Something that could not be read when the volume was opened.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
     }
 
     /// Whether the disk still is in the same state as when it was opened.
@@ -128,49 +196,85 @@ impl FileSystem {
         if self.is_case_sensitive() { name } else { unicode::fold(&name) }
     }
 
-    fn folder(&self, id: u64) -> Result<Arc<Folder>> {
-        if let Some(f) = lock(&self.folders).get(id) {
+    /// The volume as it was for a backup. They count from 1.
+    fn backup(&self, nth: u64) -> Result<Arc<Moment>> {
+        if let Some(m) = lock(&self.opened).get(nth) {
+            return Ok(m);
+        }
+        let snapshot = (nth as usize).checked_sub(1).and_then(|i| self.backups.get(i));
+        let vol = self.now.vol.at(snapshot.ok_or_else(|| Error::corrupt("there is no such backup"))?)?;
+        // Everything is in one folder, whose name also is the date.
+        let mut folders = vol.children(vol.root)?.into_iter().filter(|c| c.folder && c.name.ends_with(".backup"));
+        let top = match (folders.next(), folders.next()) {
+            (Some(only), None) => only.id,
+            _ => vol.root,
+        };
+        let m = Arc::new(Moment { vol, nth, top });
+        lock(&self.opened).put(nth, m.clone(), 1);
+        Ok(m)
+    }
+
+    fn has_backup(&self, date: &str) -> bool {
+        self.backups.iter().any(|b| b.name == date)
+    }
+
+    fn backup_info(&self, nth: u64) -> Info {
+        let date = (nth as usize).checked_sub(1).and_then(|i| self.backups.get(i)).map_or(0, |b| b.created);
+        Info { id: BACKUP | nth, folder: true, created: date, modified: date, changed: date, accessed: date, ..Info::default() }
+    }
+
+    fn folder(&self, m: &Moment, id: u64) -> Result<Arc<Folder>> {
+        if let Some(f) = lock(&self.folders).get((m.nth, id)) {
             return Ok(f);
         }
+        let mut children = m.vol.children(id)?;
+        if m.nth == 0 && id == m.top {
+            let backups = self.backups.iter().zip(1..);
+            children.extend(backups.map(|(b, nth)| Child { name: b.name.clone(), id: BACKUP | nth, folder: true }));
+        }
         let mut items: Vec<(Child, Vec<u16>)> =
-            self.vol.children(id)?.into_iter().map(|c| { let name = shown(&c.name); (c, name) }).collect();
+            children.into_iter().map(|c| { let name = shown(&c.name); (c, name) }).collect();
         // Names without replaced characters keep precedence.
         let exact = |c: &Child, shown: &[u16]| c.name.nfc().eq(char::decode_utf16(shown.iter().copied()).flatten());
         names::make_unique(&mut items, exact, |n| self.key(n));
         let index = items.iter().enumerate().map(|(i, (_, name))| (self.key(name), i)).collect();
         let folder = Arc::new(Folder { items, index });
-        lock(&self.folders).put(id, folder.clone(), folder.items.len() + 1);
+        lock(&self.folders).put((m.nth, id), folder.clone(), folder.items.len() + 1);
         Ok(folder)
     }
 
-    /// Finds the entry for a path without following a link at its end. Also returns the path in
-    /// its proper spelling, and the number of the folder it is in.
-    fn locate(&self, path: &[u16]) -> Result<(String, Inode, u64, Vec<u16>)> {
-        let mut inode = self.inode(self.vol.root)?;
-        let (mut name, mut parent) = (String::new(), self.vol.root);
-        let mut proper = Vec::with_capacity(path.len());
+    /// Finds the entry for a path without following a link at its end.
+    fn locate(&self, path: &[u16]) -> Result<Located> {
+        let now = self.now.clone();
+        let inode = self.inode(&now, now.top)?;
+        let mut at = Located { folder: now.top, moment: now, inode, name: String::new(), path: Vec::with_capacity(path.len()) };
         let mut parts = split(path).peekable();
         while let Some(part) = parts.next() {
             let missing = || if parts.peek().is_some() { Error::PathNotFound } else { Error::NotFound };
-            if !inode.is_folder() {
+            if !at.inode.is_folder() {
                 return Err(Error::PathNotFound);
             }
-            let folder = self.folder(inode.id)?;
+            let folder = self.folder(&at.moment, at.inode.id)?;
             let (child, shown) = folder.find(&self.key(part)).ok_or_else(missing)?;
-            parent = inode.id;
-            inode = self.inode(child.id)?;
-            name.clone_from(&child.name);
-            proper.push(BACKSLASH);
-            proper.extend(shown);
+            at.folder = at.inode.id;
+            let mut id = child.id;
+            if id & BACKUP != 0 {
+                at.moment = self.backup(id & !BACKUP)?;
+                id = at.moment.top;
+            }
+            at.inode = self.inode(&at.moment, id)?;
+            at.name.clone_from(&child.name);
+            at.path.push(BACKSLASH);
+            at.path.extend(shown);
         }
-        if proper.is_empty() {
-            proper.push(BACKSLASH);
+        if at.path.is_empty() {
+            at.path.push(BACKSLASH);
         }
-        Ok((name, inode, parent, proper))
+        Ok(at)
     }
 
-    fn inode(&self, id: u64) -> Result<Inode> {
-        self.vol.inode(id).map_err(|e| match e {
+    fn inode(&self, m: &Moment, id: u64) -> Result<Inode> {
+        m.vol.inode(id).map_err(|e| match e {
             Error::NotFound => Error::Corrupt(format!("file {id} is missing")),
             e => e,
         })
@@ -178,12 +282,12 @@ impl FileSystem {
 
     /// Follows a link to a file. Links to folders are not followed, because copying a folder
     /// would never end if one of them leads back to it. Then the target is returned as text.
-    fn follow(&self, inode: Inode, folder: u64) -> Result<(Inode, Option<String>)> {
+    fn follow(&self, m: &Moment, inode: Inode, folder: u64) -> Result<(Inode, Option<String>)> {
         if !inode.is_link() {
             return Ok((inode, None));
         }
-        let target = self.vol.link_target(inode.id)?;
-        match self.walk(folder, &target, 0) {
+        let target = m.vol.link_target(inode.id)?;
+        match self.walk(m, folder, &target, 0) {
             Ok(Some(i)) if !i.is_folder() => Ok((i, None)),
             Err(Error::Io(e)) => Err(e.into()),
             _ => Ok((inode, Some(target))),
@@ -191,14 +295,14 @@ impl FileSystem {
     }
 
     /// Follows a Unix path from a folder. `None` if it leads nowhere on this volume.
-    fn walk(&self, folder: u64, path: &str, depth: u32) -> Result<Option<Inode>> {
+    fn walk(&self, m: &Moment, folder: u64, path: &str, depth: u32) -> Result<Option<Inode>> {
         if depth > MAX_LINK_DEPTH {
             return Ok(None);
         }
         let mut rest = path;
-        let mut cur = Some(self.inode(if path.starts_with('/') { self.vol.root } else { folder })?);
+        let mut cur = Some(self.inode(m, if path.starts_with('/') { m.vol.root } else { folder })?);
         // On a Mac, the volume itself is a folder below /Volumes.
-        let label = self.vol.header().label().replace('/', ":");
+        let label = m.vol.header().label().replace('/', ":");
         if let Some(inside) = path.strip_prefix("/Volumes/").and_then(|p| p.strip_prefix(label.as_str()))
             && (inside.is_empty() || inside.starts_with('/'))
         {
@@ -207,15 +311,15 @@ impl FileSystem {
         for part in rest.split('/').filter(|p| !p.is_empty() && *p != ".") {
             let Some(folder) = cur.filter(Inode::is_folder) else { return Ok(None) };
             if part == ".." {
-                cur = if folder.id == self.vol.root { None } else { Some(self.inode(folder.parent)?) };
+                cur = if folder.id == m.vol.root { None } else { Some(self.inode(m, folder.parent)?) };
                 continue;
             }
             let wanted: Vec<u16> = part.encode_utf16().collect();
-            let list = self.folder(folder.id)?;
+            let list = self.folder(m, folder.id)?;
             let Some(child) = list.find_original(&self.key(&wanted), |n| self.key(n)) else { return Ok(None) };
-            let inode = self.inode(child.id)?;
+            let inode = self.inode(m, child.id)?;
             cur = if inode.is_link() {
-                self.walk(folder.id, &self.vol.link_target(inode.id)?, depth + 1)?
+                self.walk(m, folder.id, &m.vol.link_target(inode.id)?, depth + 1)?
             } else {
                 Some(inode)
             };
@@ -224,27 +328,33 @@ impl FileSystem {
     }
 
     /// Everything Windows wants to know about an item, and what is behind it if it is a link.
-    fn describe(&self, name: &str, inode: Inode, folder: u64) -> Result<(Inode, Info, Option<String>)> {
-        let (inode, target) = self.follow(inode, folder)?;
-        let mut info = info(&inode, name);
+    fn describe(&self, m: &Moment, name: &str, inode: Inode, folder: u64) -> Result<(Inode, Info, Option<String>)> {
+        if m.nth != 0 && inode.id == m.top {
+            return Ok((inode, self.backup_info(m.nth), None));
+        }
+        let (inode, target) = self.follow(m, inode, folder)?;
+        let mut info = info(m, &inode, name);
+        // Time Machine keeps the latest backup outside of its snapshot as well.
+        let is_latest = m.nth == 0 && folder == m.top && name.strip_suffix(".previous").is_some_and(|d| self.has_backup(d));
+        info.hidden |= is_latest;
         if let Some(t) = &target {
             (info.size, info.allocated) = (t.len() as u64, 0);
         } else if inode.is_compressed() {
-            info.size = self.vol.unpacked_size(&inode)?;
+            info.size = m.vol.unpacked_size(&inode)?;
         }
         Ok((inode, info, target))
     }
 
     pub fn lookup(&self, path: &[u16]) -> Result<Info> {
-        let (name, inode, folder, _) = self.locate(path)?;
-        Ok(self.describe(&name, inode, folder)?.1)
+        let at = self.locate(path)?;
+        Ok(self.describe(&at.moment, &at.name, at.inode, at.folder)?.1)
     }
 
     pub fn open(&self, path: &[u16]) -> Result<(Handle, Info)> {
-        let (name, inode, folder, path) = self.locate(path)?;
-        let (inode, info, target) = self.describe(&name, inode, folder)?;
+        let Located { moment, inode, name, folder, path } = self.locate(path)?;
+        let (inode, info, target) = self.describe(&moment, &name, inode, folder)?;
         let contents = Mutex::new(target.map(|t| Arc::new(Contents::Text(t.into_bytes()))));
-        Ok((Handle { inode, info: info.clone(), contents, path }, info))
+        Ok((Handle { moment, inode, info: info.clone(), contents, path }, info))
     }
 
     pub fn info(&self, h: &Handle) -> Info {
@@ -252,10 +362,14 @@ impl FileSystem {
     }
 
     /// One entry of a folder. Something unreadable must not hide the rest of the folder.
-    fn entry_for(&self, folder: u64, child: &Child, name: &[u16]) -> Entry {
-        let info = self.inode(child.id).and_then(|i| self.describe(&child.name, i, folder)).map(|(_, info, _)| info);
+    fn entry_for(&self, m: &Moment, folder: u64, child: &Child, name: &[u16]) -> Entry {
+        if child.id & BACKUP != 0 {
+            // There can be hundreds of them, so they are only opened when somebody looks inside.
+            return Entry { name: name.to_vec(), info: self.backup_info(child.id & !BACKUP) };
+        }
+        let info = self.inode(m, child.id).and_then(|i| self.describe(m, &child.name, i, folder)).map(|(_, info, _)| info);
         let unknown = || Info {
-            id: child.id,
+            id: child.id.wrapping_add(m.nth << 48),
             folder: child.folder,
             hidden: child.name.starts_with('.'),
             ..Info::default()
@@ -267,11 +381,11 @@ impl FileSystem {
         if !h.info.folder {
             return Err(Error::NotADirectory);
         }
-        let folder = self.folder(h.inode.id)?;
+        let folder = self.folder(&h.moment, h.inode.id)?;
         // Files with neighbouring numbers are close to each other on the disk.
         let mut items: Vec<&(Child, Vec<u16>)> = folder.items.iter().collect();
         items.sort_unstable_by_key(|(c, _)| c.id);
-        Ok(items.into_iter().map(|(c, name)| self.entry_for(h.inode.id, c, name)).collect())
+        Ok(items.into_iter().map(|(c, name)| self.entry_for(&h.moment, h.inode.id, c, name)).collect())
     }
 
     /// One entry of an open folder, with its name in the proper spelling.
@@ -279,15 +393,20 @@ impl FileSystem {
         if !h.info.folder {
             return Err(Error::NotADirectory);
         }
-        let folder = self.folder(h.inode.id)?;
+        let folder = self.folder(&h.moment, h.inode.id)?;
         let (child, shown) = folder.find(&self.key(name)).ok_or(Error::NotFound)?;
-        Ok(self.entry_for(h.inode.id, child, shown))
+        Ok(self.entry_for(&h.moment, h.inode.id, child, shown))
     }
 
     /// Info about the folder above, for the entry "..".
     pub fn parent_info(&self, h: &Handle) -> Result<Info> {
-        let id = if h.inode.id == self.vol.root { self.vol.root } else { h.inode.parent };
-        Ok(info(&self.inode(id)?, ""))
+        // Above a backup is the volume as it is now.
+        let m = if h.inode.id == h.moment.top { &self.now } else { &h.moment };
+        let id = if h.inode.id == h.moment.top { m.top } else { h.inode.parent };
+        if m.nth != 0 && id == m.top {
+            return Ok(self.backup_info(m.nth));
+        }
+        Ok(info(m, &self.inode(m, id)?, ""))
     }
 
     // ---- contents ----
@@ -301,9 +420,9 @@ impl FileSystem {
             return Err(Error::OnlyInCloud);
         }
         let c = Arc::new(if h.inode.is_compressed() {
-            Contents::Compressed(self.vol.unpacked(&h.inode)?)
+            Contents::Compressed(h.moment.vol.unpacked(&h.inode)?)
         } else {
-            Contents::Plain(self.vol.contents(&h.inode)?)
+            Contents::Plain(h.moment.vol.contents(&h.inode)?)
         });
         *known = Some(c.clone());
         Ok(c)
