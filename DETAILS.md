@@ -4,7 +4,9 @@ The basics are in the [README](README.md).
 
 ## If something goes wrong
 
-The log file is `C:\Program Files\HFS Drive\log.txt`. The page "About HFS Drive" has a link to it.
+The page "About HFS Drive" can save a report about an error. It is a text file with the version of Windows, the model, size and layout of the connected disks, and the end of the log. You can read it before you pass it on. Connect the drive that causes trouble first.
+
+The whole log is in `C:\Program Files\HFS Drive\log.txt`. The same page has a link to it.
 
 You can also open HFS Drive in the start menu. The symbol next to the clock shows why a drive can only be read.
 
@@ -38,6 +40,7 @@ hfsdrive eject E:            ejects a drive
 hfsdrive write E: on         allows writing (or: off)
 hfsdrive unlock NAME         asks for the password of an encrypted drive
 hfsdrive mount IMAGE E:      opens a disk image for reading until it is ejected
+hfsdrive report              shows the report about an error
 ```
 
 ## Building

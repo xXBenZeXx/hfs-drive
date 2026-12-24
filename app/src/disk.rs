@@ -220,7 +220,17 @@ pub fn request_eject(path: &str) -> io::Result<()> {
         if r == CR_SUCCESS && veto == PNP_VetoTypeUnknown {
             return Ok(());
         }
-        Err(io::Error::other(format!("Windows refused (result {r}, reason {veto}, {})", win::text(&name))))
+        Err(io::Error::other(format!("Windows refused (result {r}, reason {veto}, {})", who(&win::text(&name)))))
+    }
+}
+
+/// Who has refused something, for the log. The last part of a device name is its serial number,
+/// and a path can contain the name of the user.
+fn who(name: &str) -> &str {
+    match name.rsplit_once('\\') {
+        Some((_, file)) if name.contains(":\\") => file,
+        Some((device, _)) => device,
+        None => name,
     }
 }
 
@@ -380,5 +390,18 @@ impl Drop for Watch {
             CM_Unregister_Notification(self.registration);
             drop(Box::from_raw(self.listener));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::who;
+
+    #[test]
+    fn serial_numbers_stay_out_of_the_log() {
+        assert_eq!(who("USBSTOR\\Disk&Ven_Samsung&Prod_Flash_Drive\\0123456789ABCDEF&0"), "USBSTOR\\Disk&Ven_Samsung&Prod_Flash_Drive");
+        assert_eq!(who("C:\\Users\\Erika Muster\\Programme\\Editor.exe"), "Editor.exe");
+        assert_eq!(who("HfsDrive"), "HfsDrive");
+        assert_eq!(who(""), "");
     }
 }

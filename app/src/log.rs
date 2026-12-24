@@ -10,6 +10,11 @@ const MAX_SIZE: u64 = 512 * 1024;
 
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// The log of programs without administrator rights. They cannot write next to the program.
+pub fn file_of_user() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("HFS Drive").join("log.txt")
+}
+
 /// Writes to this file from now on instead of the console.
 pub fn to_file(path: PathBuf) {
     *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
@@ -40,7 +45,8 @@ pub fn catch_crashes() {
     unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
 }
 
-fn now() -> String {
+/// Date and time, as they are in front of every line.
+pub fn now() -> String {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let mut t = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) };

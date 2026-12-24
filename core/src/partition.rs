@@ -178,6 +178,21 @@ fn read_apm(dev: &dyn BlockDevice) -> io::Result<Option<Vec<Partition>>> {
     Ok(None)
 }
 
+/// Whether the partition table of ordinary PCs is in use, if this is the first sector. Programs that
+/// write one do not always erase another table that was there before. Next to a GPT, it only
+/// protects that and says so, and on disks for old Macs the sector starts with "ER".
+fn is_mbr_in_use(b: &[u8; 512], sectors: u64) -> bool {
+    const PROTECTS_GPT: u8 = 0xEE;
+    let entries = || b[446..510].chunks_exact(16);
+    let fits = |e: &[u8]| {
+        let (first, count) = (u64::from(le32(e, 8)), le32(e, 12));
+        e[4] != 0 && e[4] != PROTECTS_GPT && (1..sectors).contains(&first) && count != 0
+    };
+    // A program that starts the computer can be there instead. It hardly ever looks like this.
+    let is_table = entries().all(|e| e[0] & 0x7F == 0 && (e[4] == 0 || fits(e))) && entries().any(fits);
+    is_table && b[510..] == [0x55, 0xAA] && b[..2] != *b"ER"
+}
+
 fn read_mbr(dev: &dyn BlockDevice) -> io::Result<Option<Vec<Partition>>> {
     let mut b = [0u8; 512];
     dev.read_at(0, &mut b)?;
@@ -212,8 +227,13 @@ pub fn scan(dev: &dyn BlockDevice) -> io::Result<Vec<Partition>> {
     }
     let whole =
         |content| Partition { index: 0, offset: 0, len: dev.size(), scheme: Scheme::None, content, mark: Vec::new() };
-    // USB adapters sometimes change the sector size a disk was partitioned with, so try both.
     let native = u64::from(dev.sector_size());
+    let mut first = [0u8; 512];
+    dev.read_at(0, &mut first)?;
+    if is_mbr_in_use(&first, dev.size() / native) {
+        return Ok(read_mbr(dev)?.unwrap_or_default());
+    }
+    // USB adapters sometimes change the sector size a disk was partitioned with, so try both.
     for sector in [native, if native == 4096 { 512 } else { 4096 }] {
         if let Some(p) = read_gpt(dev, sector)? {
             return Ok(p);

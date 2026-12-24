@@ -1,7 +1,10 @@
 //! Questions and messages in the look of Windows.
 
-use crate::text;
 use crate::win::{chars, wide};
+use crate::{t, text};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::*;
@@ -14,7 +17,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const NOTHING: i32 = 2;
 /// The user clicked on the link to the page about this program.
 pub const ABOUT: i32 = 3;
-/// First number that can be used for choices.
+/// The user wants to have a report about an error.
+pub const REPORT: i32 = 99;
+/// First number that can be used for other choices.
 pub const CHOICE: i32 = 100;
 
 #[derive(Default)]
@@ -50,6 +55,11 @@ pub fn open(target: &str) {
     unsafe { ShellExecuteW(null_mut(), null(), wide(target).as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
 
+/// Shows a file in the Explorer, so that it can be passed on from there.
+pub fn show_file(file: &Path) {
+    let _ = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
+}
+
 unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, about: isize) -> i32 {
     match event {
         TDN_CREATED => unsafe {
@@ -73,6 +83,16 @@ unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, ab
 }
 
 impl Dialog {
+    /// Adds the offer to save a report about an error.
+    pub fn with_report(mut self) -> Dialog {
+        self.choices.push((
+            REPORT,
+            t!("Save a report about an error", "Fehlerbericht speichern"),
+            t!("A text file that can be passed on. Without passwords and names of files.", "Eine Textdatei zum Weitergeben, ohne Passwörter und Dateinamen."),
+        ));
+        self
+    }
+
     /// Shows the dialog and returns the number of the choice, [`NOTHING`] or [`ABOUT`].
     pub fn show(&self) -> i32 {
         if OPEN.swap(1, Ordering::Relaxed) != 0 {
@@ -105,7 +125,7 @@ impl Dialog {
             hwndParent: null_mut(),
             hInstance: null_mut(),
             dwFlags: flags,
-            dwCommonButtons: if buttons.is_empty() { TDCBF_CLOSE_BUTTON } else { TDCBF_CANCEL_BUTTON },
+            dwCommonButtons: if self.choices.iter().all(|c| c.0 == REPORT) { TDCBF_CLOSE_BUTTON } else { TDCBF_CANCEL_BUTTON },
             pszWindowTitle: pointer(&title),
             Anonymous1: icon,
             pszMainInstruction: pointer(&headline),
@@ -133,7 +153,7 @@ impl Dialog {
         }
         match chosen {
             _ if about => ABOUT,
-            c if c >= CHOICE => c,
+            c if c >= REPORT => c,
             _ => NOTHING,
         }
     }

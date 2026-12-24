@@ -4,6 +4,8 @@ mod support;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::corestorage::CoreStorage;
+use hfsplus::describe::{self, Known};
+use hfsplus::device::BlockDevice;
 use hfsplus::fs;
 use hfsplus::partition::{Content, scan};
 use hfsplus::volume::ReadOnly;
@@ -548,6 +550,8 @@ fn damaged_drives_do_no_harm() {
         if !matches!(scan(&*dev).unwrap()[..], [ref p] if p.content == Content::CoreStorage) {
             continue;
         }
+        let disk: Arc<dyn BlockDevice> = dev.clone();
+        assert!(!describe::volumes(&disk, &scan(&*dev).unwrap()[0], &|_| Known::default()).is_empty());
         let Ok(c) = container(&dev) else { continue };
         let _ = (c.volumes(), c.password_hint(0));
         if let Ok(fs) = open(&dev, rng.below(2) == 0) {

@@ -15,6 +15,7 @@
 //! * [`fs`]: paths, open files and Windows names on top of a volume
 //! * [`apfs`]: the same for APFS, with layers of its own
 //! * [`any`]: one face for both formats
+//! * [`describe`]: facts about a disk for a report about an error
 #![forbid(unsafe_code)]
 
 pub mod any;
@@ -27,6 +28,7 @@ pub mod corestorage;
 mod crafted;
 pub mod crypt;
 pub mod decmpfs;
+pub mod describe;
 pub mod device;
 pub mod error;
 pub mod format;

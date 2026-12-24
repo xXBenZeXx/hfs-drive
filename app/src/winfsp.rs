@@ -219,6 +219,13 @@ api! {
     delete_dir_buffer = "FspFileSystemDeleteDirectoryBuffer": fn(*mut *mut c_void);
 }
 
+/// The version of WinFsp that is installed.
+pub fn version() -> io::Result<String> {
+    let mut version = 0;
+    unsafe { (Api::get()?.version)(&mut version) };
+    Ok(format!("{}.{}", version >> 16, version & 0xFFFF))
+}
+
 /// Oldest version with everything this program relies on (2.0).
 const MIN_VERSION: u32 = 2 << 16;
 

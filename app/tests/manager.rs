@@ -454,6 +454,75 @@ fn an_encrypted_hfs_volume() {
     fsck("ejected", drive.open(&now()));
 }
 
+/// A disk that never answers.
+struct Stuck(Arc<(Mutex<bool>, Condvar)>);
+
+impl Source for Stuck {
+    fn info(&self) -> DiskInfo {
+        DiskInfo { name: "Broken Disk".into(), external: true, removable_media: false }
+    }
+    fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
+        let (over, changed) = &*self.0;
+        drop(changed.wait_while(over.lock().unwrap(), |over| !*over).unwrap());
+        Err(io::Error::from_raw_os_error(23))
+    }
+}
+
+/// Everything the service adds to a report about an error. It is meant to be passed on.
+#[test]
+fn facts_for_a_report() {
+    let (dev, fs) = mount(image("small512"), true);
+    fs.set_label(&w("Familie Muster")).unwrap();
+    fs.put("\\Steuer.pdf", b"streng geheim");
+    fs.unmount().unwrap();
+    let mut e = Encryption::with(&["Minka"]);
+    e.hint = "Name der Katze".into();
+    let drive = Plan { name: "Privat", ..Plan::new(&dev.snapshot(), Some(e)) }.build();
+    let disk = Fake::new(gpt(512, &[(EFI, &[0; 65536]), (CORE_STORAGE, &drive.bytes()), (HFS, &[0xA5; 65536])]));
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let s = pc.wait("both volumes", |s| s.entries.len() == 2 && matches!(s.entries[1].state, State::Failed(_)));
+    let check = |lines: &[String], expected: &[&str]| {
+        let text = lines.join("\n");
+        for word in ["Muster", "Steuer", "Minka", "Katze", "Privat", "streng"] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+        for e in expected {
+            assert!(text.contains(e), "{e} is missing: {text}");
+        }
+    };
+    let patience = Duration::from_secs(20);
+    check(&pc.manager.describe(patience), &[
+        "disk 1: Fake Disk, external\n", " bytes in sectors of 512\n", "CoreStorage", "needs a password",
+        "first sector: 0000, types EE 00 00 00, mark 55AA, then \"EFI PART\"",
+        "1.2.0: Encrypted, letter -, writing is allowed: false, 0 open files",
+        "1.3: Failed(Damaged)", "does not open: the volume is damaged: no HFS+ volume header (signature A5A5, version 42405)",
+    ]);
+    assert_eq!(pc.manager.unlock(&s.entries[0].key, password("Minka")), Reply::Done);
+    let open = pc.drives(1).remove(0);
+    let file = fs::File::open(root(&open).join("Steuer.pdf")).unwrap();
+    let state = format!("1.2.0: Ready(Some(Requested)), letter {}, writing is allowed: false, 1 open files", open.letter.unwrap());
+    check(&pc.manager.describe(patience), &["volume 0: header: signature 482B", &state]);
+    drop(file);
+
+    // One that does not answer must not hold up the others.
+    let over = Arc::new((Mutex::new(false), Condvar::new()));
+    pc.manager.add("stuck".into(), Box::new(Stuck(over.clone())));
+    let start = Instant::now();
+    check(&pc.manager.describe(Duration::from_millis(1500)), &["disk 1: Fake Disk", "disk 2: no answer ("]);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    *over.0.lock().unwrap() = true;
+    over.1.notify_all();
+    check(&pc.manager.describe(patience), &["disk 2: Broken Disk, external\n  cannot be opened: "]);
+
+    // The same through the connection to the other programs.
+    let pipe = format!("\\\\.\\pipe\\HfsDriveTest-describe-{}", std::process::id());
+    let (server, name) = (pc.manager.clone(), pipe.clone());
+    std::thread::spawn(move || pipe::serve(server, &name));
+    let lines = (0..50).find_map(|_| pipe::describe(&pipe).map_err(|_| std::thread::sleep(Duration::from_millis(50))).ok());
+    check(&lines.expect("an answer"), &["disk 1: Fake Disk, external\n", &state.replace("1 open", "0 open"), "disk 2: Broken Disk"]);
+}
+
 /// The startup disk of a Mac can have two volumes with the same passwords.
 #[test]
 fn encrypted_volumes_that_belong_together() {

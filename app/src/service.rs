@@ -140,6 +140,20 @@ fn wait_for(service: &Handle, state: u32) -> io::Result<()> {
     }
 }
 
+/// Whether the service runs, for a report about an error.
+pub fn state() -> io::Result<String> {
+    let mut s: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    unsafe {
+        let manager = Handle::check(OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT))?;
+        let service = Handle::check(OpenServiceW(manager.0, wide(NAME).as_ptr(), SERVICE_QUERY_STATUS))?;
+        win::ok(QueryServiceStatus(service.0, &mut s))?;
+    }
+    Ok(match s.dwCurrentState {
+        SERVICE_RUNNING => "runs".into(),
+        other => format!("does not run (state {other}, exit code {})", s.dwWin32ExitCode),
+    })
+}
+
 /// Registers this program as a service, or updates an older registration, and starts it.
 pub fn install() -> io::Result<()> {
     let command = wide(format!("\"{}\" service", std::env::current_exe()?.display()));

@@ -1,7 +1,7 @@
 //! The connection between the background service and the programs of the users.
 
 use crate::manager::Manager;
-use crate::protocol::{LONGEST_REQUEST, Reply, Request, Snapshot};
+use crate::protocol::{LONGEST_REQUEST, Reply, Request, Snapshot, encode_lines};
 use crate::win::{self, Owned, wide};
 use std::io;
 use std::ptr::{null, null_mut};
@@ -24,6 +24,8 @@ const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 const MOST_CONNECTIONS: usize = 100;
 /// A sign of life for programs that wait for changes. It also shows whether they still exist.
 const HEARTBEAT: Duration = Duration::from_secs(30);
+/// Time for all disks to describe themselves. One with bad spots can be slow.
+const PATIENCE: Duration = Duration::from_secs(15);
 
 fn offer(name: &str, first: bool) -> io::Result<Owned> {
     unsafe {
@@ -97,6 +99,10 @@ fn answer(pipe: &Owned, m: &Manager) -> io::Result<()> {
         }
         Request::List => {
             send(pipe, &m.board().snapshot().encode())?;
+            return finish(pipe);
+        }
+        Request::Describe => {
+            send(pipe, &encode_lines(&m.describe(PATIENCE)))?;
             return finish(pipe);
         }
         Request::Eject { key, force } => m.eject(&key, force),
@@ -242,6 +248,19 @@ impl Client {
 
 pub fn list(name: &str) -> io::Result<Snapshot> {
     Client::connect(name, &Request::List)?.snapshot()
+}
+
+/// Facts about all disks, for a report about an error.
+pub fn describe(name: &str) -> io::Result<Vec<String>> {
+    let mut c = Client::connect(name, &Request::Describe)?;
+    let mut out = Vec::new();
+    loop {
+        let line = c.lines.next(&c.pipe, 1 << 16)?;
+        if line.is_empty() {
+            return Ok(out);
+        }
+        out.push(line.to_string());
+    }
 }
 
 /// Sends a command and waits until it was carried out.

@@ -36,7 +36,11 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 - Files that are only in iCloud cannot be opened, because they are not on the drive.
 - On a Mac's startup disk, your files are in the volume with "Data" in its name.
 
-Something is missing or does not work? See [more details](DETAILS.md).
+Anything else is in the [details](DETAILS.md).
+
+## If something does not work
+
+Click the symbol, choose "About HFS Drive" and then "Save a report about an error". This makes a text file on the desktop that helps to find the cause. It contains no passwords and no names of your files or drives. Pass it on with a few words about what happened.
 
 ## Licence
 

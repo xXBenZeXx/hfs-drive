@@ -12,6 +12,7 @@ use crate::winfsp::Api;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::crypt::Key;
+use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::partition::{self, Content, Partition};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -204,6 +205,7 @@ enum Message {
     Sleep(Sender<()>),
     WakeUp,
     Stop,
+    Describe(Sender<Vec<String>>),
 }
 
 /// A volume.
@@ -306,6 +308,9 @@ impl Worker {
                     let _ = done.send(());
                 }
                 Ok(Message::WakeUp) => {}
+                Ok(Message::Describe(reply)) => {
+                    let _ = reply.send(self.describe());
+                }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     for i in 0..self.slots.len() {
                         let _ = self.unmount(i);
@@ -322,6 +327,45 @@ impl Worker {
             }
         }
         self.shared.board.withdraw(self.number);
+    }
+
+    /// Facts about the disk and what is on it, for a report about an error. Nothing private.
+    fn describe(&self) -> Vec<String> {
+        let i = &self.info;
+        let marks = [(i.external, ", external"), (i.removable_media, ", removable media"), (self.source.is_write_protected(), ", write-protected")];
+        let marks: String = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
+        let mut out = vec![format!("disk {}: {}{marks}", self.number, i.name)];
+        let disk = match self.source.open(false) {
+            Ok(d) => d,
+            Err(e) => {
+                out.push(format!("  cannot be opened: {e}"));
+                return out;
+            }
+        };
+        out.push(format!("  {} bytes in sectors of {}", disk.size(), disk.sector_size()));
+        out.push(format!("  first sector: {}", describe::tables(&*disk)));
+        let parts = partition::scan(&*disk).unwrap_or_else(|e| {
+            out.push(format!("  the partitions cannot be read: {e}"));
+            Vec::new()
+        });
+        for p in &parts {
+            out.push(format!("  {}", describe::entry(p)));
+            let known = |number| {
+                let slot = self.slots.iter().find(|s| s.part == *p && s.number == number);
+                slot.map_or(Known::default(), |s| Known { is_open: s.drive.is_some(), key: s.unlocked.clone() })
+            };
+            let facts = guarded(|| Ok(describe::volumes(&disk, p, &known)));
+            out.extend(facts.unwrap_or_else(|e| vec![e.to_string()]).iter().map(|l| format!("    {l}")));
+        }
+        for s in &self.slots {
+            let e = &s.entry;
+            let files = s.drive.as_ref().map_or(0, |d| d.files_in_use());
+            out.push(format!(
+                "  {}: {:?}, letter {}, writing is allowed: {}, {files} open files",
+                e.key, e.state, e.letter.unwrap_or('-'), e.write
+            ));
+        }
+        out
     }
 
     fn publish(&mut self) {
@@ -890,6 +934,25 @@ impl Manager {
 
     pub fn set_write(&self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
         self.ask(key, |reply| Message::Write { key: key.into(), on, force, admin, reply })
+    }
+
+    /// Facts about all disks for a report about an error, see [`describe`]. A disk that does not
+    /// answer in time is worth a line as well.
+    pub fn describe(&self, at_most: Duration) -> Vec<String> {
+        let answers: BTreeMap<u32, Receiver<Vec<String>>> = lock(&self.disks)
+            .values()
+            .map(|d| {
+                let (tx, rx) = mpsc::channel();
+                let _ = d.sender.send(Message::Describe(tx));
+                (d.number, rx)
+            })
+            .collect();
+        let end = std::time::Instant::now() + at_most;
+        let answer = |(number, rx): (u32, Receiver<Vec<String>>)| {
+            let rest = end.saturating_duration_since(std::time::Instant::now());
+            rx.recv_timeout(rest).unwrap_or_else(|e| vec![format!("disk {number}: no answer ({e})")])
+        };
+        answers.into_iter().flat_map(answer).collect()
     }
 
     /// Brings everything to disk before the computer sleeps.

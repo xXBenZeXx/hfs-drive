@@ -9,10 +9,12 @@ use hfsplus::format::{mac_date, mac_now};
 use hfsplus::fs::{Basics, Entry, Info};
 use hfsplus::volume::ReadOnly;
 use std::cell::UnsafeCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -30,6 +32,8 @@ type Ctx = *mut c_void;
 /// stored on the drive belong to accounts on the Mac and mean nothing here.
 const SECURITY: &str = "O:BAG:BAD:P(A;;FA;;;WD)";
 const FILE_DIRECTORY_FILE: u32 = 1;
+/// So many different problems with files are written into the log for every drive.
+const MOST_NOTES: usize = 50;
 const CHANGES_CONTENT: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
 const USES_CONTENT: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE;
 
@@ -39,12 +43,26 @@ fn new_date(windows: u64) -> Option<u32> {
     (windows != 0 && windows <= i64::MAX as u64).then(|| mac_date(windows))
 }
 
-/// A Windows error code for the result of an operation.
-struct Status(NTSTATUS);
+/// Why an operation did not work.
+enum Status {
+    /// A Windows error code.
+    Code(NTSTATUS),
+    Failed(Error),
+}
 
 impl From<Error> for Status {
     fn from(e: Error) -> Self {
-        Status(match &e {
+        Status::Failed(e)
+    }
+}
+
+impl Status {
+    fn code(&self) -> NTSTATUS {
+        let e = match self {
+            Status::Code(c) => return *c,
+            Status::Failed(e) => e,
+        };
+        match e {
             Error::Io(e) => match e.raw_os_error().map(|c| c as u32) {
                 Some(ERROR_DEVICE_NOT_CONNECTED | ERROR_NO_SUCH_DEVICE | ERROR_FILE_NOT_FOUND | ERROR_DEV_NOT_EXIST) => {
                     STATUS_NO_SUCH_DEVICE
@@ -69,7 +87,7 @@ impl From<Error> for Status {
             Error::NameTooLong => STATUS_NAME_TOO_LONG,
             Error::NotADirectory => STATUS_NOT_A_DIRECTORY,
             Error::IsADirectory => STATUS_FILE_IS_A_DIRECTORY,
-        })
+        }
     }
 }
 
@@ -87,6 +105,23 @@ struct Shared {
     lost_data: AtomicBool,
     /// WinFsp ended the drive on its own, for example because it was uninstalled.
     gone: AtomicBool,
+    /// Problems with files that are already in the log.
+    noted: Mutex<HashSet<String>>,
+}
+
+impl Shared {
+    /// Writes a problem with a file into the log, unless it is a normal answer to a program. The
+    /// name of the file is nobody's business. Programs try again and again, so once is enough.
+    fn note(&self, e: &Error) {
+        if !matches!(e, Error::Io(_) | Error::Corrupt(_) | Error::Unsupported(_)) {
+            return;
+        }
+        let text = e.to_string();
+        let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() < MOST_NOTES && noted.insert(text.clone()) {
+            crate::log!("a file or folder could not be used: {text}");
+        }
+    }
 }
 
 /// An open file or folder, as WinFsp hands it back to every callback.
@@ -104,7 +139,12 @@ fn guard(fs: Fs, f: impl FnOnce(&Shared) -> Outcome) -> NTSTATUS {
     let shared = unsafe { &*(*fs).user_context.cast::<Shared>() };
     match catch_unwind(AssertUnwindSafe(|| f(shared))) {
         Ok(Ok(())) => STATUS_SUCCESS,
-        Ok(Err(Status(s))) => s,
+        Ok(Err(status)) => {
+            if let Status::Failed(e) = &status {
+                shared.note(e);
+            }
+            status.code()
+        }
         Err(_) => {
             let _ = catch_unwind(AssertUnwindSafe(|| shared.fs.give_up()));
             STATUS_INTERNAL_ERROR
@@ -175,7 +215,7 @@ unsafe fn put_security(s: &Shared, out: *mut c_void, size: *mut usize) -> Outcom
     unsafe {
         let room = size.replace(s.security.len());
         if room < s.security.len() {
-            return Err(Status(STATUS_BUFFER_OVERFLOW));
+            return Err(Status::Code(STATUS_BUFFER_OVERFLOW));
         }
         if !out.is_null() {
             std::ptr::copy_nonoverlapping(s.security.as_ptr(), out.cast(), s.security.len());
@@ -283,7 +323,7 @@ unsafe extern "system" fn create(
     guard(fs, |s| unsafe {
         let name = chars(name);
         if is_unwanted(name) {
-            return Err(Status(STATUS_ACCESS_DENIED));
+            return Err(Status::Code(STATUS_ACCESS_DENIED));
         }
         let basics = Basics {
             hidden: Some(attr & FILE_ATTRIBUTE_HIDDEN != 0),
@@ -384,7 +424,7 @@ unsafe extern "system" fn read(fs: Fs, ctx: Ctx, buf: *mut u8, off: u64, len: u3
         let buf = std::slice::from_raw_parts_mut(buf, len as usize);
         let n = s.fs.read(&opened(ctx).handle, off, buf)?;
         *done = n as u32;
-        if n == 0 && len > 0 { Err(Status(STATUS_END_OF_FILE)) } else { Ok(()) }
+        if n == 0 && len > 0 { Err(Status::Code(STATUS_END_OF_FILE)) } else { Ok(()) }
     })
 }
 
@@ -522,7 +562,7 @@ unsafe extern "system" fn read_directory(
             }
         }
         if status < 0 {
-            return Err(Status(status));
+            return Err(Status::Code(status));
         }
         (s.api.read_dir_buffer)(o.listing.get(), marker, buf, len, done);
         Ok(())
@@ -670,6 +710,7 @@ impl Drive {
             in_use: AtomicUsize::new(0),
             lost_data: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            noted: Mutex::default(),
         });
         let mut raw = null_mut();
         unsafe {

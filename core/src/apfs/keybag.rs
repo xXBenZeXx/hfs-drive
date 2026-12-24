@@ -135,6 +135,13 @@ impl Keybag {
         Err(Error::WrongPassword)
     }
 
+    /// Which kinds of entries there are for a volume: here, and in its own keybag.
+    pub fn kinds(&self, volume: &Id) -> String {
+        let here: Vec<u16> = self.entries.iter().filter(|e| e.id == *volume).map(|e| e.kind).collect();
+        let own = self.of_volume(volume).map(|l| l.iter().map(|e| e.kind).collect::<Vec<_>>());
+        format!("{here:?}, {}", own.map_or_else(|e| e.to_string(), |l| format!("{l:?}")))
+    }
+
     /// What the owner has written down to remember the password. Empty if there is nothing.
     pub fn hint(&self, volume: &Id) -> String {
         let entries = self.of_volume(volume).unwrap_or_default();

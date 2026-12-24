@@ -6,6 +6,7 @@ use super::tree::ObjectMap;
 use super::volume::Volume;
 use crate::bytes::*;
 use crate::crypt::{Id, Key};
+use crate::describe::{Known, outcome};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use std::sync::Arc;
@@ -150,6 +151,44 @@ impl Container {
         }
         let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid(), None)?);
         Ok(Container { blocks: blocks.clone(), head, map })
+    }
+
+    /// See [`describe`](crate::describe).
+    pub(crate) fn describe(dev: Arc<dyn BlockDevice>, known: &dyn Fn(Option<usize>) -> Known) -> Vec<String> {
+        let mut b = [0u8; 4096];
+        let mut out = vec![match dev.read_at(0, &mut b) {
+            Err(e) => format!("start: {e}"),
+            Ok(()) => format!(
+                "start: signature {}, {} blocks of {}, features {:#x} {:#x} {:#x}, change {}, checkpoints {:#x} at {}",
+                b[32..36].escape_ascii(), le64(&b, 40), le32(&b, 36), le64(&b, 48), le64(&b, 56), le64(&b, 64), le64(&b, 16),
+                le32(&b, 104), le64(&b, 112)
+            ),
+        }];
+        let container = Container::open(dev);
+        out.push(outcome(&container));
+        let Ok(c) = container else { return out };
+        let keys = c.keybag();
+        let free = c.free().map_or("unknown".into(), |n| n.to_string());
+        out.push(format!("newest change {}, complete: {}, free bytes: {free}", c.xid(), c.is_complete()));
+        for (i, volume) in c.volumes() {
+            let head = match volume {
+                Ok(h) => h,
+                Err(e) => {
+                    out.push(format!("volume {i}: {e}"));
+                    continue;
+                }
+            };
+            let h = &head.0;
+            out.push(format!(
+                "volume {i}: role {:#x}, features {:#x} {:#x} {:#x}, flags {:#x}, encryption is changing: {}, {} snapshots, {}",
+                le16(h, 964), le64(h, 40), le64(h, 48), le64(h, 56), le64(h, 264), head.is_half_encrypted(), le64(h, 216),
+                outcome(&Volume::open(&c, i, known(Some(i)).key.as_ref()))
+            ));
+            if head.is_encrypted() {
+                out.push(format!("volume {i}: keys {}", keys.as_ref().map_or_else(Error::to_string, |k| k.kinds(&head.uuid()))));
+            }
+        }
+        out
     }
 
     fn is_complete(&self) -> bool {

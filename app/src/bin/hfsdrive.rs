@@ -5,7 +5,7 @@ use hfsdrive::manager::{Image, Manager};
 use hfsdrive::protocol::{Entry, PIPE, Password, Reply, Request};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
-use hfsdrive::{log, pipe, service, t, text};
+use hfsdrive::{log, pipe, report, service, t, text};
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::partition;
@@ -26,6 +26,7 @@ hfsdrive write E: on             allows writing to a drive (or: off)
 hfsdrive unlock NAME             asks for the password of an encrypted drive
 hfsdrive mount IMAGE E: [--write]
                                  opens a disk image until it is ejected
+hfsdrive report                  shows a report that helps to find an error
 Add --force to go on although files are open.",
         "hfsdrive list                    zeigt alle Mac-Laufwerke
 hfsdrive eject E:                wirft ein Laufwerk aus
@@ -33,6 +34,7 @@ hfsdrive write E: on             erlaubt Schreiben auf ein Laufwerk (oder: off)
 hfsdrive unlock NAME             fragt nach dem Passwort eines verschlüsselten Laufwerks
 hfsdrive mount ABBILD E: [--write]
                                  öffnet ein Datenträgerabbild, bis es ausgeworfen wird
+hfsdrive report                  zeigt einen Bericht, der beim Finden von Fehlern hilft
 Mit --force geht es auch weiter, wenn noch Dateien geöffnet sind.",
     )
 }
@@ -190,6 +192,10 @@ fn run(args: &[&str]) -> Result<(), Failure> {
             for e in list()? {
                 println!("{}  {}  {}\n    {}", text::name(&e), text::size(e.size), text::state(&e), text::explanation(&e));
             }
+            Ok(())
+        }
+        ["report"] => {
+            print!("{}", report::text());
             Ok(())
         }
         ["eject", name] => {

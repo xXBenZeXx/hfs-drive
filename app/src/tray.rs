@@ -1,15 +1,17 @@
 //! The symbol next to the clock. It shows which Mac drives are there and carries out what the
 //! user wants. The work itself is done by the background service.
 
-use crate::dialog::{self, ABOUT, CHOICE, Dialog};
+use crate::dialog::{self, ABOUT, CHOICE, Dialog, REPORT};
 use crate::protocol::{Entry, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
-use crate::{password, pipe, t, text};
+use crate::{password, pipe, report, t, text};
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
 use std::io;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, QueryDosDeviceW};
@@ -24,6 +26,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_NEWS: u32 = WM_APP + 2;
 const WM_ANSWER: u32 = WM_APP + 3;
 const WM_CALL: u32 = WM_APP + 4;
+const WM_SAVED: u32 = WM_APP + 5;
 /// Chosen with the keyboard. Missing in the Windows library for Rust.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// Time for the user to read a message although no drive is left.
@@ -627,10 +630,51 @@ fn about_link() -> String {
     t!("<a href=\"about\">About HFS Drive</a>", "<a href=\"about\">Info über HFS Drive</a>")
 }
 
+/// Collects the facts for a report without blocking the symbol.
+fn save_report() {
+    let window = app(|a| a.window) as usize;
+    let (working, finished) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let file = report::save();
+        drop(working);
+        post(window, WM_SAVED, Some(file));
+    });
+    std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+            post(window, WM_SAVED, None::<io::Result<PathBuf>>);
+        }
+    });
+}
+
+/// `None` means that it takes longer than usual.
+fn on_saved(file: Option<io::Result<PathBuf>>) {
+    match file {
+        None => message(
+            &[],
+            &t!("The report is being made", "Der Fehlerbericht wird erstellt"),
+            &t!("A disk responds slowly. This can take a moment.", "Ein Datenträger antwortet langsam. Das kann einen Moment dauern."),
+            false,
+        ),
+        Some(Ok(file)) => {
+            dialog::show_file(&file);
+            message(
+                &[],
+                &t!("The report was saved", "Der Fehlerbericht ist gespeichert"),
+                &t!("The file is selected in the Explorer and can be passed on.", "Die Datei ist im Explorer markiert und kann weitergegeben werden."),
+                false,
+            );
+        }
+        Some(Err(e)) => {
+            let headline = t!("The report could not be saved", "Der Fehlerbericht ließ sich nicht speichern");
+            Dialog { headline, text: e.to_string(), warning: true, ..Dialog::default() }.show();
+        }
+    }
+}
+
 fn show_about() {
     let version = env!("CARGO_PKG_VERSION");
     let (winfsp, link) = (text::WINFSP, text::WINFSP_LINK);
-    Dialog {
+    let d = Dialog {
         headline: format!("{} {version}", text::NAME),
         text: t!(
             "Shows drives with the Mac formats Mac OS Extended (HFS+) and APFS in the Explorer.\n\nUses {winfsp}\n<a href=\"{link}\">{link}</a>",
@@ -638,8 +682,10 @@ fn show_about() {
         ),
         footer: t!("<a href=\"log\">Open the log file</a>", "<a href=\"log\">Protokolldatei öffnen</a>"),
         ..Dialog::default()
+    };
+    if d.with_report().show() == REPORT {
+        save_report();
     }
-    .show();
 }
 
 /// Everything about one volume.
@@ -670,8 +716,12 @@ fn show_entry(e: &Entry) {
         };
         d.choices.push((CHOICE + *a as i32, name, note));
     }
+    if matches!(e.state, State::Failed(_)) {
+        d = d.with_report();
+    }
     match d.show() {
         ABOUT => show_about(),
+        REPORT => save_report(),
         n => {
             if let Some(a) = choices.into_iter().find(|a| CHOICE + *a as i32 == n) {
                 run_action(a, e);
@@ -686,8 +736,12 @@ fn show_all() {
         return;
     }
     let Some(list) = app(|a| a.snapshot.as_ref().map(|s| s.entries.clone())) else {
-        Dialog { headline: text::NAME.into(), text: text::no_service(), warning: true, footer: about_link(), ..Dialog::default() }.show();
-        return;
+        let d = Dialog { headline: text::NAME.into(), text: text::no_service(), warning: true, footer: about_link(), ..Dialog::default() };
+        return match d.with_report().show() {
+            ABOUT => show_about(),
+            REPORT => save_report(),
+            _ => {}
+        };
     };
     if let [only] = &list[..] {
         return show_entry(only);
@@ -755,6 +809,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         },
         WM_NEWS => on_news(*unsafe { Box::from_raw(l as *mut Option<Snapshot>) }),
         WM_ANSWER => on_answer(*unsafe { Box::from_raw(l as *mut Answer) }),
+        WM_SAVED => on_saved(*unsafe { Box::from_raw(l as *mut Option<io::Result<PathBuf>>) }),
         WM_CALL => {
             let call = Call::from_number(w);
             let ready = app(|a| {

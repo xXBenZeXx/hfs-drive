@@ -270,6 +270,12 @@ impl Snapshot {
     }
 }
 
+/// Lines of text, with an empty one at the end.
+pub fn encode_lines(lines: &[String]) -> String {
+    let lines = lines.iter().map(|l| plain(l)).filter(|l| !l.is_empty());
+    lines.map(|l| l + "\n").collect::<String>() + "\n"
+}
+
 impl Reply {
     pub fn encode(&self) -> String {
         match self {
@@ -307,6 +313,8 @@ pub enum Request {
     Open { key: String },
     Write { key: String, on: bool, force: bool },
     Unlock { key: String, password: Password },
+    /// Asks for facts about all disks, for a report about an error.
+    Describe,
 }
 
 impl Request {
@@ -317,6 +325,7 @@ impl Request {
         *line += &match self {
             Request::Watch(letters) => format!("watch\t{letters}"),
             Request::List => "list".into(),
+            Request::Describe => "describe".into(),
             Request::Eject { key, force } => format!("eject\t{key}\t{}", flag(force)),
             Request::Open { key } => format!("open\t{key}"),
             Request::Write { key, on, force } => format!("write\t{key}\t{}\t{}", flag(on), flag(force)),
@@ -336,6 +345,7 @@ impl Request {
         Some(match f[..] {
             ["watch", letters] => Request::Watch(letters.parse().ok()?),
             ["list"] => Request::List,
+            ["describe"] => Request::Describe,
             ["eject", key, force] => Request::Eject { key: key.into(), force: force == "1" },
             ["open", key] => Request::Open { key: key.into() },
             ["write", key, on, force] => Request::Write { key: key.into(), on: on == "1", force: force == "1" },
@@ -386,6 +396,7 @@ mod tests {
         for r in [
             Request::Watch(0x3FF_FFFF),
             Request::List,
+            Request::Describe,
             Request::Eject { key: "1.2".into(), force: true },
             Request::Open { key: "1.2".into() },
             Request::Write { key: "1.2".into(), on: true, force: false },

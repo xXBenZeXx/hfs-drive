@@ -13,6 +13,7 @@
 
 use crate::bytes::*;
 use crate::crypt::{Cipher, Id, Key, from_password, spellings, unwrap};
+use crate::describe::{self, Known, outcome};
 use crate::device::{BlockDevice, check_range};
 use crate::error::{Error, Result};
 use crate::format::{SIG_HFS_PLUS, SIG_HFSX, VOLUME_HEADER_OFFSET};
@@ -332,6 +333,51 @@ impl CoreStorage {
         Ok(CoreStorage { dev, header, is_damaged, boot, objects, volumes })
     }
 
+    /// See [`describe`](crate::describe).
+    pub(crate) fn describe(
+        dev: Arc<dyn BlockDevice>,
+        boot: Vec<Arc<dyn BlockDevice>>,
+        known: &dyn Fn(Option<usize>) -> Known,
+    ) -> Vec<String> {
+        let mut out = vec![match read_header(&*dev) {
+            Err(e) => format!("header: {e}"),
+            Ok((h, is_copy)) => format!(
+                "header: is the copy: {is_copy}, blocks of {}, units of {}, variant {} {} {}, labels at {:?}",
+                le32(&h, 96), le32(&h, 48), le32(&h, 90), le32(&h, 168), le32(&h, 172),
+                (104..136).step_by(8).map(|o| le64(&h, o)).collect::<Vec<_>>()
+            ),
+        }];
+        let helpers = boot.len();
+        let opened = CoreStorage::open(dev, boot);
+        out.push(format!("{}, {helpers} helper partitions", outcome(&opened)));
+        let Ok(c) = opened else { return out };
+        let newest = c.objects.values().map(Block::change).max().unwrap_or(0);
+        let kinds: Vec<String> = c.objects.iter().map(|(no, b)| format!("{no}:{:x}", b.kind())).collect();
+        out.push(format!("log: newest change {newest}, damaged: {}, objects {}", c.is_damaged, kinds.join(" ")));
+        for (i, no) in c.volumes.iter().enumerate() {
+            let volume = &c.objects[no];
+            let lists = [("pieces", volume.u64(8), kind::PIECES, 40), ("base", volume.u64(40), kind::BASE, 16)];
+            for (what, no, kind, entry) in lists.into_iter().filter(|l| l.1 != 0) {
+                let list = c.object(no, kind).and_then(|b| Ok(b.list(0, 8, entry)?.take(20).map(numbers).collect::<Vec<_>>()));
+                out.push(format!("volume {i}: {what} {}", list.map_or_else(|e| e.to_string(), |l| l.join(" | "))));
+            }
+            let details = c.details(volume).map(|d| format!("{} bytes, writing is refused: {:?}", d.size, d.refused));
+            out.push(format!("volume {i}: {}", details.unwrap_or_else(|e| e.to_string())));
+            let lock = c.keys(volume).and_then(|list| {
+                let lock = list.as_ref().map(Lock::new).transpose()?.flatten();
+                Ok(lock.map_or("not encrypted".into(), |l| format!("encrypted, for {} users", l.users.len())))
+            });
+            out.push(format!("volume {i}: {}", lock.unwrap_or_else(|e| e.to_string())));
+            let known = known(Some(i));
+            let contents = c.contents(i, known.key.as_ref());
+            out.push(format!("volume {i}: {}", outcome(&contents)));
+            if let Ok((contents, _)) = contents {
+                out.extend(describe::hfs(&contents, known.is_open).iter().map(|l| format!("volume {i}: {l}")));
+            }
+        }
+        out
+    }
+
     /// Number of volumes. Nearly always there is only one.
     pub fn count(&self) -> usize {
         self.volumes.len()
@@ -572,6 +618,11 @@ fn read_header(dev: &dyn BlockDevice) -> Result<([u8; HEADER], bool)> {
         }
     }
     Err(problem)
+}
+
+/// The numbers in an entry of a list.
+fn numbers(entry: &[u8]) -> String {
+    entry.chunks_exact(8).map(|n| format!("{:#x}", le64(n, 0))).collect::<Vec<_>>().join(" ")
 }
 
 fn several_disks() -> Error {

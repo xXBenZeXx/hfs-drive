@@ -6,8 +6,10 @@ use hfsplus::Error;
 use hfsplus::any::FileSystem;
 use hfsplus::apfs::blocks::checksum;
 use hfsplus::apfs::container::Container;
+use hfsplus::describe::{self, Known};
 use hfsplus::device::BlockDevice;
 use hfsplus::fs::{Basics, Info};
+use hfsplus::partition::scan;
 use hfsplus::volume::ReadOnly;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -803,7 +805,7 @@ fn damaged_containers_do_no_harm() {
 
     let mut rng = Rng(11);
     let mut opened = 0;
-    for _ in 0..300 {
+    for round in 0..300 {
         let mut disk = good.clone();
         for _ in 0..1 + rng.below(3) {
             let block = &mut disk[meta[rng.below(meta.len())] * BLOCK..][..BLOCK];
@@ -813,6 +815,12 @@ fn damaged_containers_do_no_harm() {
                 block[at] = [0, 0xFF, block[at] ^ 1 << rng.below(8), rng.next() as u8][rng.below(4)];
             }
             seal(block);
+        }
+        if round % 5 == 0 {
+            let dev: Arc<dyn BlockDevice> = MemDevice::new(disk.clone());
+            for p in scan(&*dev).unwrap() {
+                assert!(!describe::volumes(&dev, &p, &|_| Known::default()).is_empty());
+            }
         }
         for n in 0..3 {
             let Ok(fs) = open(disk.clone(), n) else { continue };

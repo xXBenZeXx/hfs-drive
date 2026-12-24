@@ -2,6 +2,7 @@
 
 mod support;
 
+use hfsplus::describe;
 use hfsplus::device::{AlignedDevice, BlockDevice, SectorIo, SubDevice};
 use hfsplus::fs::FileSystem;
 use hfsplus::partition::{Content, Partition, Scheme, scan};
@@ -84,6 +85,51 @@ fn all_kinds_of_partition_tables() {
     }
 }
 
+/// Not every program erases the partition table that was there before.
+#[test]
+fn leftovers_of_another_partition_table() {
+    let (plain, other) = (image("tiny"), vec![0u8; 65536]);
+    let now = mbr(&[(0xAF, &plain), (0x07, &other)]);
+    let expected = [(1, Content::HfsPlus), (2, Content::Other)];
+    let empty_list = {
+        let mut disk = gpt(512, &[(HFS, &other)]);
+        disk[1024..34 * 512].fill(0);
+        disk
+    };
+    for (what, old) in [
+        ("an empty GPT", empty_list),
+        ("a GPT", gpt(512, &[(HFS, &other), (APFS, &other), (HFS, &other)])),
+        ("an APM", apm(&[("Apple_HFS", &other), ("Apple_HFS", &other)])),
+    ] {
+        let mut disk = now.clone();
+        disk[512..60 * 512].copy_from_slice(&old[512..60 * 512]);
+        let disk = MemDevice::new(disk);
+        assert_eq!(contents(&disk), expected, "{what} was there before");
+        use_partition(&disk, &scan(&*disk).unwrap()[0]);
+    }
+
+    // Next to a GPT, the first sector has an entry that protects it. For Windows on a Mac, there
+    // are others as well. The GPT counts, even if somebody has erased that sector.
+    let mut disk = gpt(512, &[(EFI, &other), (HFS, &plain)]);
+    let is_gpt = |disk: &[u8]| scan(&*MemDevice::new(disk.to_vec())).unwrap().iter().map(|p| (p.scheme, p.content)).collect::<Vec<_>>();
+    let expected = [(Scheme::Gpt, Content::Other), (Scheme::Gpt, Content::HfsPlus)];
+    assert_eq!(is_gpt(&disk), expected);
+    disk[462..478].copy_from_slice(&[0x80, 0, 2, 0, 0xAF, 255, 255, 255, 40, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(is_gpt(&disk), expected);
+    disk[..512].fill(0);
+    assert_eq!(is_gpt(&disk), expected);
+    // Here is the program that starts a computer, and it ends with the same mark as a table.
+    disk[..510].copy_from_slice(&Rng(4).bytes(510));
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    assert_eq!(is_gpt(&disk), expected);
+
+    // Some disks for old and new computers have both. The one for Macs says so at the start.
+    let mut disk = apm(&[("Apple_HFS", &plain)]);
+    disk[446..462].copy_from_slice(&[0, 0, 2, 0, 0x0C, 255, 255, 255, 64, 0, 0, 0, 0, 1, 0, 0]);
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    assert_eq!(contents(&MemDevice::new(disk)), [(2, Content::HfsPlus)]);
+}
+
 #[test]
 fn nonsense_in_partition_tables_does_no_harm() {
     let plain = image("tiny");
@@ -94,6 +140,8 @@ fn nonsense_in_partition_tables_does_no_harm() {
         apm(&[("Apple_HFS", part), ("Apple_HFS", part)]),
     ];
     let mut rng = Rng(5);
+    assert_eq!(describe::tables(&*MemDevice::new(disks[1].clone())), "0000, types AF AF 00 00, mark 55AA, then \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\"");
+    assert!(!describe::tables(&*MemDevice::new(Vec::new())).is_empty());
     for good in disks {
         for _ in 0..3000 {
             let mut bad = good.clone();
