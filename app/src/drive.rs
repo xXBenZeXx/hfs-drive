@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -36,6 +36,10 @@ const FILE_DIRECTORY_FILE: u32 = 1;
 const MOST_NOTES: usize = 50;
 const CHANGES_CONTENT: u32 = FILE_WRITE_DATA | FILE_APPEND_DATA;
 const USES_CONTENT: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A new date for a file, if Windows gives one.
 fn new_date(windows: u64) -> Option<u32> {
@@ -105,8 +109,12 @@ struct Shared {
     lost_data: AtomicBool,
     /// WinFsp ended the drive on its own, for example because it was uninstalled.
     gone: AtomicBool,
+    /// Something was read since the last look.
+    used: AtomicBool,
     /// Problems with files that are already in the log.
     noted: Mutex<HashSet<String>>,
+    /// Addresses of everything that is [`Open`].
+    open: Mutex<HashSet<usize>>,
 }
 
 impl Shared {
@@ -117,7 +125,7 @@ impl Shared {
             return;
         }
         let text = e.to_string();
-        let mut noted = self.noted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut noted = lock(&self.noted);
         if noted.len() < MOST_NOTES && noted.insert(text.clone()) {
             crate::log!("a file or folder could not be used: {text}");
         }
@@ -306,6 +314,7 @@ unsafe fn finish_open(
         }
         let open = Open { handle: h, listing: UnsafeCell::new(null_mut()), counted: AtomicBool::new(counted) };
         *ctx = Box::into_raw(Box::new(open)).cast();
+        lock(&s.open).insert(*ctx as usize);
     }
 }
 
@@ -409,6 +418,7 @@ unsafe extern "system" fn cleanup(fs: Fs, ctx: Ctx, name: *const u16, flags: u32
 
 unsafe extern "system" fn close(fs: Fs, ctx: Ctx) {
     guard(fs, |s| unsafe {
+        lock(&s.open).remove(&(ctx as usize));
         let mut o = Box::from_raw(ctx.cast::<Open>());
         if o.counted.swap(false, Ordering::Relaxed) {
             s.in_use.fetch_sub(1, Ordering::Relaxed);
@@ -421,6 +431,7 @@ unsafe extern "system" fn close(fs: Fs, ctx: Ctx) {
 
 unsafe extern "system" fn read(fs: Fs, ctx: Ctx, buf: *mut u8, off: u64, len: u32, done: *mut u32) -> NTSTATUS {
     guard(fs, |s| unsafe {
+        s.used.store(true, Ordering::Relaxed);
         let buf = std::slice::from_raw_parts_mut(buf, len as usize);
         let n = s.fs.read(&opened(ctx).handle, off, buf)?;
         *done = n as u32;
@@ -522,6 +533,7 @@ unsafe extern "system" fn get_security(fs: Fs, _ctx: Ctx, out: *mut c_void, size
 
 /// Everything in a folder, including the entries for the folder itself and the one above.
 fn listing(s: &Shared, o: &Open) -> Result<Vec<Entry>, Error> {
+    s.used.store(true, Ordering::Relaxed);
     let mut list = s.fs.list(&o.handle)?;
     if o.handle.path().len() > 1 {
         let dots = |n: usize| vec![u16::from(b'.'); n];
@@ -710,7 +722,9 @@ impl Drive {
             in_use: AtomicUsize::new(0),
             lost_data: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            used: AtomicBool::new(false),
             noted: Mutex::default(),
+            open: Mutex::default(),
         });
         let mut raw = null_mut();
         unsafe {
@@ -783,6 +797,11 @@ impl Drive {
         self.shared.lost_data.swap(false, Ordering::Relaxed)
     }
 
+    /// Whether something was read since the last call.
+    pub fn take_used(&self) -> bool {
+        self.shared.used.swap(false, Ordering::Relaxed)
+    }
+
     /// The drive no longer works because WinFsp was stopped.
     pub fn is_gone(&self) -> bool {
         self.shared.gone.load(Ordering::Relaxed)
@@ -830,6 +849,12 @@ impl Drive {
                 (self.shared.api.remove_mount_point)(self.raw);
                 (self.shared.api.stop_dispatcher)(self.raw);
                 (self.shared.api.delete)(self.raw);
+                // Windows does not close everything before the end, and nobody will do it afterwards.
+                // Whatever is left would keep the disk or the image in use.
+                for left in lock(&self.shared.open).drain() {
+                    let mut o = Box::from_raw(left as *mut Open);
+                    (self.shared.api.delete_dir_buffer)(o.listing.get_mut());
+                }
             }
             self.raw = null_mut();
         }

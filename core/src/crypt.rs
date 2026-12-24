@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 /// Contents of files are encrypted in units of this size, each of them on its own.
 pub(crate) const UNIT: usize = 512;
 /// Much more than a Mac chooses. A crafted drive must not keep the computer busy for hours.
-const MOST_ROUNDS: u32 = 1 << 24;
+pub(crate) const MOST_ROUNDS: u32 = 1 << 24;
 /// So many pieces of 16 bytes are encrypted at once.
 const AT_ONCE: usize = 32;
 

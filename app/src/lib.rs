@@ -2,6 +2,7 @@
 
 #![cfg(windows)]
 
+pub mod choose;
 pub mod dialog;
 pub mod disk;
 pub mod drive;

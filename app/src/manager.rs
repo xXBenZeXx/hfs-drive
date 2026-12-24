@@ -14,15 +14,17 @@ use hfsplus::any::{Container, FileSystem};
 use hfsplus::crypt::Key;
 use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
-use hfsplus::partition::{self, Content, Partition};
+use hfsplus::image::Image;
+use hfsplus::partition::{self, Content, Partition, Scheme};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 /// How long a command may take. A disk with bad spots can be slow.
@@ -32,15 +34,33 @@ const REMOVAL_PATIENCE: Duration = Duration::from_secs(20);
 const NOTICES: usize = 20;
 /// Seconds after which a computer that wanted to sleep is considered awake.
 const AWAKE_AFTER: u32 = 15;
+/// Seconds between two looks at an image that a Mac may be changing.
+const LOOK_AGAIN: u32 = 10;
+/// Number of the first image. Those of disks always stay below.
+const FIRST_IMAGE: u32 = 10_001;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Where volumes come from: a real disk, or a file for tests.
+/// Where volumes come from: a real disk or an image of one.
 pub trait Source: Send + 'static {
     fn info(&self) -> DiskInfo;
     fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>>;
+    /// Opens an image that has a password.
+    fn unlock(&self, _password: &str) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Whether somebody else can write to it while it is open here.
+    fn can_change(&self) -> bool {
+        false
+    }
+    /// Runs every second.
+    fn rest(&self) {}
+    /// More facts for a report about an error. Nothing private.
+    fn describe(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn has_media(&self) -> bool {
         true
     }
@@ -87,12 +107,60 @@ impl Source for Physical {
     }
 }
 
-/// A disk image that behaves like a disk.
-pub struct Image(pub PathBuf);
+/// A disk image that the user has opened: a file, or a folder with a backup on a NAS.
+pub struct Opened {
+    path: PathBuf,
+    /// Nothing until it could be read for the first time.
+    image: Mutex<Option<Arc<Image>>>,
+}
 
-impl Source for Image {
+impl Opened {
+    pub fn new(path: &Path) -> Opened {
+        Opened { path: path.into(), image: Mutex::default() }
+    }
+    fn image(&self) -> Result<Arc<Image>, Error> {
+        let mut image = lock(&self.image);
+        if let Some(i) = &*image {
+            return Ok(i.clone());
+        }
+        Ok(image.insert(Arc::new(Image::open(&self.path)?)).clone())
+    }
+    fn known(&self) -> Option<Arc<Image>> {
+        lock(&self.image).clone()
+    }
+}
+
+impl Source for Opened {
     fn info(&self) -> DiskInfo {
-        DiskInfo { name: "Image".into(), external: true, removable_media: false }
+        let name = if self.path.is_dir() { self.path.file_stem() } else { self.path.file_name() };
+        let name = name.unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned();
+        DiskInfo { name: "image".into(), image: Some(name), ..DiskInfo::default() }
+    }
+    fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
+        Ok(self.image()?.disk()?)
+    }
+    fn unlock(&self, password: &str) -> Result<(), Error> {
+        self.image()?.unlock(password)
+    }
+    fn can_change(&self) -> bool {
+        self.known().is_some_and(|i| i.can_change())
+    }
+    fn rest(&self) {
+        if let Some(i) = self.known() {
+            i.rest();
+        }
+    }
+    fn describe(&self) -> Vec<String> {
+        self.known().map_or(Vec::new(), |i| i.describe())
+    }
+}
+
+/// A file with the contents of a disk that behaves like a real one. For trying things out.
+pub struct FakeDisk(pub PathBuf);
+
+impl Source for FakeDisk {
+    fn info(&self) -> DiskInfo {
+        DiskInfo { name: "Image".into(), external: true, ..DiskInfo::default() }
     }
     fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         Ok(Arc::new(FileDevice::open(&self.0, write)?))
@@ -176,19 +244,26 @@ fn bit(c: char) -> u32 {
 }
 
 impl Letters {
-    fn take(&mut self, preferred: Option<char>, refused: u32, reserved: u32) -> Option<char> {
-        let ours = self.ours.iter().fold(0, |m, &c| m | bit(c));
-        let taken = unsafe { GetLogicalDrives() } | ours | self.users | refused;
-        let letter = choose(preferred, taken, reserved)?;
+    fn ours(&self) -> u32 {
+        self.ours.iter().fold(0, |m, &c| m | bit(c))
+    }
+    fn take(&mut self, preferred: Option<char>, refused: u32, reserved: u32, for_image: bool) -> Option<char> {
+        let taken = unsafe { GetLogicalDrives() } | self.ours() | self.users | refused;
+        let letter = choose(preferred, taken, reserved, for_image)?;
         self.ours.insert(letter);
         Some(letter)
     }
 }
 
 /// The preferred letter if possible, otherwise the first free one. Letters that Windows keeps for
-/// other drives are only used if nothing else is left.
-fn choose(preferred: Option<char>, taken: u32, reserved: u32) -> Option<char> {
-    let free = |mask: u32| preferred.into_iter().chain('D'..='Z').find(|&c| mask & bit(c) == 0);
+/// other drives are only used if nothing else is left. Images start at the other end, like network
+/// drives: Windows does not see the letters of a single user when it chooses one for a new disk.
+fn choose(preferred: Option<char>, taken: u32, reserved: u32, for_image: bool) -> Option<char> {
+    let mut all: Vec<char> = ('D'..='Z').collect();
+    if for_image {
+        all.reverse();
+    }
+    let free = |mask: u32| preferred.iter().chain(&all).copied().find(|&c| mask & bit(c) == 0);
     free(taken | reserved).or_else(|| free(taken))
 }
 
@@ -221,6 +296,8 @@ struct Slot {
     unlocked: Option<Key>,
     /// Windows asked for the disk, and gets it back if it stays.
     lent: bool,
+    /// A Mac has written to the image after it was opened here.
+    outdated: bool,
 }
 
 struct Worker {
@@ -242,7 +319,8 @@ struct Worker {
 struct Shared {
     board: Board,
     letters: Mutex<Letters>,
-    settings: Settings,
+    /// Nothing is remembered about images.
+    settings: Option<Settings>,
     for_everyone: bool,
 }
 
@@ -250,8 +328,12 @@ struct Shared {
 fn closed(e: &Error) -> State {
     State::Failed(match e {
         Error::Encrypted => return State::Encrypted,
-        Error::Io(e) if e.kind() == io::ErrorKind::NotFound => Problem::Other,
-        Error::Io(_) => Problem::Unreadable,
+        Error::Io(e) => match e.raw_os_error().map(|c| c as u32) {
+            Some(ERROR_ACCESS_DENIED) => Problem::NoAccess,
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Problem::InUse,
+            _ if e.kind() == io::ErrorKind::NotFound => Problem::Other,
+            _ => Problem::Unreadable,
+        },
         Error::Corrupt(_) => Problem::Damaged,
         Error::Unsupported(_) => Problem::Unsupported,
         Error::HalfEncrypted => Problem::HalfEncrypted,
@@ -319,7 +401,7 @@ impl Worker {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     checks += 1;
-                    self.check(checks.is_multiple_of(2));
+                    self.check(checks);
                 }
             }
             if self.asleep.is_none() {
@@ -335,6 +417,7 @@ impl Worker {
         let marks = [(i.external, ", external"), (i.removable_media, ", removable media"), (self.source.is_write_protected(), ", write-protected")];
         let marks: String = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
         let mut out = vec![format!("disk {}: {}{marks}", self.number, i.name)];
+        out.extend(self.source.describe().iter().map(|l| format!("  {l}")));
         let disk = match self.source.open(false) {
             Ok(d) => d,
             Err(e) => {
@@ -381,6 +464,37 @@ impl Worker {
         self.slots.iter().position(|s| s.entry.key == key)
     }
 
+    /// Something to show for an image before the volumes in it are known, or if there are none.
+    fn whole(&self, state: State) -> Slot {
+        let part = Partition { index: 0, offset: 0, len: 0, scheme: Scheme::None, content: Content::Other, mark: Vec::new() };
+        self.new_slot(part, None, self.unnamed().clone(), state)
+    }
+
+    fn new_slot(&self, part: Partition, number: Option<usize>, label: String, state: State) -> Slot {
+        let mut key = format!("{}.{}", self.number, part.index);
+        if let Some(n) = number {
+            key += &format!(".{n}");
+        }
+        let entry = Entry {
+            key,
+            letter: None,
+            label,
+            size: part.len,
+            image: self.info.image.is_some(),
+            external: self.info.external,
+            locked: false,
+            write: false,
+            state,
+            hint: String::new(),
+        };
+        Slot { part, number, entry, id: None, drive: None, unlocked: None, lent: false, outdated: false }
+    }
+
+    /// What volumes without a name are called.
+    fn unnamed(&self) -> &String {
+        self.info.image.as_ref().unwrap_or(&self.info.name)
+    }
+
     /// Looks for Mac volumes on the disk and opens them.
     fn search(&mut self) {
         self.slots.clear();
@@ -388,39 +502,38 @@ impl Worker {
         if !self.had_media {
             return;
         }
+        let is_image = self.info.image.is_some();
+        if is_image {
+            // A NAS can take a while to answer.
+            self.slots.push(self.whole(State::Opening));
+            self.publish();
+        }
         let mut found = self.partitions();
         // A disk needs a moment after it was plugged in.
         for _ in 0..6 {
-            if found.is_ok() {
+            if found.is_ok() || is_image {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
             found = self.partitions();
         }
+        self.slots.clear();
         let parts = found.unwrap_or_else(|e| {
             crate::log!("disk {} ({}) could not be read: {e}", self.number, self.info.name);
+            if is_image {
+                self.slots.push(self.whole(closed(&e)));
+            }
             Vec::new()
         });
         for part in parts.into_iter().filter(|p| p.content.is_mac()) {
             crate::log!("disk {} ({}), partition {}: {:?}", self.number, self.info.name, part.index, part.content);
             for (number, label) in self.volumes(&part) {
-                let mut key = format!("{}.{}", self.number, part.index);
-                if let Some(n) = number {
-                    key += &format!(".{n}");
-                }
-                let entry = Entry {
-                    key,
-                    letter: None,
-                    label,
-                    size: part.len,
-                    external: self.info.external,
-                    locked: false,
-                    write: false,
-                    state: if part.content.is_readable() { State::Opening } else { State::Unsupported(part.content) },
-                    hint: String::new(),
-                };
-                self.slots.push(Slot { part: part.clone(), number, entry, id: None, drive: None, unlocked: None, lent: false });
+                let state = if part.content.is_readable() { State::Opening } else { State::Unsupported(part.content) };
+                self.slots.push(self.new_slot(part.clone(), number, label, state));
             }
+        }
+        if is_image && self.slots.is_empty() {
+            self.slots.push(self.whole(State::Failed(Problem::NothingInside)));
         }
         self.publish();
         self.check_letters();
@@ -436,7 +549,7 @@ impl Worker {
 
     /// The volumes in a partition that are meant for the user, with their numbers and names.
     fn volumes(&self, part: &Partition) -> Vec<(Option<usize>, String)> {
-        let unnamed = &self.info.name;
+        let unnamed = self.unnamed();
         if !Container::is_in(part) {
             return vec![(None, unnamed.clone())];
         }
@@ -452,7 +565,8 @@ impl Worker {
     /// then the letter belongs to the new volume, and nothing must be written to it from here.
     fn check_letters(&mut self) {
         let letters = unsafe { GetLogicalDrives() };
-        if self.slots.is_empty() || letters == self.letters {
+        // Nothing of that can happen to an image.
+        if self.slots.is_empty() || letters == self.letters || self.info.image.is_some() {
             return;
         }
         // Without an answer from the disk, nothing is certain, so this has to wait.
@@ -499,8 +613,8 @@ impl Worker {
         }));
     }
 
-    fn partitions(&self) -> io::Result<Vec<Partition>> {
-        partition::scan(&*self.source.open(false)?)
+    fn partitions(&self) -> Result<Vec<Partition>, Error> {
+        guarded(|| Ok(partition::scan(&*self.source.open(false)?)?))
     }
 
     fn mount(&mut self, i: usize) {
@@ -559,7 +673,8 @@ impl Worker {
         let (mut fs, mut sector) = open(false).map_err(failed)?;
         let label = fs.volume_info().map_err(failed)?.label;
         let id = fs.id();
-        let write = part.content != Content::Apfs && self.shared.settings.write(&id);
+        let settings = self.shared.settings.as_ref();
+        let write = part.content != Content::Apfs && settings.is_some_and(|s| s.write(&id));
         if write && !locked {
             // First closed, then opened again, because both at once would be two opinions about one volume.
             drop(fs);
@@ -577,13 +692,16 @@ impl Worker {
         // Without the mount manager, nothing is taken away from other drives.
         let reserved = if self.shared.for_everyone { mountmgr::reserved_letters() } else { 0 };
         loop {
-            let letter = lock(&self.shared.letters).take(self.shared.settings.letter(&id), refused, reserved);
+            let preferred = settings.and_then(|s| s.letter(&id));
+            let letter = lock(&self.shared.letters).take(preferred, refused, reserved, self.info.image.is_some());
             let Some(letter) = letter else {
                 return Err((State::Failed(Problem::NoFreeLetter), "no free drive letter".into()));
             };
             match drive.assign(letter, self.shared.for_everyone) {
                 Ok(()) => {
-                    self.shared.settings.set_letter(&id, letter);
+                    if let Some(s) = settings {
+                        s.set_letter(&id, letter);
+                    }
                     return Ok(drive);
                 }
                 Err(e) => {
@@ -604,6 +722,22 @@ impl Worker {
             return Reply::Done;
         }
         let part = self.slots[wanted].part.clone();
+        if !part.content.is_readable() {
+            // The image itself is encrypted.
+            match guarded(|| self.source.unlock(password.text())) {
+                Ok(()) => self.search(),
+                Err(Error::WrongPassword) => return Reply::WrongPassword,
+                Err(e) => {
+                    crate::log!("{key} could not be unlocked: {e}");
+                    self.slots[wanted].entry.state = closed(&e);
+                }
+            }
+            // The volumes in it can be encrypted as well, and often the password is the same.
+            if let Some(inside) = self.slots.iter().find(|s| is_locked(s)).map(|s| s.entry.key.clone()) {
+                self.unlock(&inside, password);
+            }
+            return Reply::Done;
+        }
         let others = (0..self.slots.len()).filter(|&i| i != wanted);
         for i in std::iter::once(wanted).chain(others).collect::<Vec<_>>() {
             let s = &self.slots[i];
@@ -693,7 +827,7 @@ impl Worker {
     fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
         let Some(i) = self.slot(key) else { return Reply::Unknown };
         let Some(id) = self.slots[i].id.clone() else { return Reply::Unknown };
-        if on && self.slots[i].part.content == Content::Apfs {
+        if on && (self.slots[i].part.content == Content::Apfs || self.info.image.is_some()) {
             // The state already says why. If the wish was noted, a later version that can write
             // would start doing so without being asked.
             return Reply::Done;
@@ -709,7 +843,9 @@ impl Worker {
         if let Err(e) = self.unmount(i) {
             return Reply::Failed(e.to_string());
         }
-        self.shared.settings.set_write(&id, on);
+        if let Some(s) = &self.shared.settings {
+            s.set_write(&id, on);
+        }
         self.slots[i].entry.write = on;
         if mounted {
             self.mount(i);
@@ -788,8 +924,25 @@ impl Worker {
         }
     }
 
+    /// A Mac may go on with a backup while it is open here. Then what is in memory does not fit to
+    /// the rest any more.
+    fn look_for_changes(&mut self) {
+        for s in &mut self.slots {
+            let Some(d) = s.drive.as_ref().filter(|d| !s.outdated && d.take_used()) else { continue };
+            if let Ok(true) = guarded(|| d.fs().has_changed()) {
+                s.outdated = true;
+                crate::log!("{} was changed by somebody else", s.entry.key);
+                self.shared.board.notice(Notice::Changed, &s.entry.label);
+            }
+        }
+    }
+
     /// Runs every second.
-    fn check(&mut self, media_too: bool) {
+    fn check(&mut self, checks: u32) {
+        self.source.rest();
+        if self.source.can_change() && checks.is_multiple_of(LOOK_AGAIN) {
+            self.look_for_changes();
+        }
         self.check_letters();
         for i in 0..self.slots.len() {
             let Some(d) = &self.slots[i].drive else { continue };
@@ -800,7 +953,7 @@ impl Worker {
                 let _ = self.unmount(i);
             }
         }
-        if media_too && self.info.removable_media {
+        if self.info.removable_media && checks.is_multiple_of(2) {
             let media = self.source.has_media();
             if media != self.had_media {
                 if !media {
@@ -814,6 +967,11 @@ impl Worker {
             }
         }
     }
+}
+
+/// The number of the disk to which a volume belongs.
+pub fn number_of(key: &str) -> u32 {
+    key.split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 struct Disk {
@@ -835,6 +993,16 @@ impl Manager {
         if for_everyone {
             mountmgr::repair();
         }
+        Self::with(Some(settings), for_everyone, 1)
+    }
+
+    /// For the images a user opens. Only this user sees them, and only this user may have the right to
+    /// read them, so the service cannot do it.
+    pub fn for_images() -> Arc<Manager> {
+        Self::with(None, false, FIRST_IMAGE)
+    }
+
+    fn with(settings: Option<Settings>, for_everyone: bool, first: u32) -> Arc<Manager> {
         Arc::new(Manager {
             shared: Arc::new(Shared {
                 board: Board::default(),
@@ -843,7 +1011,7 @@ impl Manager {
                 for_everyone,
             }),
             disks: Mutex::default(),
-            next: Mutex::new(1),
+            next: Mutex::new(first),
             watch: Mutex::new(None),
         })
     }
@@ -854,7 +1022,7 @@ impl Manager {
         let watch = Watch::all_disks(move |change| {
             let Some(m) = me.upgrade() else { return true };
             match change {
-                Change::Arrived(path) => m.add(path.clone(), Box::new(Physical(path))),
+                Change::Arrived(path) => _ = m.add(path.clone(), Box::new(Physical(path))),
                 Change::Gone(path) => m.remove(&path),
                 _ => {}
             }
@@ -867,10 +1035,11 @@ impl Manager {
         Ok(())
     }
 
-    pub fn add(&self, name: String, source: Box<dyn Source>) {
+    /// Returns the number of the disk. All keys of its volumes start with it.
+    pub fn add(&self, name: String, source: Box<dyn Source>) -> u32 {
         let mut disks = lock(&self.disks);
-        if disks.contains_key(&name) {
-            return;
+        if let Some(known) = disks.get(&name) {
+            return known.number;
         }
         let number = {
             let mut n = lock(&self.next);
@@ -891,12 +1060,34 @@ impl Manager {
             }
             Err(e) => crate::log!("no thread for a new disk: {e}"),
         }
+        number
     }
 
     pub fn remove(&self, name: &str) {
         if let Some(d) = lock(&self.disks).remove(name) {
             let _ = d.sender.send(Message::Gone);
         }
+    }
+
+    /// Opens an image. If it is already open, this only returns its number.
+    pub fn open_image(&self, path: &Path) -> u32 {
+        self.add(path.to_string_lossy().to_lowercase(), Box::new(Opened::new(path)))
+    }
+
+    /// Closes the image with this number.
+    pub fn close_image(&self, number: u32) {
+        lock(&self.disks).retain(|_, d| {
+            let stays = d.number != number;
+            if !stays {
+                let _ = d.sender.send(Message::Gone);
+            }
+            stays
+        });
+    }
+
+    /// The letters that are in use here.
+    pub fn letters(&self) -> u32 {
+        lock(&self.shared.letters).ours()
     }
 
     pub fn board(&self) -> &Board {
@@ -910,8 +1101,8 @@ impl Manager {
     }
 
     fn ask(&self, key: &str, message: impl FnOnce(Sender<Reply>) -> Message) -> Reply {
-        let number = key.split('.').next().and_then(|n| n.parse::<u32>().ok());
-        let sender = lock(&self.disks).values().find(|d| Some(d.number) == number).map(|d| d.sender.clone());
+        let number = number_of(key);
+        let sender = lock(&self.disks).values().find(|d| d.number == number).map(|d| d.sender.clone());
         let Some(sender) = sender else { return Reply::Unknown };
         let (tx, rx) = mpsc::channel();
         if sender.send(message(tx)).is_err() {
@@ -992,14 +1183,15 @@ mod tests {
     #[test]
     fn letters_of_other_drives_come_last() {
         let mask = |letters: &str| letters.chars().fold(0, |m, c| m | bit(c));
-        assert_eq!(choose(None, mask("C"), 0), Some('D'));
-        assert_eq!(choose(Some('K'), mask("C"), 0), Some('K'));
-        assert_eq!(choose(Some('K'), mask("CK"), 0), Some('D'));
+        assert_eq!(choose(None, mask("C"), 0, false), Some('D'));
+        assert_eq!(choose(Some('K'), mask("C"), 0, false), Some('K'));
+        assert_eq!(choose(Some('K'), mask("CK"), 0, false), Some('D'));
         // E belongs to a stick that is not plugged in.
-        assert_eq!(choose(None, mask("CD"), mask("CE")), Some('F'));
-        assert_eq!(choose(Some('E'), mask("C"), mask("CE")), Some('D'));
+        assert_eq!(choose(None, mask("CD"), mask("CE"), false), Some('F'));
+        assert_eq!(choose(Some('E'), mask("C"), mask("CE"), false), Some('D'));
         // Nothing else is left.
-        assert_eq!(choose(None, mask("CD"), mask("EFGHIJKLMNOPQRSTUVWXYZ")), Some('E'));
-        assert_eq!(choose(None, mask("DEFGHIJKLMNOPQRSTUVWXYZ"), 0), None);
+        assert_eq!(choose(None, mask("CD"), mask("EFGHIJKLMNOPQRSTUVWXYZ"), false), Some('E'));
+        assert_eq!(choose(None, mask("DEFGHIJKLMNOPQRSTUVWXYZ"), 0, false), None);
+        assert_eq!(choose(None, mask("CZ"), 0, true), Some('Y'));
     }
 }

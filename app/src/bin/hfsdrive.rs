@@ -1,13 +1,14 @@
 //! Command line and background service.
 
 use hfsdrive::drive::Drive;
-use hfsdrive::manager::{Image, Manager};
+use hfsdrive::manager::{FakeDisk, Manager};
 use hfsdrive::protocol::{Entry, PIPE, Password, Reply, Request};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
 use hfsdrive::{log, pipe, report, service, t, text};
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
+use hfsplus::image::Image;
 use hfsplus::partition;
 use std::path::Path;
 use std::ptr::null;
@@ -25,7 +26,7 @@ hfsdrive eject E:                ejects a drive
 hfsdrive write E: on             allows writing to a drive (or: off)
 hfsdrive unlock NAME             asks for the password of an encrypted drive
 hfsdrive mount IMAGE E: [--write]
-                                 opens a disk image until it is ejected
+                                 opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report                  shows a report that helps to find an error
 Add --force to go on although files are open.",
         "hfsdrive list                    zeigt alle Mac-Laufwerke
@@ -33,7 +34,7 @@ hfsdrive eject E:                wirft ein Laufwerk aus
 hfsdrive write E: on             erlaubt Schreiben auf ein Laufwerk (oder: off)
 hfsdrive unlock NAME             fragt nach dem Passwort eines verschlüsselten Laufwerks
 hfsdrive mount ABBILD E: [--write]
-                                 öffnet ein Datenträgerabbild, bis es ausgeworfen wird
+                                 öffnet ein Abbild oder ein Backup auf einem NAS, bis es ausgeworfen wird
 hfsdrive report                  zeigt einen Bericht, der beim Finden von Fehlern hilft
 Mit --force geht es auch weiter, wenn noch Dateien geöffnet sind.",
     )
@@ -75,8 +76,28 @@ fn wrong_password() -> String {
     t!("The password is wrong.", "Das Passwort ist falsch.")
 }
 
-/// Opens the first volume in a disk image that is meant for the user.
-fn open_image(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem, Failure> {
+/// Passes a wrong password on in the language of the user.
+fn unlocked<T>(r: hfsplus::Result<T>) -> Result<T, Failure> {
+    r.map_err(|e| match e {
+        hfsplus::Error::WrongPassword => wrong_password().into(),
+        e => e.into(),
+    })
+}
+
+/// The disk in an image. Only images without anything around it can be written to.
+fn open_disk(image: &Path, write: bool) -> Result<Arc<dyn BlockDevice>, Failure> {
+    if write {
+        return Ok(Arc::new(FileDevice::open(image, true)?));
+    }
+    let image = Image::open(image)?;
+    if let Err(hfsplus::Error::Encrypted) = image.disk() {
+        unlocked(image.unlock(read_password()?.text()))?;
+    }
+    Ok(image.disk()?)
+}
+
+/// Opens the first volume on a disk that is meant for the user.
+fn open_volume(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem, Failure> {
     let nothing = || t!("There is no Mac volume in this file.", "In dieser Datei ist kein Mac-Volume.");
     let parts = partition::scan(&*dev)?;
     let part = parts.iter().find(|p| p.content.is_readable()).ok_or_else(nothing)?;
@@ -89,19 +110,15 @@ fn open_image(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem, Fail
         Err(hfsplus::Error::Encrypted) => container.unlock(number, read_password()?.text()),
         done => return Ok(done?),
     };
-    let key = key.map_err(|e| match e {
-        hfsplus::Error::WrongPassword => wrong_password().into(),
-        e => Failure::from(e),
-    })?;
-    Ok(container.open_volume(number, Some(&key), write)?)
+    Ok(container.open_volume(number, Some(&unlocked(key)?), write)?)
 }
 
 /// Opens a disk image without the background service.
 fn mount(image: &str, letter: char, write: bool) -> Result<(), Failure> {
     log::catch_crashes();
-    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(Path::new(image), write)?);
+    let dev = open_disk(Path::new(image), write)?;
     let sector = dev.sector_size();
-    let drive = Drive::mount(open_image(dev, write)?, letter, sector, false)?;
+    let drive = Drive::mount(open_volume(dev, write)?, letter, sector, false)?;
     let state = match drive.read_only() {
         None => t!("reading and writing", "Lesen und Schreiben"),
         Some(_) => t!("reading only", "nur Lesen"),
@@ -128,7 +145,7 @@ fn serve(images: &[&str]) -> Result<(), Failure> {
     log::catch_crashes();
     let manager = Manager::new(Settings::new(HKEY_CURRENT_USER, "Software\\HFS Drive Test"), false);
     for i in images {
-        manager.add(i.to_string(), Box::new(Image(i.into())));
+        manager.add(i.to_string(), Box::new(FakeDisk(i.into())));
     }
     let server = manager.clone();
     std::thread::spawn(move || pipe::serve(server, PIPE));
@@ -136,7 +153,7 @@ fn serve(images: &[&str]) -> Result<(), Failure> {
     let mut line = String::new();
     while std::io::stdin().read_line(&mut line)? > 0 {
         match line.trim().split_once(' ') {
-            Some(("add", i)) => manager.add(i.to_string(), Box::new(Image(i.into()))),
+            Some(("add", i)) => _ = manager.add(i.to_string(), Box::new(FakeDisk(i.into()))),
             Some(("remove", i)) => manager.remove(i),
             _ => {}
         }
@@ -195,7 +212,7 @@ fn run(args: &[&str]) -> Result<(), Failure> {
             Ok(())
         }
         ["report"] => {
-            print!("{}", report::text());
+            print!("{}", report::text(&["only the symbol next to the clock knows them".into()]));
             Ok(())
         }
         ["eject", name] => {

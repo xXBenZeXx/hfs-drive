@@ -12,9 +12,14 @@ pub trait BlockDevice: Send + Sync {
     /// Smallest unit the hardware writes in one go.
     fn sector_size(&self) -> u32;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
-    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()>;
+    /// Fails if it can only be read.
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
     /// Returns once everything written so far has really reached the medium.
-    fn flush(&self) -> io::Result<()>;
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) fn check_range(offset: u64, len: usize, size: u64) -> io::Result<()> {
@@ -28,7 +33,7 @@ pub(crate) fn check_range(offset: u64, len: usize, size: u64) -> io::Result<()> 
 }
 
 #[cfg(windows)]
-fn read_some(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_some(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(file, buf, offset)
 }
 #[cfg(windows)]
@@ -36,7 +41,7 @@ fn write_some(file: &File, offset: u64, buf: &[u8]) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_write(file, buf, offset)
 }
 #[cfg(unix)]
-fn read_some(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_some(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     std::os::unix::fs::FileExt::read_at(file, buf, offset)
 }
 #[cfg(unix)]

@@ -42,7 +42,14 @@ impl Error {
 
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
-        Error::Io(e)
+        // Some disks are only images, and those have more to say than a disk.
+        e.downcast().unwrap_or_else(Error::Io)
+    }
+}
+
+impl From<Error> for io::Error {
+    fn from(e: Error) -> Self {
+        if let Error::Io(e) = e { e } else { io::Error::other(e) }
     }
 }
 

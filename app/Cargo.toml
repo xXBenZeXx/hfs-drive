@@ -23,6 +23,7 @@ windows-sys = { version = "=0.59.0", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
@@ -44,6 +45,12 @@ windows-sys = { version = "=0.59.0", features = [
 
 [dev-dependencies]
 aes = "0.9"
+bzip2 = "0.6"
+des = "0.9"
+hmac = "0.13"
+lzfse_rust = "0.2"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder", "xz"] }
 miniz_oxide = "0.9"
 pbkdf2 = "0.13"
+sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }

@@ -17,6 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const NOTHING: i32 = 2;
 /// The user clicked on the link to the page about this program.
 pub const ABOUT: i32 = 3;
+/// The user wants to open a disk image or a backup.
+pub const OPEN_IMAGE: i32 = 98;
 /// The user wants to have a report about an error.
 pub const REPORT: i32 = 99;
 /// First number that can be used for other choices.
@@ -60,7 +62,12 @@ pub fn show_file(file: &Path) {
     let _ = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
 }
 
-unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, about: isize) -> i32 {
+unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, link: isize) -> i32 {
+    // The link takes the place of a choice.
+    let follow = |to: i32| unsafe {
+        *(link as *mut i32) = to;
+        PostMessageW(h, TDM_CLICK_BUTTON as u32, NOTHING as usize, 0);
+    };
     match event {
         TDN_CREATED => unsafe {
             OPEN.store(h as usize, Ordering::Relaxed);
@@ -69,10 +76,8 @@ unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, ab
         TDN_HYPERLINK_CLICKED => {
             let target = String::from_utf16_lossy(unsafe { chars(l as *const u16) });
             match target.as_str() {
-                "about" => unsafe {
-                    *(about as *mut bool) = true;
-                    PostMessageW(h, TDM_CLICK_BUTTON as u32, NOTHING as usize, 0);
-                },
+                "about" => follow(ABOUT),
+                "open" => follow(OPEN_IMAGE),
                 "log" => open(&crate::service::log_file().to_string_lossy()),
                 web => open(web),
             }
@@ -89,6 +94,16 @@ impl Dialog {
             REPORT,
             t!("Save a report about an error", "Fehlerbericht speichern"),
             t!("A text file that can be passed on. Without passwords and names of files.", "Eine Textdatei zum Weitergeben, ohne Passwörter und Dateinamen."),
+        ));
+        self
+    }
+
+    /// Adds the offer to open a disk image.
+    pub fn with_open_image(mut self) -> Dialog {
+        self.choices.push((
+            OPEN_IMAGE,
+            t!("Open a disk image or a backup", "Abbild oder Backup öffnen"),
+            t!("A .dmg file, or a Time Machine backup on a NAS.", "Eine .dmg-Datei oder ein Time-Machine-Backup auf einem NAS."),
         ));
         self
     }
@@ -119,13 +134,13 @@ impl Dialog {
             flags |= TDF_USE_HICON_MAIN;
             TASKDIALOGCONFIG_0 { hMainIcon: program_icon(true) }
         };
-        let (mut chosen, mut about) = (NOTHING, false);
+        let (mut chosen, mut link) = (NOTHING, NOTHING);
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: null_mut(),
             hInstance: null_mut(),
             dwFlags: flags,
-            dwCommonButtons: if self.choices.iter().all(|c| c.0 == REPORT) { TDCBF_CLOSE_BUTTON } else { TDCBF_CANCEL_BUTTON },
+            dwCommonButtons: if self.choices.iter().all(|c| c.0 < CHOICE) { TDCBF_CLOSE_BUTTON } else { TDCBF_CANCEL_BUTTON },
             pszWindowTitle: pointer(&title),
             Anonymous1: icon,
             pszMainInstruction: pointer(&headline),
@@ -143,7 +158,7 @@ impl Dialog {
             Anonymous2: TASKDIALOGCONFIG_1 { pszFooterIcon: null() },
             pszFooter: pointer(&footer),
             pfCallback: Some(on_event),
-            lpCallbackData: &raw mut about as isize,
+            lpCallbackData: &raw mut link as isize,
             cxWidth: 0,
         };
         let r = unsafe { TaskDialogIndirect(&config, &mut chosen, null_mut(), null_mut()) };
@@ -152,8 +167,8 @@ impl Dialog {
             crate::log!("a dialog could not be shown: {r:#x}");
         }
         match chosen {
-            _ if about => ABOUT,
-            c if c >= REPORT => c,
+            _ if link != NOTHING => link,
+            c if c >= OPEN_IMAGE => c,
             _ => NOTHING,
         }
     }

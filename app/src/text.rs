@@ -61,8 +61,59 @@ pub fn state(e: &Entry) -> String {
     }
 }
 
+/// Size and state of a volume.
+pub fn summary(e: &Entry) -> String {
+    if e.size == 0 { state(e) } else { format!("{}, {}", size(e.size), state(e)) }
+}
+
+/// The same as [`explanation`], where disk images need other words.
+fn about_image(e: &Entry) -> Option<String> {
+    Some(match e.state {
+        State::Ready(_) => t!(
+            "Files can be copied from it. HFS Drive only reads images and backups, so nothing in them is ever changed.",
+            "Dateien lassen sich daraus kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
+        ),
+        // The size of what is inside is only known if the image itself has no password.
+        State::Encrypted if e.size == 0 => t!(
+            "Enter the password that was chosen when the image or backup was set up.",
+            "Zum Öffnen das Passwort eingeben, das beim Einrichten des Abbilds oder Backups festgelegt wurde.",
+        ),
+        State::Failed(p) => match p {
+            Problem::Damaged => t!(
+                "It is damaged or incomplete. If it was downloaded or copied, it may help to do that again.",
+                "Es ist beschädigt oder unvollständig. Wurde es heruntergeladen oder kopiert, hilft es vielleicht, das zu wiederholen.",
+            ),
+            Problem::Unreadable | Problem::Other => t!(
+                "HFS Drive cannot read it. Check whether the drive or the NAS it is on can still be reached.",
+                "HFS Drive kann es nicht lesen. Bitte prüfen, ob das Laufwerk oder das NAS, auf dem es liegt, noch erreichbar ist.",
+            ),
+            Problem::NoAccess => t!(
+                "You do not have the permission to read it. On a NAS, it often belongs to the account that the Mac uses for its backups. Sign in to the NAS with that account.",
+                "Die Berechtigung zum Lesen fehlt. Auf einem NAS gehört es oft dem Konto, das der Mac für seine Backups verwendet. Dann bitte mit diesem Konto am NAS anmelden.",
+            ),
+            Problem::InUse => t!(
+                "Another program is using it, for example because it is still being downloaded. Close that program and try again.",
+                "Ein anderes Programm verwendet es, zum Beispiel weil es noch heruntergeladen wird. Bitte dieses Programm schließen und es noch einmal versuchen.",
+            ),
+            Problem::NothingInside => t!(
+                "There is nothing in the formats Mac OS Extended or APFS in it. It may also be incomplete, for example after an interrupted download.",
+                "Darin ist nichts in den Formaten Mac OS Extended oder APFS. Vielleicht ist es auch unvollständig, zum Beispiel nach einem abgebrochenen Download.",
+            ),
+            Problem::Unsupported => t!(
+                "HFS Drive does not know this kind of image or backup.",
+                "Diese Art von Abbild oder Backup kennt HFS Drive nicht.",
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 /// What the state means and what the user can do about it.
 pub fn explanation(e: &Entry) -> String {
+    if let Some(text) = Some(e).filter(|e| e.image).and_then(about_image) {
+        return text;
+    }
     let repair = || {
         t!(
             "On a Mac, First Aid in Disk Utility can repair the drive.",
@@ -154,6 +205,14 @@ pub fn explanation(e: &Entry) -> String {
                 "The drive uses a variant of Mac OS Extended or APFS that HFS Drive does not know, or it belongs to a Fusion Drive.",
                 "Das Laufwerk verwendet eine Variante von Mac OS Extended oder APFS, die HFS Drive nicht kennt, oder es gehört zu einem Fusion Drive.",
             ),
+            Problem::NothingInside => t!(
+                "There is nothing in the formats Mac OS Extended or APFS in it.",
+                "Darin ist nichts in den Formaten Mac OS Extended oder APFS.",
+            ),
+            Problem::NoAccess | Problem::InUse => t!(
+                "Another program is using the drive. Close it and plug the drive in again.",
+                "Ein anderes Programm verwendet das Laufwerk. Bitte dieses Programm schließen und das Laufwerk neu anschließen.",
+            ),
             Problem::NoFreeLetter => t!(
                 "All drive letters are taken. Eject another drive and plug this one in again.",
                 "Alle Laufwerksbuchstaben sind vergeben. Ein anderes Laufwerk auswerfen und dieses neu anschließen.",
@@ -185,6 +244,13 @@ pub fn notice(kind: Notice, label: &str) -> (String, String) {
             t!(
                 "The drive reported an error. Check the files that were copied last.",
                 "Das Laufwerk hat einen Fehler gemeldet. Bitte die zuletzt kopierten Dateien prüfen.",
+            ),
+        ),
+        Notice::Changed => (
+            t!("{label} is being changed", "{label} wird gerade geändert"),
+            t!(
+                "A Mac is writing to this backup. Wait until it is done, then eject it here and open it again. Files that are copied until then may be damaged.",
+                "Ein Mac schreibt in dieses Backup. Bitte warten, bis er fertig ist, es dann hier auswerfen und neu öffnen. Was bis dahin kopiert wird, kann fehlerhaft sein.",
             ),
         ),
     }

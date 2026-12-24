@@ -23,20 +23,22 @@ fn introduction() -> String {
     t!(
         "This report helps to find an error in HFS Drive. It is plain text, so you can read it before you pass it on.
 
-It contains: the version of Windows, the model, size and layout of the connected disks, and what HFS Drive has noted, with date and time.
+It contains: the version of Windows, the model, size and layout of the connected disks and opened disk images, and what HFS Drive has noted, with date and time.
 It does not contain: passwords, names of files, folders, volumes or users, contents of files, or serial numbers.",
         "Dieser Bericht hilft, einen Fehler in HFS Drive zu finden. Er ist reiner Text und lässt sich vor dem Weitergeben lesen.
 
-Er enthält: die Version von Windows, Modell, Größe und Aufteilung der angeschlossenen Datenträger, und was HFS Drive protokolliert hat, mit Datum und Uhrzeit.
+Er enthält: die Version von Windows, Modell, Größe und Aufteilung der angeschlossenen Datenträger und geöffneten Abbilder, und was HFS Drive protokolliert hat, mit Datum und Uhrzeit.
 Er enthält nicht: Passwörter, Namen von Dateien, Ordnern, Volumes oder Benutzern, Inhalte von Dateien oder Seriennummern.",
     )
 }
 
-/// The whole report. Everything after the introduction is in English, like the log.
-pub fn text() -> String {
+/// The whole report. Everything after the introduction is in English, like the log. `images` has facts
+/// about disk images, which only the symbol next to the clock knows.
+pub fn text(images: &[String]) -> String {
     let parts = [
         ("Computer", computer()),
         ("Disks", disks()),
+        ("Disk images", if images.is_empty() { vec!["none".into()] } else { images.to_vec() }),
         ("Log of the service", end_of(&service::log_file())),
         ("Log of the symbol next to the clock", end_of(&log::file_of_user())),
     ];
@@ -114,8 +116,8 @@ fn without_names(line: &str) -> String {
 }
 
 /// Writes the report to the desktop, or to another place if that is not possible.
-pub fn save() -> io::Result<PathBuf> {
-    let (text, time) = (text(), log::now().replace(':', "-"));
+pub fn save(images: &[String]) -> io::Result<PathBuf> {
+    let (text, time) = (text(images), log::now().replace(':', "-"));
     let name = format!("{} {time}.txt", t!("HFS Drive report", "HFS Drive Fehlerbericht"));
     let write = |folder: PathBuf| {
         let file = folder.join(&name);

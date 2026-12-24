@@ -1006,6 +1006,12 @@ impl FileSystem {
         Ok(self.first_header.is_none_or(|h| lasting(&h) == lasting(&now)))
     }
 
+    /// Whether somebody else has written to the volume since it was opened for reading.
+    pub fn has_changed(&self) -> Result<bool> {
+        let now = header_on_disk(&*self.dev, self.base)?;
+        Ok(self.first_header.is_some_and(|h| h != now))
+    }
+
     /// Something went badly wrong, or the drive is gone. Nothing more is written from here on.
     pub fn give_up(&self) {
         let mut s = self.lock_even_asleep();

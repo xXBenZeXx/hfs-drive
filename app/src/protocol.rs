@@ -33,6 +33,12 @@ pub enum Problem {
     HalfEncrypted,
     /// In a variant of the format that is not supported.
     Unsupported,
+    /// An image without a Mac volume in it.
+    NothingInside,
+    /// Windows does not let this user read it.
+    NoAccess,
+    /// Another program does not share it.
+    InUse,
     NoFreeLetter,
     NoWinFsp,
     Other,
@@ -45,7 +51,10 @@ pub struct Entry {
     pub key: String,
     pub letter: Option<char>,
     pub label: String,
+    /// 0 if it is not known yet.
     pub size: u64,
+    /// It is in a disk image and not on a disk. The service never has any of those.
+    pub image: bool,
     pub external: bool,
     /// The switch on the card or stick is set to read-only.
     pub locked: bool,
@@ -82,6 +91,8 @@ pub enum Notice {
     Unplugged,
     /// Windows had accepted contents that could not be written afterwards.
     LostData,
+    /// A Mac writes to the image while it is open here.
+    Changed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,15 +171,21 @@ words!(problem: Problem {
     Problem::Unreadable => "unreadable",
     Problem::HalfEncrypted => "half-encrypted",
     Problem::Unsupported => "unsupported",
+    Problem::NothingInside => "nothing",
+    Problem::NoAccess => "no-access",
+    Problem::InUse => "in-use",
     Problem::NoFreeLetter => "no-letter",
     Problem::NoWinFsp => "no-winfsp",
     Problem::Other => "other",
 });
-const PROBLEM: [Problem; 7] = [
+const PROBLEM: [Problem; 10] = [
     Problem::Damaged,
     Problem::Unreadable,
     Problem::HalfEncrypted,
     Problem::Unsupported,
+    Problem::NothingInside,
+    Problem::NoAccess,
+    Problem::InUse,
     Problem::NoFreeLetter,
     Problem::NoWinFsp,
     Problem::Other,
@@ -177,8 +194,9 @@ const PROBLEM: [Problem; 7] = [
 words!(notice: Notice {
     Notice::Unplugged => "unplugged",
     Notice::LostData => "lost-data",
+    Notice::Changed => "changed",
 });
-const NOTICE: [Notice; 2] = [Notice::Unplugged, Notice::LostData];
+const NOTICE: [Notice; 3] = [Notice::Unplugged, Notice::LostData, Notice::Changed];
 
 fn find<T: Copy>(all: &[T], word: impl Fn(T) -> &'static str, text: &str) -> Option<T> {
     all.iter().copied().find(|&v| word(v) == text)
@@ -253,6 +271,7 @@ impl Snapshot {
                     letter: letter.chars().next().filter(|c| c.is_ascii_uppercase()),
                     label: label.into(),
                     size: size.parse().unwrap_or(0),
+                    image: false,
                     external: external == "1",
                     locked: locked == "1",
                     write: write == "1",
@@ -376,6 +395,7 @@ mod tests {
             letter: (i % 2 == 0).then_some('E'),
             label: "Größe 日本 \"x\"".into(),
             size: 1 << 40,
+            image: false,
             external: i % 3 == 0,
             locked: i % 5 == 0,
             write: i % 2 == 1,
@@ -384,7 +404,7 @@ mod tests {
         });
         let sent = Snapshot {
             entries: entries.collect(),
-            notices: vec![(7, Notice::Unplugged, "A".into()), (8, Notice::LostData, "B".into())],
+            notices: vec![(7, Notice::Unplugged, "A".into()), (8, Notice::LostData, "B".into()), (9, Notice::Changed, "C".into())],
         };
         let mut received = Snapshot::default();
         sent.encode().lines().for_each(|l| received.add_line(l));
@@ -422,6 +442,7 @@ mod tests {
             letter: None,
             label: "a\nvolume\t9\tZ".into(),
             size: 0,
+            image: false,
             external: true,
             locked: false,
             write: false,

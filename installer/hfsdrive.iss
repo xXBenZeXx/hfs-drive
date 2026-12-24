@@ -29,6 +29,7 @@ SolidCompression=yes
 WizardStyle=modern
 ShowLanguageDialog=auto
 CloseApplications=no
+ChangesAssociations=yes
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -54,6 +55,10 @@ en.WinFspFailed=WinFsp could not be installed (error %1). HFS Drive needs it to 
 de.WinFspFailed=WinFsp konnte nicht installiert werden (Fehler %1). HFS Drive braucht es, um Laufwerke anzuzeigen. Bitte den Computer neu starten und dieses Setup noch einmal ausführen.
 en.ServiceFailed=The background service of HFS Drive could not be started. Please restart the computer. If that does not help, run this setup again.
 de.ServiceFailed=Der Hintergrunddienst von HFS Drive konnte nicht gestartet werden. Bitte den Computer neu starten. Hilft das nicht, dieses Setup noch einmal ausführen.
+en.DiskImage=Mac disk image
+de.DiskImage=Mac-Abbild
+en.OpenWith=Open with HFS Drive
+de.OpenWith=Mit HFS Drive öffnen
 en.StopFailed=The running HFS Drive could not be closed. Please eject all Mac drives, restart the computer and run this setup again.
 de.StopFailed=Das laufende HFS Drive konnte nicht beendet werden. Bitte alle Mac-Laufwerke auswerfen, den Computer neu starten und dieses Setup noch einmal ausführen.
 
@@ -76,6 +81,21 @@ Name: "{autoprograms}\HFS Drive"; Filename: "{app}\hfsdrive-tray.exe"
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\HFS Drive"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "HFS Drive"; ValueData: """{app}\hfsdrive-tray.exe"" --background"; Flags: uninsdeletevalue
+
+; Disk images. If another program already opens them, it stays that way.
+Root: HKLM; Subkey: "SOFTWARE\Classes\HFSDrive.Image"; ValueType: string; ValueData: "{cm:DiskImage}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\HFSDrive.Image\DefaultIcon"; ValueType: string; ValueData: "{app}\hfsdrive-tray.exe,0"
+Root: HKLM; Subkey: "SOFTWARE\Classes\HFSDrive.Image\shell\open\command"; ValueType: string; ValueData: """{app}\hfsdrive-tray.exe"" ""%1"""
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dmg"; ValueType: string; ValueData: "HFSDrive.Image"; Flags: createvalueifdoesntexist
+Root: HKLM; Subkey: "SOFTWARE\Classes\.dmg\OpenWithProgids"; ValueType: string; ValueName: "HFSDrive.Image"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Classes\.sparseimage"; ValueType: string; ValueData: "HFSDrive.Image"; Flags: createvalueifdoesntexist
+Root: HKLM; Subkey: "SOFTWARE\Classes\.sparseimage\OpenWithProgids"; ValueType: string; ValueName: "HFSDrive.Image"; Flags: uninsdeletevalue
+
+; Backups on a NAS are folders, so there is a command for those with the right name.
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive"; ValueType: string; ValueName: "MUIVerb"; ValueData: "{cm:OpenWith}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\hfsdrive-tray.exe,0"
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive"; ValueType: string; ValueName: "AppliesTo"; ValueData: "System.FileName:~>"".sparsebundle"" OR System.FileName:~>"".backupbundle"""
+Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive\command"; ValueType: string; ValueData: """{app}\hfsdrive-tray.exe"" ""%1"""
 
 [Run]
 Filename: "{app}\hfsdrive-tray.exe"; Parameters: "--background"; Flags: nowait runasoriginaluser
@@ -157,4 +177,23 @@ end;
 function NeedRestart: Boolean;
 begin
   Result := Restart;
+end;
+
+{ Another program may have taken over the disk images in the meantime. }
+procedure ForgetType(Ending: String);
+var
+  Program_: String;
+begin
+  if RegQueryStringValue(HKLM, 'SOFTWARE\Classes\' + Ending, '', Program_) and (Program_ = 'HFSDrive.Image') then
+    RegDeleteValue(HKLM, 'SOFTWARE\Classes\' + Ending, '');
+  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Classes\' + Ending + '\OpenWithProgids');
+  RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\Classes\' + Ending);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then begin
+    ForgetType('.dmg');
+    ForgetType('.sparseimage');
+  end;
 end;

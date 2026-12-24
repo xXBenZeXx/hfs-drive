@@ -210,7 +210,7 @@ fn unpack(codec: Codec, packed: &[u8], size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn lzfse(packed: &[u8], size: usize) -> Result<Vec<u8>> {
+pub(crate) fn lzfse(packed: &[u8], size: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(size + 1);
     // Damaged data could unpack to gigabytes, so stop right behind the expected end.
     let mut decoder = lzfse_rust::LzfseRingDecoder::default();

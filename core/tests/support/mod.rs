@@ -5,6 +5,7 @@
 pub mod apfs;
 pub mod corestorage;
 pub mod crypt;
+pub mod image;
 
 use hfsplus::device::BlockDevice;
 use hfsplus::fs::{Basics, FileSystem, Handle};
@@ -49,11 +50,10 @@ impl MemDevice {
         if self.broken.load(Ordering::Relaxed) {
             return Err(io::Error::other("the drive is gone"));
         }
-        let end = offset + len as u64;
-        if end > self.size() {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match offset.checked_add(len as u64) {
+            Some(end) if end <= self.size() => Ok(offset as usize..end as usize),
+            _ => Err(io::ErrorKind::UnexpectedEof.into()),
         }
-        Ok(offset as usize..end as usize)
     }
 }
 

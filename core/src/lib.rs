@@ -1,11 +1,12 @@
 //! Reading and writing Mac OS Extended (HFS+) volumes, and reading APFS volumes. Both can be
-//! encrypted.
+//! encrypted, and both can be on a disk or in a disk image.
 //!
 //! This crate knows nothing about Windows. It works on anything that implements
 //! [`device::BlockDevice`], so all of it can be tested with disk images.
 //!
 //! Layers, bottom to top:
-//! * [`device`]: raw access to a disk or an image file
+//! * [`device`]: raw access to a disk or a file
+//! * [`image`]: shows disk images as if they were disks
 //! * [`partition`]: finds Mac partitions on a disk
 //! * [`crypt`]: keys and encryption
 //! * [`corestorage`]: shows encrypted partitions as if they were ordinary ones
@@ -33,11 +34,13 @@ pub mod device;
 pub mod error;
 pub mod format;
 pub mod fs;
+pub mod image;
 pub mod journal;
 mod modify;
 pub mod names;
 pub mod partition;
 mod plist;
+mod recent;
 mod space;
 pub mod unicode;
 pub mod volume;

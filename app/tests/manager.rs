@@ -93,7 +93,7 @@ struct Connection(Arc<Fake>);
 
 impl Source for Connection {
     fn info(&self) -> DiskInfo {
-        DiskInfo { name: "Fake Disk".into(), external: self.0.external, removable_media: self.0.removable_media }
+        DiskInfo { name: "Fake Disk".into(), external: self.0.external, removable_media: self.0.removable_media, image: None }
     }
     fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         match &*self.0.media.lock().unwrap() {
@@ -317,6 +317,8 @@ fn apfs_with_several_volumes() {
     // All volumes of a disk go together, and each one gets its letter back.
     assert_eq!(pc.manager.eject(&data.key, false), Reply::Done);
     assert!(disk.switched_off.load(Ordering::Relaxed));
+    let only_here = 2;
+    assert_eq!(Arc::strong_count(&disk.medium()), only_here, "something still uses the disk");
     assert!(pc.manager.board().snapshot().entries.iter().all(|e| e.letter.is_none()));
     pc.pull_out(&disk);
     pc.wait("empty list", |s| s.entries.is_empty());
@@ -459,7 +461,7 @@ struct Stuck(Arc<(Mutex<bool>, Condvar)>);
 
 impl Source for Stuck {
     fn info(&self) -> DiskInfo {
-        DiskInfo { name: "Broken Disk".into(), external: true, removable_media: false }
+        DiskInfo { name: "Broken Disk".into(), external: true, ..DiskInfo::default() }
     }
     fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         let (over, changed) = &*self.0;

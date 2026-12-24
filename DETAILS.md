@@ -4,7 +4,7 @@ The basics are in the [README](README.md).
 
 ## If something goes wrong
 
-The page "About HFS Drive" can save a report about an error. It is a text file with the version of Windows, the model, size and layout of the connected disks, and the end of the log. You can read it before you pass it on. Connect the drive that causes trouble first.
+The page "About HFS Drive" can save a report about an error. It is a text file with the version of Windows, the model, size and layout of the connected disks and opened images, and the end of the log. You can read it before you pass it on. Connect the drive that causes trouble first.
 
 The whole log is in `C:\Program Files\HFS Drive\log.txt`. The same page has a link to it.
 
@@ -21,6 +21,17 @@ HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it 
 - The password of an encrypted drive is needed again after the drive was ejected or unplugged.
 - If a Mac has not finished encrypting or decrypting a drive, only the Mac can open it until that is done.
 - On APFS, every Time Machine backup is a folder with the date and time of the backup as its name. Other snapshots are not shown, for example the hourly ones that a Mac keeps on its own disk.
+
+## Disk images and backups on a NAS
+
+- These open: `.dmg` with every kind of compression that macOS uses, `.sparseimage`, `.sparsebundle`, `.backupbundle`, and plain images such as `.cdr`. If they are encrypted, HFS Drive asks for the password.
+- These do not open: images that are split into several files (`.dmgpart`), the format ASIF of macOS 26, images that need a certificate instead of a password, and images that were encrypted before Mac OS X 10.5.
+- You can also right-click the folder of a backup and choose "Open with HFS Drive". In Windows 11, this is under "Show more options".
+- If another program already opens `.dmg` files, the setup does not change that. Right-click such a file and choose "Open with".
+- The drive of an image belongs to you. Other users do not see it, and neither do programs that run as administrator. It is closed when you eject it or sign out of Windows.
+- On a NAS, backups often belong to an account of their own. If Windows may not read one, sign in to the NAS with the account that the Mac uses for its backups.
+- If the connection to the NAS is lost, the drive works again as soon as Windows finds the NAS.
+- If a Mac writes to a backup while it is open, HFS Drive tells you. Eject the backup, wait until the Mac is done and open it again.
 
 ## Files
 
@@ -39,7 +50,7 @@ hfsdrive list                shows all Mac drives
 hfsdrive eject E:            ejects a drive
 hfsdrive write E: on         allows writing (or: off)
 hfsdrive unlock NAME         asks for the password of an encrypted drive
-hfsdrive mount IMAGE E:      opens a disk image for reading until it is ejected
+hfsdrive mount IMAGE E:      opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report              shows the report about an error
 ```
 

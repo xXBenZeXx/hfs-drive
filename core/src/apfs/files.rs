@@ -5,7 +5,7 @@
 //! On a drive of Time Machine, the volume itself only holds the latest backup. The older ones are
 //! snapshots, and each of them appears here as a folder with its date, like in the Finder.
 
-use super::blocks::{Recent, lock};
+use super::blocks::lock;
 use super::container::Container;
 use super::volume::{Child, Inode, Snapshot, Stream, Volume};
 use crate::crypt::Key;
@@ -14,6 +14,7 @@ use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::fs::{BACKSLASH, Entry, Info, MAX_LINK_DEPTH, VolumeInfo, split};
 use crate::names;
+use crate::recent::Recent;
 use crate::unicode;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

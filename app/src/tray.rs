@@ -1,20 +1,25 @@
 //! The symbol next to the clock. It shows which Mac drives are there and carries out what the
-//! user wants. The work itself is done by the background service.
+//! user wants. The work itself is done by the background service. Only disk images are opened here,
+//! because they can be in places that nobody but the user may read.
 
-use crate::dialog::{self, ABOUT, CHOICE, Dialog, REPORT};
-use crate::protocol::{Entry, PIPE, Reply, Request, Snapshot, State};
+use crate::dialog::{self, ABOUT, CHOICE, Dialog, OPEN_IMAGE, REPORT};
+use crate::manager::{Manager, number_of};
+use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
-use crate::{password, pipe, report, t, text};
+use crate::{choose, password, pipe, report, t, text};
+use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, QueryDosDeviceW};
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
@@ -27,34 +32,46 @@ const WM_NEWS: u32 = WM_APP + 2;
 const WM_ANSWER: u32 = WM_APP + 3;
 const WM_CALL: u32 = WM_APP + 4;
 const WM_SAVED: u32 = WM_APP + 5;
+const WM_IMAGES: u32 = WM_APP + 6;
+const WM_FOUND: u32 = WM_APP + 7;
 /// Chosen with the keyboard. Missing in the Windows library for Rust.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// Time for the user to read a message although no drive is left.
 const LINGER: u32 = 20_000;
 /// Drives that appear within this time share a message, because Windows only shows the last one.
 const TOGETHER: Duration = Duration::from_secs(5);
+/// Opening an image is worth a message if it takes longer than this.
+const LONG: u32 = 2_000;
+/// Time for images to describe themselves for a report.
+const PATIENCE: Duration = Duration::from_secs(15);
 
-/// What another program, usually the start menu or the setup, wants from this one.
-#[derive(Clone, Copy, Debug, PartialEq)]
+// Numbers of the timers.
+const LINGER_TIMER: usize = 1;
+const LONG_TIMER: usize = 2;
+
+/// What another program, usually the Explorer or the setup, wants from this one.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     /// Started together with Windows.
     Nothing,
     Show,
     Quit,
+    /// Opens a disk image or a backup.
+    Open(PathBuf),
 }
 
 impl Call {
-    pub fn parse(args: &[String]) -> Call {
+    pub fn parse(args: &[OsString]) -> Call {
         match args {
-            [] => Call::Show,
             [a] if a == "--background" => Call::Nothing,
             [a] if a == "--quit" => Call::Quit,
+            [path] => Call::Open(std::path::absolute(path).unwrap_or(path.into())),
             _ => Call::Show,
         }
     }
-    fn number(self) -> usize {
+    fn number(&self) -> usize {
         match self {
-            Call::Nothing => 0,
+            Call::Nothing | Call::Open(_) => 0,
             Call::Show => 1,
             Call::Quit => 2,
         }
@@ -72,6 +89,9 @@ struct App {
     window: HWND,
     /// `None` if the service does not respond.
     snapshot: Option<Snapshot>,
+    images: Arc<Manager>,
+    /// What [`Self::images`] had to say at the last look.
+    opened: Snapshot,
     /// The first answer of the service has arrived.
     started: bool,
     visible: bool,
@@ -101,7 +121,12 @@ fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 }
 
 fn entries() -> Vec<Entry> {
-    app(|a| a.snapshot.as_ref().map(|s| s.entries.clone()).unwrap_or_default())
+    app(|a| a.snapshot.iter().chain([&a.opened]).flat_map(|s| s.entries.clone()).collect())
+}
+
+/// The volumes in an image.
+fn entries_of(image: u32) -> Vec<Entry> {
+    entries().into_iter().filter(|e| number_of(&e.key) == image).collect()
 }
 
 fn entry(key: &str) -> Option<Entry> {
@@ -171,7 +196,7 @@ fn message(about: &[Entry], title: &str, body: &str, warning: bool) {
         a.lingering = true;
         a.window
     });
-    unsafe { SetTimer(window, 1, LINGER, None) };
+    unsafe { SetTimer(window, LINGER_TIMER, LINGER, None) };
     update_icon();
     let mut d = icon_data(window);
     d.uFlags = NIF_INFO;
@@ -190,6 +215,16 @@ fn message(about: &[Entry], title: &str, body: &str, warning: bool) {
 
 // ---- news from the service ----
 
+fn announce_all(all: &[Entry]) {
+    let n = all.len();
+    let line = |e: &Entry| match e.letter {
+        Some(_) => text::name(e),
+        None => format!("{}: {}", text::name(e), text::state(e)),
+    };
+    let list = all.iter().map(line).collect::<Vec<_>>().join("\n");
+    message(all, &t!("{n} Mac drives", "{n} Mac-Laufwerke"), &list, false);
+}
+
 fn announce(e: &Entry) {
     if matches!(e.state, State::Opening | State::Ejected) {
         return;
@@ -202,13 +237,7 @@ fn announce(e: &Entry) {
     let together: Vec<Entry> = entries().into_iter().filter(|e| recent.contains(&e.key)).collect();
     // An error while writing is worth a message of its own.
     if together.len() > 1 && e.state != State::Ready(Some(ReadOnly::WriteFailed)) {
-        let n = together.len();
-        let line = |e: &Entry| match e.letter {
-            Some(_) => text::name(e),
-            None => format!("{}: {}", text::name(e), text::state(e)),
-        };
-        let list = together.iter().map(line).collect::<Vec<_>>().join("\n");
-        return message(&together, &t!("{n} Mac drives", "{n} Mac-Laufwerke"), &list, false);
+        return announce_all(&together);
     }
     let about = std::slice::from_ref(e);
     match e.state {
@@ -288,9 +317,167 @@ fn on_news(new: Option<Snapshot>) {
             announce(e);
         }
     }
-    for (_, kind, label) in new.notices.iter().filter(|n| n.0 > last) {
+    show_notices(&new.notices, last);
+}
+
+/// Shows all notices with a higher number than `last`.
+fn show_notices(all: &[(u64, Notice, String)], last: u64) {
+    for (_, kind, label) in all.iter().filter(|n| n.0 > last) {
         let (title, body) = text::notice(*kind, label);
         message(&[], &title, &body, true);
+    }
+}
+
+// ---- disk images ----
+
+/// Something about the images is different.
+fn on_images() {
+    let (old, new, asking) = app(|a| {
+        let new = a.images.board().snapshot();
+        (std::mem::replace(&mut a.opened, new.clone()), new, a.asking.as_ref().map(|k| number_of(k)))
+    });
+    if old == new {
+        return;
+    }
+    tell_explorer(&old.entries, &new.entries);
+    update_icon();
+    show_notices(&new.notices, old.notices.last().map_or(0, |n| n.0));
+    let mut numbers: Vec<u32> = new.entries.iter().map(|e| number_of(&e.key)).collect();
+    numbers.dedup();
+    // While the window for a password is open, the answer to it takes care of the rest.
+    for number in numbers.into_iter().filter(|n| asking != Some(*n)) {
+        let all: Vec<&Entry> = new.entries.iter().filter(|e| number_of(&e.key) == number).collect();
+        if all.iter().any(|e| e.state == State::Opening) {
+            unsafe { SetTimer(app(|a| a.window), LONG_TIMER, LONG, None) };
+            continue;
+        }
+        let is_new = |e: &&&Entry| {
+            let before = old.entries.iter().find(|o| o.key == e.key);
+            before.is_none_or(|o| o.state != e.state && matches!(o.state, State::Opening | State::Encrypted))
+        };
+        on_opened(&all.iter().filter(is_new).map(|e| (*e).clone()).collect::<Vec<_>>());
+    }
+}
+
+/// The user wants to see what is in an image, and now it is there.
+fn on_opened(volumes: &[Entry]) {
+    match volumes {
+        [] => {}
+        [e] if matches!(e.state, State::Ready(_)) => run_action(Action::Open, e),
+        [e] if dialog::is_open() => message(volumes, &text::name(e), &text::explanation(e), false),
+        [e] => show_entry(e),
+        all => announce_all(all),
+    }
+}
+
+/// On a slow network, the user should see that something happens.
+fn on_long_wait() {
+    if let Some(e) = entries().iter().find(|e| e.image && e.state == State::Opening) {
+        message(&[], &text::name(e), &t!("Is being opened. This can take a moment.", "Wird geöffnet. Das kann einen Moment dauern."), false);
+    }
+}
+
+/// The backups or images in a place that the user has chosen. On a NAS, the folder with a backup is
+/// easily taken for the backup itself, and the other way round.
+fn find_images(path: &Path) -> Vec<PathBuf> {
+    let around = path.parent().filter(|p| is_image(p));
+    if let Some(folder) = around {
+        return vec![folder.into()];
+    }
+    if !path.is_dir() || is_image(path) {
+        return vec![path.into()];
+    }
+    match std::fs::read_dir(path) {
+        Ok(all) => all.flatten().map(|e| e.path()).filter(|p| is_image(p)).collect(),
+        // Opening it leads to the same error, and then the user hears about it.
+        Err(_) => vec![path.into()],
+    }
+}
+
+fn open_image(path: PathBuf) {
+    let (window, images) = app(|a| (a.window as usize, a.images.clone()));
+    std::thread::spawn(move || {
+        images.letters_of_user(own_letters());
+        post(window, WM_FOUND, find_images(&path));
+    });
+}
+
+fn on_found(found: Vec<PathBuf>) {
+    if found.len() != 1 && dialog::is_open() {
+        return;
+    }
+    let path = match &found[..] {
+        [] => {
+            let d = Dialog {
+                headline: t!("No backup found", "Kein Backup gefunden"),
+                text: t!(
+                    "A Time Machine backup on a NAS is a folder whose name ends in .sparsebundle or .backupbundle.",
+                    "Ein Time-Machine-Backup auf einem NAS ist ein Ordner, dessen Name auf .sparsebundle oder .backupbundle endet.",
+                ),
+                warning: true,
+                ..Dialog::default()
+            };
+            d.show();
+            return;
+        }
+        [only] => only,
+        all => {
+            let name = |p: &PathBuf| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let d = Dialog {
+                headline: t!("Which backup should be opened?", "Welches Backup soll geöffnet werden?"),
+                choices: (0..).zip(all).map(|(i, p)| (CHOICE + i, name(p), String::new())).collect(),
+                ..Dialog::default()
+            };
+            match all.get((d.show() - CHOICE) as usize) {
+                Some(p) => p,
+                None => return,
+            }
+        }
+    };
+    let number = app(|a| a.images.clone()).open_image(path);
+    // It may be open already.
+    let known = entries_of(number);
+    if known.iter().all(|e| e.state != State::Opening) {
+        on_opened(&known);
+    }
+}
+
+/// Lets the user choose what to open.
+fn show_open_image() {
+    let d = Dialog {
+        headline: t!("Open a disk image or a backup", "Abbild oder Backup öffnen"),
+        text: t!("It is only read, so nothing in it can change.", "Es wird nur gelesen. Ändern kann sich darin nichts."),
+        choices: vec![
+            (CHOICE, t!("Disk image", "Abbild"), t!("A file, usually with the ending .dmg or .sparseimage.", "Eine Datei, meistens mit der Endung .dmg oder .sparseimage.")),
+            (
+                CHOICE + 1,
+                t!("Time Machine backup on a NAS", "Time-Machine-Backup auf einem NAS"),
+                t!("A folder with the ending .sparsebundle or .backupbundle.", "Ein Ordner mit der Endung .sparsebundle oder .backupbundle."),
+            ),
+        ],
+        ..Dialog::default()
+    };
+    let path = match d.show() {
+        CHOICE => choose::image(),
+        n if n == CHOICE + 1 => choose::folder(),
+        _ => None,
+    };
+    if let Some(path) = path {
+        open_image(path);
+    }
+}
+
+/// Stays connected to the images as long as the program runs.
+fn listen_to_images(window: usize, images: &Manager) {
+    let (mut seen, mut known) = (0, 0);
+    loop {
+        seen = images.board().wait(seen, Duration::from_secs(3600)).0;
+        unsafe { PostMessageW(window as HWND, WM_IMAGES, 0, 0) };
+        // The service must not take the same letters for something else.
+        let letters = images.letters();
+        if letters != std::mem::replace(&mut known, letters) {
+            let _ = pipe::Client::connect(PIPE, &Request::Watch(own_letters() | letters));
+        }
     }
 }
 
@@ -330,7 +517,8 @@ fn post<T>(window: usize, message: u32, content: T) {
 }
 
 /// Stays connected to the service as long as the program runs.
-fn listen(window: usize) {
+fn listen(window: usize, images: &Manager) {
+    let own_letters = || own_letters() | images.letters();
     let mut connected = true;
     loop {
         let letters = own_letters();
@@ -364,10 +552,14 @@ struct Answer {
     expected: bool,
 }
 
-/// Lets the service do something without blocking the symbol.
+/// Lets the service do something without blocking the symbol. It never hears about images.
 fn perform(request: Request, entry: Entry) {
-    let window = app(|a| a.window) as usize;
+    let (window, images) = app(|a| (a.window as usize, a.images.clone()));
     std::thread::spawn(move || {
+        if entry.image {
+            let reply = Ok(perform_with_image(&images, &request));
+            return post(window, WM_ANSWER, Answer { request, entry, reply, after: None, expected: false });
+        }
         let reply = match pipe::ask(PIPE, &request) {
             Ok(Reply::NeedsAdmin) => ask_as_admin(&request),
             r => r,
@@ -375,6 +567,20 @@ fn perform(request: Request, entry: Entry) {
         let after = pipe::list(PIPE).ok().and_then(|s| s.entries.into_iter().find(|e| e.key == entry.key));
         post(window, WM_ANSWER, Answer { request, entry, reply, after, expected: false });
     });
+}
+
+fn perform_with_image(images: &Manager, request: &Request) -> Reply {
+    match request {
+        Request::Unlock { key, password } => images.unlock(key, password.clone()),
+        Request::Eject { key, force } => {
+            let reply = images.eject(key, *force);
+            if reply == Reply::Done {
+                images.close_image(number_of(key));
+            }
+            reply
+        }
+        _ => Reply::Unknown,
+    }
 }
 
 /// Windows asks the user for permission first.
@@ -404,6 +610,8 @@ fn on_answer(a: Answer) {
             if let Ok(Reply::WrongPassword) = a.reply {
                 return password::rejected();
             }
+            // What has happened to an image in the meantime comes at the end.
+            on_images();
             // That window has to be gone before another one can appear.
             password::finished();
             let window = app(|x| {
@@ -411,6 +619,10 @@ fn on_answer(a: Answer) {
                 x.window
             });
             return post(window as usize, WM_ANSWER, Answer { expected: true, ..a });
+        }
+        if a.entry.image {
+            // Without that window, nobody is waiting for it any more.
+            return if a.expected { on_opened(&entries_of(number_of(&a.entry.key))) };
         }
         if let (Ok(Reply::Done), Some(now)) = (&a.reply, &a.after) {
             return match now.state {
@@ -431,7 +643,9 @@ fn on_answer(a: Answer) {
         (Request::Eject { .. }, Ok(Reply::Done)) => message(
             &[],
             &t!("{label} was ejected", "{label} wurde ausgeworfen"),
-            &if a.entry.external {
+            &if a.entry.image {
+                t!("HFS Drive no longer uses the file or folder.", "HFS Drive verwendet die Datei oder den Ordner nicht mehr.")
+            } else if a.entry.external {
                 t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden.")
             } else {
                 t!("The drive letter is free again.", "Der Laufwerksbuchstabe ist wieder frei.")
@@ -518,6 +732,8 @@ enum Action {
 
 fn actions(e: &Entry) -> Vec<Action> {
     match e.state {
+        State::Ready(_) if e.image => vec![Action::Open, Action::Eject],
+        State::Encrypted if e.image => vec![Action::Unlock, Action::Eject],
         State::Ready(Some(ReadOnly::Apfs)) => vec![Action::Open, Action::Eject],
         State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
@@ -564,11 +780,22 @@ fn run_action(action: Action, e: &Entry) {
 
 fn ask_password(e: &Entry) {
     app(|a| a.asking = Some(e.key.clone()));
-    let about = format!("{}, {}\n\n{}", text::size(e.size), text::state(e), text::explanation(e));
+    let about = format!("{}\n\n{}", text::summary(e), text::explanation(e));
     password::ask(&text::name(e), &about, &e.hint, &|password| {
         perform(Request::Unlock { key: e.key.clone(), password }, e.clone());
     });
-    app(|a| a.asking = None);
+    if app(|a| a.asking.take()).is_some() && e.image {
+        // The user does not want to open it after all.
+        close_if_unused(e);
+    }
+}
+
+/// Closes an image from which nothing is open.
+fn close_if_unused(e: &Entry) {
+    let number = number_of(&e.key);
+    if entries_of(number).iter().all(|e| e.letter.is_none()) {
+        app(|a| a.images.clone()).close_image(number);
+    }
 }
 
 // ---- menu and windows ----
@@ -580,6 +807,7 @@ fn show_menu(x: i32, y: i32) {
     let list = entries();
     let window = app(|a| a.window);
     const ABOUT_ITEM: usize = 1;
+    const OPEN_ITEM: usize = 2;
     let chosen = unsafe {
         let menu = CreatePopupMenu();
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -590,7 +818,9 @@ fn show_menu(x: i32, y: i32) {
             if e.state == State::Opening {
                 add(MF_GRAYED, 0, &t!("    is being opened …", "    wird geöffnet …"));
             }
-            if e.state == State::Ready(Some(ReadOnly::Apfs)) {
+            if e.image && e.letter.is_some() {
+                add(MF_GRAYED, 0, &t!("    Read-only", "    Nur Lesen"));
+            } else if e.state == State::Ready(Some(ReadOnly::Apfs)) {
                 add(MF_GRAYED, 0, &t!("    Read-only, because it uses APFS", "    Nur Lesen, weil es APFS verwendet"));
             }
             for a in actions(e) {
@@ -608,6 +838,7 @@ fn show_menu(x: i32, y: i32) {
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
+        add(0, OPEN_ITEM, &t!("Open a disk image or a backup …", "Abbild oder Backup öffnen …"));
         add(0, ABOUT_ITEM, &t!("About HFS Drive", "Info über HFS Drive"));
         // Otherwise the menu would stay open when the user clicks somewhere else.
         SetForegroundWindow(window);
@@ -617,11 +848,14 @@ fn show_menu(x: i32, y: i32) {
         DestroyMenu(menu);
         chosen
     };
-    if chosen == ABOUT_ITEM {
-        show_about();
-    } else if let Some(e) = chosen.checked_sub(16).and_then(|n| list.get(n / 8)) {
-        if let Some(a) = actions(e).into_iter().find(|a| *a as usize == (chosen - 16) % 8) {
-            run_action(a, e);
+    match chosen {
+        ABOUT_ITEM => show_about(),
+        OPEN_ITEM => show_open_image(),
+        _ => {
+            let Some(e) = chosen.checked_sub(16).and_then(|n| list.get(n / 8)) else { return };
+            if let Some(a) = actions(e).into_iter().find(|a| *a as usize == (chosen - 16) % 8) {
+                run_action(a, e);
+            }
         }
     }
 }
@@ -630,12 +864,16 @@ fn about_link() -> String {
     t!("<a href=\"about\">About HFS Drive</a>", "<a href=\"about\">Info über HFS Drive</a>")
 }
 
-/// Collects the facts for a report without blocking the symbol.
-fn save_report() {
-    let window = app(|a| a.window) as usize;
+/// Collects the facts for a report without blocking the symbol. An image that could not be opened is
+/// closed afterwards.
+fn save_report(about: Option<Entry>) {
+    let (window, images) = app(|a| (a.window as usize, a.images.clone()));
     let (working, finished) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let file = report::save();
+        let file = report::save(&images.describe(PATIENCE));
+        if let Some(e) = about {
+            images.close_image(number_of(&e.key));
+        }
         drop(working);
         post(window, WM_SAVED, Some(file));
     });
@@ -684,7 +922,7 @@ fn show_about() {
         ..Dialog::default()
     };
     if d.with_report().show() == REPORT {
-        save_report();
+        save_report(None);
     }
 }
 
@@ -695,9 +933,9 @@ fn show_entry(e: &Entry) {
     }
     let mut d = Dialog {
         headline: text::name(e),
-        text: format!("{}, {}\n\n{}", text::size(e.size), text::state(e), text::explanation(e)),
+        text: format!("{}\n\n{}", text::summary(e), text::explanation(e)),
         warning: matches!(e.state, State::Failed(_)),
-        footer: about_link(),
+        footer: about_link() + "     " + &t!("<a href=\"open\">Open a disk image or a backup</a>", "<a href=\"open\">Abbild oder Backup öffnen</a>"),
         ..Dialog::default()
     };
     let choices = actions(e);
@@ -711,6 +949,7 @@ fn show_entry(e: &Entry) {
                 t!("Allow writing", "Schreiben erlauben"),
                 t!("Files can then be changed and copied to the drive.", "Dateien lassen sich dann ändern und auf das Laufwerk kopieren."),
             ),
+            Action::Eject if e.image => (t!("Eject", "Auswerfen"), t!("Closes the image or backup.", "Schließt das Abbild oder Backup.")),
             Action::Eject => (t!("Eject", "Auswerfen"), t!("Do this before you unplug the drive.", "Vor dem Abziehen des Laufwerks.")),
             _ => (t!("Open again", "Wieder öffnen"), String::new()),
         };
@@ -719,11 +958,18 @@ fn show_entry(e: &Entry) {
     if matches!(e.state, State::Failed(_)) {
         d = d.with_report();
     }
-    match d.show() {
+    let chosen = d.show();
+    if chosen == REPORT {
+        return save_report(Some(e.clone()).filter(|e| e.image));
+    }
+    if e.image && matches!(e.state, State::Failed(_) | State::Unsupported(_)) {
+        close_if_unused(e);
+    }
+    match chosen {
         ABOUT => show_about(),
-        REPORT => save_report(),
-        n => {
-            if let Some(a) = choices.into_iter().find(|a| CHOICE + *a as i32 == n) {
+        OPEN_IMAGE => show_open_image(),
+        _ => {
+            if let Some(a) = choices.into_iter().find(|a| CHOICE + *a as i32 == chosen) {
                 run_action(a, e);
             }
         }
@@ -735,14 +981,15 @@ fn show_all() {
     if dialog::is_open() {
         return;
     }
-    let Some(list) = app(|a| a.snapshot.as_ref().map(|s| s.entries.clone())) else {
+    let list = entries();
+    if app(|a| a.snapshot.is_none()) {
         let d = Dialog { headline: text::NAME.into(), text: text::no_service(), warning: true, footer: about_link(), ..Dialog::default() };
         return match d.with_report().show() {
             ABOUT => show_about(),
-            REPORT => save_report(),
+            REPORT => save_report(None),
             _ => {}
         };
-    };
+    }
     if let [only] = &list[..] {
         return show_entry(only);
     }
@@ -760,15 +1007,13 @@ fn show_all() {
         } else {
             String::new()
         },
-        choices: (0..)
-            .zip(&list)
-            .map(|(i, e)| (CHOICE + i, text::name(e), format!("{}, {}", text::size(e.size), text::state(e))))
-            .collect(),
+        choices: (0..).zip(&list).map(|(i, e)| (CHOICE + i, text::name(e), text::summary(e))).collect(),
         footer: about_link(),
         ..Dialog::default()
     };
-    match d.show() {
+    match d.with_open_image().show() {
         ABOUT => show_about(),
+        OPEN_IMAGE => show_open_image(),
         n => {
             if let Some(e) = list.get((n - CHOICE) as usize).filter(|_| n >= CHOICE) {
                 show_entry(e);
@@ -781,6 +1026,7 @@ fn on_call(call: Call) {
     match call {
         Call::Nothing => {}
         Call::Show => show_all(),
+        Call::Open(path) => open_image(path),
         Call::Quit => unsafe {
             DestroyWindow(app(|a| a.window));
         },
@@ -799,7 +1045,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 [] => {}
                 [key] => {
                     if let Some(e) = entry(key) {
-                        let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs)));
+                        let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs)))
+                            || e.image && e.letter.is_some();
                         if ready { run_action(Action::Open, &e) } else if !dialog::is_open() { show_entry(&e) }
                     }
                 }
@@ -810,18 +1057,32 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_NEWS => on_news(*unsafe { Box::from_raw(l as *mut Option<Snapshot>) }),
         WM_ANSWER => on_answer(*unsafe { Box::from_raw(l as *mut Answer) }),
         WM_SAVED => on_saved(*unsafe { Box::from_raw(l as *mut Option<io::Result<PathBuf>>) }),
+        WM_IMAGES => on_images(),
+        WM_FOUND => on_found(*unsafe { Box::from_raw(l as *mut Vec<PathBuf>) }),
+        WM_COPYDATA => {
+            // Another copy of this program was started with a file. It waits until this returns.
+            let data = unsafe { &*(l as *const COPYDATASTRUCT) };
+            if !data.lpData.is_null() {
+                let chars = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2) };
+                open_image(win::path(chars));
+            }
+        }
         WM_CALL => {
             let call = Call::from_number(w);
             let ready = app(|a| {
                 let ready = a.started || call == Call::Quit;
                 if !ready {
-                    a.waiting = Some(call);
+                    a.waiting = Some(call.clone());
                 }
                 ready
             });
             if ready {
                 on_call(call);
             }
+        }
+        WM_TIMER if w == LONG_TIMER => {
+            unsafe { KillTimer(h, w) };
+            on_long_wait();
         }
         WM_TIMER => {
             unsafe { KillTimer(h, w) };
@@ -851,7 +1112,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 }
 
 /// Hands the call over to a copy of this program that is already running.
-fn forward(call: Call) {
+fn forward(call: &Call) {
     for _ in 0..20 {
         unsafe {
             let h = FindWindowW(wide(CLASS).as_ptr(), null());
@@ -859,7 +1120,13 @@ fn forward(call: Call) {
                 let mut process = 0;
                 GetWindowThreadProcessId(h, &mut process);
                 AllowSetForegroundWindow(process);
-                PostMessageW(h, WM_CALL, call.number(), 0);
+                if let Call::Open(path) = call {
+                    let path = wide(path);
+                    let data = COPYDATASTRUCT { dwData: 0, cbData: path.len() as u32 * 2, lpData: path.as_ptr().cast_mut().cast() };
+                    SendMessageTimeoutW(h, WM_COPYDATA, 0, &raw const data as LPARAM, SMTO_ABORTIFHUNG, 10_000, null_mut());
+                } else {
+                    PostMessageW(h, WM_CALL, call.number(), 0);
+                }
                 return;
             }
         }
@@ -870,12 +1137,18 @@ fn forward(call: Call) {
 pub fn run(call: Call) -> io::Result<()> {
     let mutex = unsafe { Owned::check(CreateMutexW(null(), 0, wide("Local\\HfsDriveTray").as_ptr())) };
     if mutex.is_err() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        forward(call);
+        forward(&call);
         return Ok(());
     }
     if call == Call::Quit {
         return Ok(());
     }
+    let images = Manager::for_images();
+    // Images do not have to wait for the service.
+    let (path, call) = match call {
+        Call::Open(path) => (Some(path), Call::Nothing),
+        other => (None, other),
+    };
     unsafe {
         let class = wide(CLASS);
         let instance = GetModuleHandleW(null());
@@ -896,6 +1169,8 @@ pub fn run(call: Call) -> io::Result<()> {
         APP.set(Some(App {
             window,
             snapshot: None,
+            images: images.clone(),
+            opened: Snapshot::default(),
             started: false,
             visible: false,
             lingering: false,
@@ -907,14 +1182,19 @@ pub fn run(call: Call) -> io::Result<()> {
             waiting: Some(call),
             taskbar_created: created,
         }));
-        SetTimer(window, 1, 5000, None);
-        let address = window as usize;
-        std::thread::spawn(move || listen(address));
+        SetTimer(window, LINGER_TIMER, 5000, None);
+        let (address, for_service, for_images) = (window as usize, images.clone(), images.clone());
+        std::thread::spawn(move || listen(address, &for_service));
+        std::thread::spawn(move || listen_to_images(address, &for_images));
+        if let Some(path) = path {
+            open_image(path);
+        }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
+    images.stop();
     Ok(())
 }

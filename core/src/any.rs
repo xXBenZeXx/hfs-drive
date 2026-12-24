@@ -348,6 +348,14 @@ impl FileSystem {
         }
     }
 
+    /// Whether somebody else has written to the volume since it was opened for reading.
+    pub fn has_changed(&self) -> Result<bool> {
+        match self {
+            FileSystem::Hfs(fs) => fs.has_changed(),
+            FileSystem::Apfs(fs, dev) => fs.is_unchanged(dev.clone()).map(|same| !same),
+        }
+    }
+
     /// Writes nothing more, whatever happens.
     pub fn give_up(&self) {
         if let Ok(fs) = self.hfs() {

@@ -22,6 +22,8 @@ pub struct DiskInfo {
     pub external: bool,
     /// Media come and go without the device, as in a card reader.
     pub removable_media: bool,
+    /// Name of the file, if it is only an image of a disk. It is private, so the log must not have it.
+    pub image: Option<String>,
 }
 
 /// The names of all disks. They stay the same as long as a disk is connected.

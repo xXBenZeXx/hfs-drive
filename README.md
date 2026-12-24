@@ -1,15 +1,17 @@
 # HFS Drive
 
-An open source alternative to MacDrive. Plug a Mac drive into your Windows PC and it appears in the Explorer like any other drive.
+An open source alternative to MacDrive. Plug a Mac drive into your Windows PC and it appears in the Explorer like any other drive. Mac disk images and Time Machine backups on a NAS open as well.
 
 ## What it can do
 
-| Drive format | Read | Write | Start Windows programs |
+| Drive or image | Read | Write | Start Windows programs |
 |---|---|---|---|
 | Mac OS Extended (HFS+) | ✅ | ✅ | ✅ |
 | Mac OS Extended, encrypted | ✅ | ✅ | ✅ |
 | APFS | ✅ | ❌ | ✅ |
 | APFS, encrypted | ✅ | ❌ | ✅ |
+| Disk image (`.dmg`, `.sparseimage`), also encrypted | ✅ | ❌ | ✅ |
+| Time Machine backup on a NAS, also encrypted | ✅ | ❌ | ✅ |
 | Old HFS, Fusion Drive, RAID | ❌ | ❌ | ❌ |
 
 Time Machine backups can be read, but not changed. Mac apps do not run on Windows. HFS Drive cannot format or repair drives.
@@ -27,6 +29,10 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 1. **Open:** Plug in the drive. It gets a drive letter after a few seconds. For an encrypted drive, choose "Enter password" first.
 2. **Change files:** Choose "Allow writing". Until then, nothing on the drive can be changed. Have a backup of important files first.
 3. **Unplug:** Always choose "Eject" first.
+
+**Disk images:** Double-click a `.dmg` file. If Windows asks which program to use, choose HFS Drive.
+
+**Backups on a NAS:** Open HFS Drive in the start menu, choose "Open a disk image or a backup" and pick the folder of the backup. Its name ends in `.sparsebundle` or `.backupbundle`. Do not open it while the Mac is backing up.
 
 ## Good to know
 

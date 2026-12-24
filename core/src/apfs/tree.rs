@@ -3,10 +3,11 @@
 //! Nodes refer to the nodes below them by position, or by a number that has to be looked up in
 //! an object map. A map is a tree as well. For every object it knows where each version of it is.
 
-use super::blocks::{Block, Blocks, MEMORY, Recent, kind, lock};
+use super::blocks::{Block, Blocks, MEMORY, kind, lock};
 use crate::bytes::*;
 use crate::crypt::Cipher;
 use crate::error::{Error, Result};
+use crate::recent::Recent;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
