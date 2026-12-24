@@ -13,6 +13,7 @@ pub mod password;
 pub mod pipe;
 pub mod protocol;
 pub mod report;
+pub mod rights;
 pub mod service;
 pub mod settings;
 pub mod text;

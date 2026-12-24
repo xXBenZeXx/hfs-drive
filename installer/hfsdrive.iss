@@ -112,8 +112,10 @@ Type: files; Name: "{app}\log.txt"
 Type: files; Name: "{app}\log.old.txt"
 
 [Code]
+const
+  FailedCode = 20;
 var
-  Restart: Boolean;
+  Restart, Failed, Stopped: Boolean;
 
 { The bundled version, or a newer one, is not there yet. }
 function NeedsWinFsp: Boolean;
@@ -134,6 +136,24 @@ begin
     Result := Result + NewLine + NewLine + CustomMessage('ReadyWinFsp');
 end;
 
+{ Windows needs a moment to let go of a program that has ended, longer if a virus scanner looks at it. }
+function CanBeReplaced(Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := not FileExists(Name);
+  for I := 1 to 60 do begin
+    if Result then
+      Exit;
+    try
+      TFileStream.Create(Name, fmOpenReadWrite or fmShareDenyNone).Free;
+      Result := True;
+    except
+      Sleep(500);
+    end;
+  end;
+end;
+
 { An older version is still running. Its drives are ejected, then the files can be replaced. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -141,10 +161,24 @@ var
 begin
   Result := '';
   if FileExists(ExpandConstant('{app}\hfsdrive.exe')) then begin
+    Stopped := True;
     if not Exec(ExpandConstant('{app}\hfsdrive.exe'), 'service stop', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
       Result := CustomMessage('StopFailed');
     Exec(ExpandConstant('{app}\hfsdrive-tray.exe'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM hfsdrive-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if not CanBeReplaced(ExpandConstant('{app}\hfsdrive.exe')) or not CanBeReplaced(ExpandConstant('{app}\hfsdrive-tray.exe')) then
+      Result := CustomMessage('StopFailed');
+  end;
+end;
+
+{ If nothing was installed in the end, the older version goes on. }
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if Stopped then begin
+    Exec(ExpandConstant('{app}\hfsdrive.exe'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    ExecAsOriginalUser(ExpandConstant('{app}\hfsdrive-tray.exe'), '--background', '', SW_HIDE, ewNoWait, Code);
   end;
 end;
 
@@ -163,15 +197,28 @@ begin
     Log('WinFsp: ' + IntToStr(Code));
     { 3010 and 1641 mean that it worked, but the computer has to be restarted. }
     Restart := (Code = 3010) or (Code = 1641);
-    if (Code <> 0) and not Restart then
+    if (Code <> 0) and not Restart then begin
+      Failed := True;
       SuppressibleMsgBox(FmtMessage(CustomMessage('WinFspFailed'), [IntToStr(Code)]), mbError, MB_OK, IDOK);
+    end;
   end;
   WizardForm.StatusLabel.Caption := CustomMessage('StartingService');
+  Stopped := False;
   if not Exec(ExpandConstant('{app}\hfsdrive.exe'), 'service install', '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Code := -1;
   Log('Service: ' + IntToStr(Code));
-  if Code <> 0 then
+  if Code <> 0 then begin
+    Failed := True;
     SuppressibleMsgBox(CustomMessage('ServiceFailed'), mbError, MB_OK, IDOK);
+  end;
+end;
+
+{ winget does not show any messages. It only sees this number. }
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if Failed then
+    Result := FailedCode;
 end;
 
 function NeedRestart: Boolean;

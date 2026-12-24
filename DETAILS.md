@@ -62,6 +62,8 @@ Needed: Rust with the target `x86_64-pc-windows-gnu`, and Inno Setup 6.
 powershell -File installer\build.ps1
 ```
 
+`installer\winget.ps1` then makes the files for the Windows Package Manager in `installer\output\winget` and checks them. They can be submitted to https://github.com/microsoft/winget-pkgs as soon as the setup is on the releases page and everybody can download it.
+
 `core` contains the file systems and does not depend on Windows. `app` contains the service, the symbol next to the clock and the command line.
 
 `cargo test` runs all tests. The tests in `app` need WinFsp. If `fsck.hfsplus` is installed in WSL (package `hfsprogs`), Apple's own checker examines the volumes after the tests have changed them. Set `HFS_REQUIRE_FSCK=1` to make sure that this happens.
