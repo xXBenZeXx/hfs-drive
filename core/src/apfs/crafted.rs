@@ -576,12 +576,15 @@ fn a_file_in_many_parts_is_replaced() {
 
     // This one needs more care, so it stays where it is.
     let id = c.id("\\seltsam");
-    c.change(|v, w| {
+    let set_flags = |off: u64, on: u64| c.change(|v, w| {
         let mut d = v.describe(id)?;
-        d.set_flags(0, 0x10_0000);
+        d.set_flags(off, on);
         v.save_description(w, &d)
     });
+    set_flags(0, 0x10_0000);
     assert!(matches!(replace(&c, "\\seltsam"), Err(Error::Denied(_))));
+    // A Mac that goes on with this image has to find an ordinary file.
+    set_flags(0x10_0000, 0);
     c.check();
     assert!(c.fs.get("\\Ziel") == old && c.fs.get("\\seltsam") == b"seltsam");
 
