@@ -121,6 +121,10 @@ pub fn explanation(e: &Entry) -> String {
         )
     };
     match e.state {
+        State::Ready(None) if e.apfs => t!(
+            "Files on this drive can be copied, changed and deleted. For APFS, this is still experimental, so keep a copy of all files somewhere else. Always eject the drive before you unplug it.",
+            "Dateien auf diesem Laufwerk lassen sich kopieren, ändern und löschen. Bei APFS ist das noch experimentell, also von allen Dateien woanders eine Kopie behalten. Das Laufwerk vor dem Abziehen immer auswerfen.",
+        ),
         State::Ready(None) => t!(
             "Files on this drive can be copied, changed and deleted. Always eject the drive before you unplug it.",
             "Dateien auf diesem Laufwerk lassen sich kopieren, ändern und löschen. Das Laufwerk vor dem Abziehen immer auswerfen.",
@@ -161,16 +165,20 @@ pub fn explanation(e: &Entry) -> String {
                 "Dateien lassen sich von diesem Laufwerk kopieren. Schreiben geht nicht, weil seine Dateien einzeln verschlüsselt sind.",
             ),
             ReadOnly::WriteFailed => t!(
-                "Writing was stopped because the drive reported an error. Files can still be copied from it.",
-                "Das Schreiben wurde beendet, weil das Laufwerk einen Fehler gemeldet hat. Dateien lassen sich weiterhin davon kopieren.",
+                "Writing was stopped because the drive reported an error. Check the files that were changed last. Copying from it is still possible.",
+                "Das Schreiben wurde beendet, weil das Laufwerk einen Fehler gemeldet hat. Bitte die zuletzt geänderten Dateien prüfen. Kopieren geht weiterhin.",
             ),
             ReadOnly::Unconfirmed => t!(
                 "Files can be copied from this drive. Writing is not possible because HFS Drive does not know exactly how the encrypted contents are arranged.",
                 "Dateien lassen sich von diesem Laufwerk kopieren. Schreiben geht nicht, weil HFS Drive nicht genau weiß, wie der verschlüsselte Inhalt angeordnet ist.",
             ),
             ReadOnly::Apfs => t!(
-                "Files can be copied from this drive. HFS Drive cannot change anything on it, because it uses APFS, the format of newer Macs.",
-                "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts, weil es APFS verwendet, das Format neuerer Macs.",
+                "Files can be copied from this drive. Nothing on it can be changed until you allow writing. For APFS, the format of newer Macs, writing is still experimental.",
+                "Dateien lassen sich von diesem Laufwerk kopieren. Geändert werden kann darauf nichts, solange Schreiben nicht erlaubt ist. Bei APFS, dem Format neuerer Macs, ist das noch experimentell.",
+            ),
+            ReadOnly::ApfsSpecial => t!(
+                "Files can be copied from this drive. HFS Drive cannot change anything on it. It is encrypted, belongs to a Mac or to Time Machine, or has something on it that HFS Drive does not know well enough.",
+                "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts. Es ist verschlüsselt, gehört zu einem Mac oder zu Time Machine, oder es enthält etwas, das HFS Drive nicht gut genug kennt.",
             ),
         },
         State::Opening => t!("This can take a moment.", "Das kann einen Moment dauern."),

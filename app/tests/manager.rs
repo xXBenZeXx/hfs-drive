@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::corestorage::{self, Plan};
 use support::crypt::Encryption;
+use support::blank::{Contents, SIZE, blank, store, volume};
 use support::*;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
@@ -166,6 +167,20 @@ impl Computer {
         disk.medium().broken.store(true, Ordering::Relaxed);
         self.manager.remove(&format!("{:p}", Arc::as_ptr(disk)));
     }
+    /// The computer wakes up, but Windows does not take the disk for the same one. For everybody who still
+    /// has it open, it is gone for good, and then there is a new one with the same name.
+    fn find_again(&self, disk: &Arc<Fake>) {
+        let before = disk.medium();
+        before.sleep(None);
+        before.broken.store(true, Ordering::Relaxed);
+        *disk.media.lock().unwrap() = None;
+        self.manager.wake_up();
+        std::thread::sleep(Duration::from_millis(300));
+        *disk.media.lock().unwrap() = Some(MemDevice::new(before.snapshot()));
+        std::thread::sleep(Duration::from_millis(700));
+        self.manager.remove(&format!("{:p}", Arc::as_ptr(disk)));
+        self.plug_in(disk);
+    }
     /// Waits until the drives look as expected.
     #[track_caller]
     fn wait(&self, what: &str, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
@@ -284,9 +299,9 @@ fn apfs_with_several_volumes() {
     // Every volume has its own letter. Those that only macOS needs are not shown.
     let s = pc.wait("all volumes", |s| s.entries.len() == 4 && matches!(s.entries[3].state, State::Failed(_)));
     let shown: Vec<_> = s.entries.iter().map(|e| (e.label.as_str(), e.state, e.letter.is_some())).collect();
-    let ready = State::Ready(Some(ReadOnly::Apfs));
+    let (ready, special) = (State::Ready(Some(ReadOnly::Apfs)), State::Ready(Some(ReadOnly::ApfsSpecial)));
     assert_eq!(shown, [
-        ("Macintosh HD - Data", ready, true),
+        ("Macintosh HD - Data", special, true),
         ("Geheim", State::Encrypted, false),
         ("Fotos", ready, true),
         ("Fake Disk", State::Failed(Problem::Damaged), false),
@@ -299,10 +314,12 @@ fn apfs_with_several_volumes() {
         assert_eq!(code(fs::write(root(e).join("neu"), b"x")), WRITE_PROTECT);
     }
 
-    // The wish to write is not even remembered.
-    assert_eq!(pc.manager.set_write(&photos.key, true, false, false), Reply::Done);
-    let now = pc.manager.board().snapshot();
-    assert_eq!((now.entries[2].write, now.entries[2].state), (false, ready));
+    // The disk belongs to a Mac, so nothing on it is changed. The wish to write is not even remembered.
+    for (e, i) in [(data, 0), (photos, 2)] {
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+        let now = pc.manager.board().snapshot();
+        assert_eq!((now.entries[i].write, now.entries[i].state), (false, special));
+    }
 
     // Used on a Mac while the computer was asleep.
     pc.manager.fall_asleep(Duration::from_secs(10));
@@ -328,6 +345,113 @@ fn apfs_with_several_volumes() {
     assert_eq!((again[0].letter, again[2].letter), (data.letter, photos.letter));
     pc.manager.stop();
     assert!(disk.medium().snapshot() == with(&container), "nothing may be written");
+}
+
+const APFS_BLOCKS: usize = 12_000;
+
+/// A disk with an APFS container and empty volumes.
+fn with_apfs(volumes: &[&'static str]) -> Arc<Fake> {
+    let wanted: Vec<_> = volumes.iter().map(|v| volume(v)).collect();
+    let mut bytes = vec![0; APFS_BLOCKS * SIZE];
+    for (no, b) in blank(APFS_BLOCKS as u64, &wanted).contents() {
+        bytes[no as usize * SIZE..][..SIZE].copy_from_slice(&b[..]);
+    }
+    Fake::new(gpt(512, &[(EFI, &[0; 65536]), (APFS, &bytes)]))
+}
+
+fn apfs_in_order(disk: &Fake) {
+    let data = disk.medium().snapshot();
+    let start = scan(&*disk.medium()).unwrap().iter().find(|p| p.content == Content::Apfs).unwrap().offset as usize;
+    let mut contents = Contents::new();
+    store(&mut contents, 0, &data[start..start + APFS_BLOCKS * SIZE]);
+    check::check(APFS_BLOCKS as u64, &contents).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The volumes of a container share their space, no matter which of them can be changed.
+#[test]
+fn changing_apfs() {
+    let disk = with_apfs(&["Fotos", "Musik"]);
+    let in_order = || apfs_in_order(&disk);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let both = pc.drives(2);
+    let untouched = State::Ready(Some(ReadOnly::Apfs));
+    assert_eq!(both.iter().map(|e| (e.label.as_str(), e.state, e.write, e.apfs)).collect::<Vec<_>>(), [
+        ("Fotos", untouched, false, true),
+        ("Musik", untouched, false, true),
+    ]);
+    let [photos, music] = [root(&both[0]), root(&both[1])];
+    assert_eq!(code(fs::write(photos.join("a"), b"x")), WRITE_PROTECT);
+
+    assert_eq!(pc.manager.set_write(&both[0].key, true, false, false), Reply::Done);
+    let s = pc.manager.board().snapshot();
+    assert_eq!((s.entries[0].state, s.entries[0].write, s.entries[0].letter), (State::Ready(None), true, both[0].letter));
+    assert_eq!((s.entries[1].state, s.entries[1].write), (untouched, false), "the other volume is not affected");
+    let data = Rng(8).bytes(3_000_000);
+    fs::create_dir_all(photos.join("2026\\Weihnachten")).unwrap();
+    fs::write(photos.join("2026\\Weihnachten\\Baum.jpg"), &data).unwrap();
+    fs::write(photos.join("weg"), b"weg").unwrap();
+    fs::remove_file(photos.join("weg")).unwrap();
+    assert_eq!(code(fs::write(music.join("a"), b"x")), WRITE_PROTECT);
+
+    // Now both of them, while the first one is in use.
+    let mut open = fs::File::create(photos.join("offen")).unwrap();
+    assert_eq!(pc.manager.set_write(&both[1].key, true, false, false), Reply::Done);
+    std::io::Write::write_all(&mut open, b"noch da").unwrap();
+    fs::write(music.join("Lied.mp3"), &data[..1_000_000]).unwrap();
+    drop(open);
+    fs::copy(music.join("Lied.mp3"), photos.join("Lied.mp3")).unwrap();
+    // Everything is on the disk a moment later, even without ejecting.
+    let start = Instant::now();
+    let is_there = |name: &str| {
+        let parts = scan(&*disk.medium()).unwrap();
+        let c = hfsplus::any::Container::open(disk.medium(), parts.iter().find(|p| p.content == Content::Apfs).unwrap()).unwrap();
+        c.open_volume(0, None, false).unwrap().lookup(&w(name)).is_ok_and(|i| i.size == 1_000_000)
+    };
+    while !is_there("\\Lied.mp3") {
+        assert!(start.elapsed() < Duration::from_secs(8), "the changes are not on the disk");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    in_order();
+    pc.manager.wake_up();
+    fs::rename(photos.join("Lied.mp3"), photos.join("2026\\Lied.mp3")).unwrap();
+
+    // Only one of them stops, and the other one goes on.
+    assert_eq!(pc.manager.set_write(&both[0].key, false, false, false), Reply::Done);
+    assert_eq!(code(fs::write(photos.join("a"), b"x")), WRITE_PROTECT);
+    fs::write(music.join("b"), b"b").unwrap();
+    assert_eq!(pc.manager.set_write(&both[0].key, true, false, false), Reply::Done);
+    fs::write(photos.join("c"), b"c").unwrap();
+    assert_eq!(pc.manager.eject(&both[0].key, false), Reply::Done);
+    in_order();
+
+    // The permission is remembered.
+    for e in &both {
+        assert_eq!(pc.manager.open(&e.key), Reply::Done);
+    }
+    let again = pc.drives(2);
+    assert!(again.iter().all(|e| e.write && e.state == State::Ready(None)));
+    assert_eq!(fs::read(photos.join("2026\\Weihnachten\\Baum.jpg")).unwrap(), data);
+    assert_eq!(fs::read(photos.join("2026\\Lied.mp3")).unwrap(), data[..1_000_000]);
+    assert_eq!((fs::read(photos.join("offen")).unwrap(), fs::read(music.join("b")).unwrap()), (b"noch da".to_vec(), b"b".to_vec()));
+
+    // A Mac has used the drive while the computer was asleep. Nothing in memory is right any more.
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    {
+        let parts = scan(&*disk.medium()).unwrap();
+        let c = hfsplus::any::Container::open(disk.medium(), parts.iter().find(|p| p.content == Content::Apfs).unwrap()).unwrap();
+        let mac = c.open_volume(1, None, true).unwrap();
+        mac.put("\\vom Mac", b"neu");
+        mac.unmount().unwrap();
+    }
+    pc.manager.wake_up();
+    pc.wait("the new file", |_| music.join("vom Mac").exists());
+    fs::write(photos.join("danach"), b"1").unwrap();
+    fs::write(music.join("danach"), b"2").unwrap();
+    pc.manager.stop();
+    in_order();
 }
 
 fn password(text: &str) -> Password {
@@ -357,7 +481,7 @@ fn an_encrypted_volume() {
     assert_eq!(pc.manager.board().snapshot().entries, locked);
     assert_eq!(pc.manager.unlock(&e.key, password("auch richtig")), Reply::Done);
     let open = pc.drives(2).remove(0);
-    assert_eq!(open.state, State::Ready(Some(ReadOnly::Apfs)));
+    assert_eq!(open.state, State::Ready(Some(ReadOnly::ApfsSpecial)));
     let file = root(&open).join("a.txt");
     assert_eq!(fs::read(&file).unwrap(), b"geheim");
     assert_eq!(code(fs::write(&file, b"x")), WRITE_PROTECT);
@@ -569,7 +693,7 @@ fn a_password_through_the_pipe() {
     let ask = |text: &str| pipe::ask(&name, &Request::Unlock { key: e.key.clone(), password: password(text) }).unwrap();
     assert_eq!(ask(&"日".repeat(255)), Reply::WrongPassword);
     assert_eq!(ask("Grüße\tan \"alle\"!"), Reply::Done);
-    assert_eq!(pipe::list(&name).unwrap().entries[0].state, State::Ready(Some(ReadOnly::Apfs)));
+    assert_eq!(pipe::list(&name).unwrap().entries[0].state, State::Ready(Some(ReadOnly::ApfsSpecial)));
 }
 
 /// Windows gives a new volume a letter, and this program must neither take it away nor write to
@@ -710,6 +834,283 @@ fn standby() {
     pc.manager.stop();
     disk.check();
     assert!(pc.manager.board().snapshot().notices.is_empty());
+}
+
+/// What a Mac leaves on a disk with a single volume.
+fn used_on_a_mac(disk: &Fake) -> Vec<u8> {
+    let mac = MemDevice::new(disk.medium().snapshot());
+    let part = scan(&*mac).unwrap().into_iter().find(|p| p.content.is_readable()).unwrap();
+    let fs = if part.content == Content::Apfs {
+        hfsplus::any::Container::open(mac.clone(), &part).unwrap().open_volume(0, None, true).unwrap()
+    } else {
+        hfsplus::any::FileSystem::open_volume(Arc::new(SubDevice::new(mac.clone(), part.offset, part.len)), true).unwrap()
+    };
+    assert_eq!(fs.read_only(), None);
+    for n in fs.names("\\") {
+        fs.rm(&format!("\\{n}"));
+    }
+    (0..5).for_each(|i| fs.put(&format!("\\Mac {i}"), &vec![i; 1_500_000]));
+    fs.unmount().unwrap();
+    mac.snapshot()
+}
+
+/// Somebody copies a large file, the computer sleeps, and the disk is used on a Mac in the meantime. Windows
+/// may say in time that it is going to sleep, only afterwards that it did, or nothing at all.
+#[test]
+fn a_mac_uses_the_disk_in_the_middle_of_a_copy() {
+    for (is_apfs, before, after) in [(false, true, true), (true, true, true), (false, false, true), (true, false, false)] {
+        let disk = if is_apfs { with_apfs(&["Mac"]) } else { Fake::new(image("journaled")) };
+        let pc = Computer::new();
+        pc.plug_in(&disk);
+        let e = pc.drives(1).remove(0);
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+        let r = root(&e);
+        fs::write(r.join("alt.txt"), b"alt").unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let copying = s.spawn(|| -> io::Result<()> {
+                let mut f = fs::File::create(r.join("Film.mov"))?;
+                f.set_len(30_000_000)?;
+                for i in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    io::Seek::seek(&mut f, io::SeekFrom::Start(i % 30 * 1_000_000))?;
+                    io::Write::write_all(&mut f, &vec![i as u8; 1_000_000])?;
+                    f.sync_all()?;
+                }
+                Ok(())
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            if before {
+                pc.manager.fall_asleep(Duration::from_secs(10));
+            } else {
+                // Nobody can write in the very moment in which a disk in memory changes.
+                stop.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let mac = used_on_a_mac(&disk);
+            disk.medium().sleep(Some(mac.clone()));
+            if after {
+                pc.manager.wake_up();
+            }
+            pc.wait("the drive as the Mac left it", |s| s.entries[0].state == State::Ready(None) && r.join("Mac 4").exists());
+            assert_eq!(copying.join().unwrap().is_err(), before);
+            for i in 0..5 {
+                assert!(fs::read(r.join(format!("Mac {i}"))).unwrap() == vec![i; 1_500_000]);
+            }
+            assert!(disk.medium().snapshot() == mac, "something was written to the disk of the Mac");
+        });
+        fs::write(r.join("danach"), b"1").unwrap();
+        pc.manager.stop();
+        if is_apfs { apfs_in_order(&disk) } else { disk.check() }
+    }
+}
+
+/// Nobody has used the disk while the computer slept, but Windows takes it for a new one. Its volumes must
+/// never be open for writing twice.
+#[test]
+fn a_disk_that_is_found_again_after_standby() {
+    let disk = with_apfs(&["Eins", "Zwei"]);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let both = pc.drives(2);
+    for e in &both {
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+    }
+    let letters = [both[0].letter, both[1].letter];
+    for round in 0..3 {
+        fs::write(root(&both[0]).join(format!("vorher {round}")), b"vorher").unwrap();
+        let mut open = fs::File::create(root(&both[1]).join("offen")).unwrap();
+        pc.manager.fall_asleep(Duration::from_secs(10));
+        let start = Instant::now();
+        pc.find_again(&disk);
+        let mut saved = Vec::new();
+        while start.elapsed() < Duration::from_secs(4) {
+            let entries = pc.manager.board().snapshot().entries;
+            for name in ["Eins", "Zwei"] {
+                let open: Vec<_> = entries.iter().filter(|e| e.label == name && e.letter.is_some()).collect();
+                assert!(open.len() <= 1, "{name} is open twice: {open:#?}");
+            }
+            let file = root(&both[0]).join(format!("{round}-{}", saved.len()));
+            if fs::write(&file, vec![round; 9000]).is_ok() {
+                saved.push(file);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let now = pc.drives(2);
+        assert_eq!([now[0].letter, now[1].letter], letters);
+        assert!(now.iter().all(|e| e.state == State::Ready(None)));
+        assert!(!saved.is_empty());
+        for f in saved {
+            assert!(fs::read(&f).unwrap() == vec![round; 9000], "{f:?}");
+        }
+        // For this program, the disk is gone.
+        assert!(io::Write::write_all(&mut open, b"zu spaet").and_then(|()| open.sync_all()).is_err());
+        assert_eq!(fs::read(root(&both[0]).join(format!("vorher {round}"))).unwrap(), b"vorher");
+    }
+    pc.manager.stop();
+    apfs_in_order(&disk);
+}
+
+/// Writing has failed, and the user has only switched it on again for one of two volumes.
+#[test]
+fn a_healthy_volume_next_to_a_failed_one() {
+    let disk = with_apfs(&["Eins", "Zwei"]);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let both = pc.drives(2);
+    for e in &both {
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+    }
+    fs::write(root(&both[0]).join("verloren"), b"x").unwrap();
+    disk.medium().broken.store(true, Ordering::Relaxed);
+    let has_failed = |e: &Entry| e.state == State::Ready(Some(ReadOnly::WriteFailed));
+    pc.wait("the error", |s| s.entries.iter().all(has_failed));
+    disk.medium().broken.store(false, Ordering::Relaxed);
+    assert_eq!(pc.manager.set_write(&both[1].key, true, true, false), Reply::Done);
+    let s = pc.manager.board().snapshot();
+    assert!(has_failed(&s.entries[0]) && s.entries[1].state == State::Ready(None));
+    fs::write(root(&both[1]).join("a"), b"a").unwrap();
+
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    disk.medium().sleep(None);
+    pc.manager.wake_up();
+    pc.wait("both volumes", |s| s.entries.iter().all(|e| e.state == State::Ready(None)));
+    for e in &both {
+        fs::write(root(e).join("danach"), b"danach").unwrap();
+    }
+    assert_eq!(fs::read(root(&both[1]).join("a")).unwrap(), b"a");
+    pc.manager.stop();
+    apfs_in_order(&disk);
+}
+
+/// What is written to one volume is no reason to close the other one, which is only read.
+#[test]
+fn reading_next_to_a_volume_that_changes() {
+    let disk = with_apfs(&["Lesen", "Schreiben"]);
+    let part = scan(&*disk.medium()).unwrap().into_iter().find(|p| p.content == Content::Apfs).unwrap();
+    let first = hfsplus::any::Container::open(disk.medium(), &part).unwrap().open_volume(0, None, true).unwrap();
+    first.put("\\Bild", &[5; 3_000_000]);
+    first.unmount().unwrap();
+    drop(first);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let both = pc.drives(2);
+    assert_eq!(pc.manager.set_write(&both[1].key, true, false, false), Reply::Done);
+    let mut picture = fs::File::open(root(&both[0]).join("Bild")).unwrap();
+    for i in 0..3 {
+        fs::write(root(&both[1]).join(format!("{i}")), vec![i; 100_000]).unwrap();
+        pc.manager.fall_asleep(Duration::from_secs(10));
+        disk.medium().sleep(None);
+        // Windows says so twice.
+        pc.manager.wake_up();
+        pc.manager.wake_up();
+        let mut buf = vec![0; 500_000];
+        io::Read::read_exact(&mut picture, &mut buf).unwrap();
+        assert!(buf == [5; 500_000]);
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    io::Read::read_exact(&mut picture, &mut [0; 1000]).unwrap();
+    pc.manager.stop();
+    apfs_in_order(&disk);
+}
+
+/// Nobody could save anything before the computer went to sleep. Afterwards the drive looks fine again, so
+/// the user has to hear about it.
+#[test]
+fn changes_that_were_lost_before_standby() {
+    for is_apfs in [false, true] {
+        let disk = if is_apfs { with_apfs(&["Mac"]) } else { Fake::new(image("journaled")) };
+        let pc = Computer::new();
+        pc.plug_in(&disk);
+        let e = pc.drives(1).remove(0);
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+        fs::write(root(&e).join("verloren"), b"x").unwrap();
+        disk.medium().broken.store(true, Ordering::Relaxed);
+        pc.manager.fall_asleep(Duration::from_secs(10));
+        disk.medium().sleep(None);
+        disk.medium().broken.store(false, Ordering::Relaxed);
+        pc.manager.wake_up();
+        let start = Instant::now();
+        while let Err(e) = fs::write(root(&e).join("danach"), b"x") {
+            assert!(start.elapsed() < Duration::from_secs(10), "{e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let s = pc.manager.board().snapshot();
+        assert_eq!((s.entries[0].state, s.notices), (State::Ready(None), vec![(1, Notice::LostData, e.label.clone())]));
+        assert!(!root(&e).join("verloren").exists());
+        pc.manager.stop();
+        if is_apfs { apfs_in_order(&disk) } else { disk.check() }
+    }
+}
+
+/// On a Mac, the disk was divided in another way. What was open before does not exist any more, although a
+/// part of it is still there.
+#[test]
+fn a_disk_that_was_partitioned_during_standby() {
+    let (one, two) = (image("journaled"), image("sensitive"));
+    let disk = Fake::new(gpt(512, &[(EFI, &[0; 65536]), (HFS, &one), (HFS, &two)]));
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    for e in &pc.drives(2) {
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+        fs::write(root(e).join("alt"), b"alt").unwrap();
+    }
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    // The header of the first volume is where it was, but the space belongs to something else.
+    let old = disk.medium().snapshot();
+    let parts = scan(&*disk.medium()).unwrap();
+    let (start, first) = (parts[0].offset as usize, parts.iter().find(|p| p.content.is_readable()).unwrap().offset as usize);
+    let mut other = vec![0xEE; 65536 + one.len() + two.len()];
+    other[first - start..][..4096].copy_from_slice(&old[first..][..4096]);
+    let small = image("small512");
+    let new = gpt(512, &[(EFI, &other), (HFS, &small)]);
+    disk.medium().sleep(Some(new.clone()));
+    pc.manager.wake_up();
+    let e = pc.drives(1).remove(0);
+    assert_eq!((e.size, e.write), (small.len() as u64, false));
+    assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+    fs::write(root(&e).join("neu"), b"neu").unwrap();
+    pc.manager.stop();
+    let start = scan(&*MemDevice::new(new.clone())).unwrap().into_iter().find(|p| p.content.is_readable()).unwrap().offset as usize;
+    assert!(disk.medium().snapshot()[..start] == new[..start], "something was written where it does not belong");
+    disk.check();
+}
+
+/// The disk reports an error. The user hears about it once, and nobody may believe that all is well.
+#[test]
+fn a_disk_that_cannot_be_written_any_more() {
+    for is_apfs in [false, true] {
+        let disk = if is_apfs { with_apfs(&["Mac"]) } else { Fake::new(image("journaled")) };
+        let pc = Computer::new();
+        pc.plug_in(&disk);
+        let e = pc.drives(1).remove(0);
+        assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+        let r = root(&e);
+        fs::write(r.join("sicher"), b"sicher").unwrap();
+        fs::File::options().write(true).open(r.join("sicher")).unwrap().sync_all().unwrap();
+        let break_it = |on: bool| disk.medium().broken.store(on, Ordering::Relaxed);
+
+        // It can be opened again later on.
+        fs::write(r.join("verloren"), b"x").unwrap();
+        break_it(true);
+        pc.wait("the error", |s| s.entries[0].state == State::Ready(Some(ReadOnly::WriteFailed)));
+        break_it(false);
+        assert_eq!(code(fs::write(r.join("neu"), b"x")), WRITE_PROTECT);
+        assert_eq!(pc.manager.set_write(&e.key, true, true, false), Reply::Done);
+        assert_eq!(pc.drives(1)[0].state, State::Ready(None));
+        fs::write(r.join("neu"), b"neu").unwrap();
+
+        // It breaks while everything is being finished.
+        break_it(true);
+        assert!(matches!(pc.manager.eject(&e.key, true), Reply::Failed(_)));
+        break_it(false);
+        assert_eq!(pc.manager.open(&e.key), Reply::Done);
+        assert_eq!(fs::read(r.join("sicher")).unwrap(), b"sicher");
+        pc.manager.stop();
+        if is_apfs { apfs_in_order(&disk) } else { disk.check() }
+    }
 }
 
 #[test]

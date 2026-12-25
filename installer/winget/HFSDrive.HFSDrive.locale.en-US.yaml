@@ -13,7 +13,7 @@ LicenseUrl: https://github.com/xXBenZeXx/hfs-drive/blob/main/LICENSE.txt
 Copyright: Copyright (c) 2026 HFS Drive contributors
 ShortDescription: Opens Mac drives, disk images and Time Machine backups in Windows Explorer.
 Description: |-
-  HFS Drive shows drives with the formats Mac OS Extended (HFS+) and APFS in Windows Explorer. It reads both of them and can also write to HFS+. Encrypted drives open with their password.
+  HFS Drive shows drives with the formats Mac OS Extended (HFS+) and APFS in Windows Explorer. It can read and write both of them. Writing to APFS is still experimental. Encrypted drives open with their password.
   Disk images (.dmg, .sparseimage) and Time Machine backups on a NAS open as well, for reading only.
   The setup also installs WinFsp, which HFS Drive needs.
 Moniker: hfsdrive

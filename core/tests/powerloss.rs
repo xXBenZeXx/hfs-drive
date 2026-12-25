@@ -2,13 +2,16 @@
 //! have reached the disk or not, in any order and in parts. With a journal, the volume must
 //! come back in the state of the last commit or the one that was in progress.
 mod support;
-use hfsplus::any::{Container, FileSystem as AnyFileSystem};
-use hfsplus::fs::{Basics, FileSystem};
+use hfsplus::any::{Container, FileSystem};
+use hfsplus::fs::Basics;
 use hfsplus::partition::scan;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use support::blank::{Disk, Wanted, blank, volume};
+use support::check::check;
 use support::corestorage::{Partition, Plan};
 use support::crypt::Encryption;
+use support::work::apply;
 use support::*;
 
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
@@ -100,14 +103,11 @@ fn crash(before: &[u8], log: &[Op], cut: usize, rng: &mut Rng) -> Vec<u8> {
 
 /// Opens the volume on a disk, which can be encrypted.
 fn open_any(drive: &Option<Partition>, dev: &Arc<MemDevice>, write: bool) -> FileSystem {
-    let fs = if drive.is_none() {
-        AnyFileSystem::open_volume(dev.clone(), write)
-    } else {
-        let c = Container::open(dev.clone(), &scan(&**dev).unwrap()[0]).unwrap();
-        c.open_volume(0, Some(&c.unlock(0, "geheim").unwrap()), write)
-    };
-    let AnyFileSystem::Hfs(fs) = fs.unwrap() else { panic!("this is not HFS+") };
-    fs
+    if drive.is_none() {
+        return FileSystem::open_volume(dev.clone(), write).unwrap();
+    }
+    let c = Container::open(dev.clone(), &scan(&**dev).unwrap()[0]).unwrap();
+    c.open_volume(0, Some(&c.unlock(0, "geheim").unwrap()), write).unwrap()
 }
 
 fn mount_any(drive: &Option<Partition>, disk: Vec<u8>, write: bool) -> (Arc<MemDevice>, FileSystem) {
@@ -223,4 +223,102 @@ fn an_unfinished_copy_never_shows_foreign_data() {
     let found = fs.get("\\kopie");
     assert_eq!(found.len(), 100_000);
     assert!(found.iter().all(|&b| b == 1));
+}
+
+/// Also overwrites contents. APFS never does that in place, so the old ones have to survive.
+fn change_apfs(fs: &FileSystem, model: &mut Tree, rng: &mut Rng, no: usize) {
+    let files: Vec<String> = model.iter().filter(|(_, c)| c.is_some()).map(|(p, _)| p.clone()).collect();
+    if files.is_empty() || rng.below(4) != 0 {
+        return change(fs, model, rng, no);
+    }
+    let path = &files[rng.below(files.len())];
+    let content = model.get_mut(path).unwrap().as_mut().unwrap();
+    let off = rng.below(content.len() + 1);
+    let len = [1, 700, 4096, 30_000][rng.below(4)];
+    let data = rng.bytes(len);
+    let h = fs.at(path);
+    assert_eq!(fs.write(&h, Some(off as u64), &data, false).unwrap().0, data.len());
+    fs.close(h).unwrap();
+    content.resize(content.len().max(off + data.len()), 0);
+    content[off..off + data.len()].copy_from_slice(&data);
+}
+
+fn open_apfs(disk: &Arc<Disk>, write: bool) -> FileSystem {
+    let fs = Container::open(disk.clone(), &scan(&**disk).unwrap()[0]).unwrap().open_volume(0, None, write).unwrap();
+    assert_eq!(fs.read_only().is_none(), write, "{:?}", fs.warning());
+    fs
+}
+
+/// The volume always comes back in a state it had: that of the last checkpoint, or of a later one.
+/// Nothing has to be repaired for that.
+#[test]
+fn power_loss_on_apfs_at_any_moment() {
+    let jobs: Vec<_> = [(1500, false), (4000, true), (20_000, false), (140_000, false)]
+        .into_iter()
+        .enumerate()
+        .map(|(seed, (count, case_sensitive))| {
+            std::thread::spawn(move || {
+                let mut rng = Rng(support::seed(177 + seed as u64));
+                let disk = blank(count, &[Wanted { case_sensitive, ..volume("Kabel") }]);
+                let mut base = disk.contents();
+                let fs = open_apfs(&disk, true);
+                disk.start_log();
+                // Every state the volume had, and which of them were safe at which length of the log.
+                let (mut states, mut safe, mut log) = (vec![Tree::new()], vec![(0, 0)], Vec::new());
+                for i in 0..60 {
+                    for k in 0..1 + rng.below(6) {
+                        let mut model = states.last().unwrap().clone();
+                        change_apfs(&fs, &mut model, &mut rng, i * 10 + k);
+                        states.push(model);
+                    }
+                    if rng.below(4) == 0 { fs.unmount().unwrap() } else { fs.flush(None).unwrap() }
+                    log.extend(disk.take_log());
+                    disk.start_log();
+                    safe.push((log.len(), states.len() - 1));
+                }
+                let mut cuts: Vec<usize> = (0..400).map(|_| rng.below(log.len()) + 1).collect();
+                cuts.sort();
+                let (mut images, mut done) = (Vec::new(), 0);
+                for (no, &cut) in cuts.iter().enumerate() {
+                    // Everything before the last flush is on the disk for sure.
+                    let sure = log[..cut].iter().rposition(|o| matches!(o, Op::Flush)).unwrap_or(0).max(done);
+                    log[done..sure].iter().for_each(|op| apply(&mut base, op, || true));
+                    done = sure;
+                    let mut now = base.clone();
+                    let luck = [0, 25, 50, 75, 100][rng.below(5)];
+                    log[sure..cut].iter().for_each(|op| apply(&mut now, op, || rng.below(100) < luck));
+
+                    let context = format!("{count} blocks, crash {no} after {cut} of {} steps", log.len());
+                    check(count, &now).unwrap_or_else(|e| panic!("{context}: {e}"));
+                    let last = safe.iter().rposition(|s| s.0 <= cut).unwrap();
+                    let allowed = safe[last].1..=safe.get(last + 1).map_or(states.len() - 1, |s| s.1);
+                    let after = Disk::new(count, now.clone());
+                    let mut seen = Tree::new();
+                    tree(&open_apfs(&after, false), "", &mut seen);
+                    let nth = states[allowed.clone()].iter().position(|s| *s == seen);
+                    assert!(nth.is_some(), "{context}: this state never existed");
+
+                    // It must be possible to go on working.
+                    let fs = open_apfs(&after, true);
+                    for k in 0..4 {
+                        change_apfs(&fs, &mut seen, &mut rng, 100_000 + k);
+                    }
+                    fs.unmount().unwrap();
+                    check(count, &after.contents()).unwrap_or_else(|e| panic!("{context}, then changed: {e}"));
+                    let mut found = Tree::new();
+                    tree(&open_apfs(&after, false), "", &mut found);
+                    assert!(found == seen, "{context}: later changes are wrong");
+                    if count >= 131_072 && no % 20 == 0 {
+                        images.push((format!("crash {no}"), count, now));
+                        images.push((format!("after crash {no}"), count, after.contents()));
+                    }
+                }
+                images
+            })
+        })
+        .collect();
+    let images: Vec<_> = jobs.into_iter().flat_map(|j| j.join().unwrap()).collect();
+    if let Err(e) = apfsck_all(&images, false) {
+        panic!("{e}");
+    }
 }

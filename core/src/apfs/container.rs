@@ -1,14 +1,17 @@
 //! The container: finds its newest complete state, and the volumes in it.
 
 use super::blocks::{Block, Blocks, HEADER, kind};
+use super::characters::Characters;
 use super::keybag::Keybag;
 use super::tree::ObjectMap;
 use super::volume::Volume;
+use super::writer::Writer;
 use crate::bytes::*;
 use crate::crypt::{Id, Key};
 use crate::describe::{Known, outcome};
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
+use std::ops::Range;
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"NXSB";
@@ -16,6 +19,8 @@ const VOLUME_MAGIC: &[u8] = b"APSB";
 const MAX_VOLUMES: usize = 100;
 /// The area with the checkpoints is much smaller, even on the largest disks.
 const MAX_AREA: u32 = 0x10000;
+/// An area with more blocks than this is too large to be kept in memory.
+const MOST_WATCHED: u64 = 4096;
 
 /// Formats of the container this program knows.
 const VERSION_2: u64 = 2;
@@ -88,6 +93,10 @@ impl Header {
     pub fn is_for_backups(&self) -> bool {
         le16(&self.0, 964) == BACKUP
     }
+    /// Volumes that a user has created are for nothing in particular.
+    pub(super) fn has_role(&self) -> bool {
+        le16(&self.0, 964) != 0
+    }
     /// Date of formatting.
     pub fn created(&self) -> u64 {
         date(le64(&self.0, 304))
@@ -100,29 +109,49 @@ impl Header {
 
 pub struct Container {
     pub(super) blocks: Arc<Blocks>,
-    head: Block,
-    map: Arc<ObjectMap>,
+    pub(super) head: Block,
+    pub(super) map: Arc<ObjectMap>,
+    /// There is no later state, not even an incomplete one.
+    pub(super) is_newest: bool,
 }
 
 impl Container {
-    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Container> {
+    /// The size of a block, and the area with the superblocks of the latest checkpoints. The first block
+    /// has one as well, but that can be old.
+    fn layout(dev: &dyn BlockDevice) -> Result<(u32, Range<u64>)> {
         let mut first = [0u8; 4096];
         dev.read_at(0, &mut first)?;
         let size = le32(&first, 36);
         if &first[32..36] != MAGIC || !size.is_power_of_two() || !(4096..=65536).contains(&size) {
             return Err(Error::corrupt("the container has no start"));
         }
-        let blocks = Arc::new(Blocks::new(dev, size));
-
-        // The first block can be old. The latest ones are in an area of their own.
         let (count, base) = (le32(&first, 104), le64(&first, 112));
         if count >> 31 != 0 {
             return Err(Error::Unsupported("the list of checkpoints is in pieces".into()));
         }
-        let area = base..base.saturating_add(count.min(MAX_AREA).into()).min(blocks.count());
-        let mut heads: Vec<Block> = std::iter::once(0)
-            .chain(area)
-            .filter_map(|no| blocks.raw(no).ok())
+        let end = base.saturating_add(count.min(MAX_AREA).into()).min(dev.size() / u64::from(size));
+        Ok((size, base.min(end)..end))
+    }
+
+    /// The disk below a container that is going to stay open for a while.
+    pub(crate) fn watch(dev: Arc<dyn BlockDevice>) -> Result<Arc<SameDisk>> {
+        let (size, area) = Self::layout(&*dev)?;
+        let (size, count) = (u64::from(size), area.end - area.start);
+        // Nobody can change anything without a new checkpoint. Without any place to look at, the container
+        // has to be opened again after every sleep.
+        let places = [(0, size), (area.start * size, count * size)];
+        Ok(Arc::new(SameDisk::new(dev, if count > MOST_WATCHED { &[] } else { &places })))
+    }
+
+    pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Container> {
+        let (size, area) = Self::layout(&*dev)?;
+        let blocks = Arc::new(Blocks::new(dev, size));
+        let read: Vec<Result<Block>> = std::iter::once(0).chain(area).map(|no| blocks.raw(no)).collect();
+        // The latest one may be on a bad spot. Then it is not certain that there is nothing newer.
+        let all_read = read.iter().all(|b| b.is_ok());
+        let mut heads: Vec<Block> = read
+            .into_iter()
+            .flatten()
             .filter(|b| &b[32..36] == MAGIC && b.kind() == kind::CONTAINER && le32(b, 36) == size && b.is_intact())
             .collect();
         heads.sort_by_key(|b| std::cmp::Reverse(b.xid()));
@@ -132,7 +161,7 @@ impl Container {
         let (mut best, mut error) = (None, Error::corrupt("the container has no valid superblock"));
         for (i, head) in heads.into_iter().enumerate() {
             match Self::with(&blocks, head) {
-                Ok(c) if c.is_complete() => return Ok(c),
+                Ok(c) if c.is_complete() => return Ok(Container { is_newest: i == 0 && all_read, ..c }),
                 Ok(c) => best = best.or(Some(c)),
                 Err(e) if i == 0 => error = e,
                 Err(_) => {}
@@ -150,7 +179,7 @@ impl Container {
             return Err(Error::Unsupported(format!("container with unknown features ({features:#x})")));
         }
         let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid(), None)?);
-        Ok(Container { blocks: blocks.clone(), head, map })
+        Ok(Container { blocks: blocks.clone(), head, map, is_newest: false })
     }
 
     /// See [`describe`](crate::describe).
@@ -170,6 +199,7 @@ impl Container {
         let keys = c.keybag();
         let free = c.free().map_or("unknown".into(), |n| n.to_string());
         out.push(format!("newest change {}, complete: {}, free bytes: {free}", c.xid(), c.is_complete()));
+        out.push(format!("writing: {}", outcome(&Writer::open(&c))));
         for (i, volume) in c.volumes() {
             let head = match volume {
                 Ok(h) => h,
@@ -195,13 +225,25 @@ impl Container {
         self.volumes().into_iter().all(|(_, v)| {
             v.is_ok_and(|head| {
                 let has_snapshots = Volume::has_list_of_snapshots(&self.blocks, &head);
-                has_snapshots && matches!(Volume::new(self, head, None), Ok(_) | Err(Error::Encrypted))
+                has_snapshots && matches!(Volume::new(&self.blocks, self.xid(), head, None), Ok(_) | Err(Error::Encrypted))
             })
         })
     }
 
     pub fn id(&self) -> u128 {
         u128::from(be64(&self.head, 72)) << 64 | u128::from(be64(&self.head, 80))
+    }
+
+    /// Whether a disk still holds this container. Somebody may have formatted it.
+    pub fn is_on(&self, dev: &dyn BlockDevice) -> Result<bool> {
+        let mut b = [0u8; 4096];
+        dev.read_at(0, &mut b)?;
+        Ok(&b[32..36] == MAGIC && b[72..88] == self.head[72..88])
+    }
+
+    /// Which characters names in this container may have.
+    pub(super) fn characters(&self) -> Characters {
+        Characters::of(le64(&self.head, 1384))
     }
 
     /// The state of the container is that after this change.
@@ -232,7 +274,7 @@ impl Container {
     pub fn unlock(&self, index: usize, password: &str) -> Result<Key> {
         let head = self.volume(index)?;
         let key = self.keybag()?.unlock(&head.uuid(), password)?;
-        Volume::new(self, head, Some(&key)).map(|_| key)
+        Volume::new(&self.blocks, self.xid(), head, Some(&key)).map(|_| key)
     }
 
     /// What the owner of a volume has written down to remember the password. Often empty.
@@ -254,23 +296,26 @@ impl Container {
         (count == le64(&self.head, 40) && free <= count).then(|| free * u64::from(self.blocks.size()))
     }
 
-    /// Objects that change all the time are only written once per checkpoint. A list next to
-    /// the superblock tells where they are.
-    fn find_space_manager(&self) -> Option<Block> {
+    /// Objects that change all the time are only written once per checkpoint. Lists in front of
+    /// the superblock tell where they are.
+    pub(super) fn lists(&self) -> Vec<Result<Block>> {
         let h = &self.head;
         let (area, base, start, len) = (le32(h, 104), le64(h, 112), le32(h, 136), le32(h, 140));
-        let oid = le64(h, 152);
-        for i in 0..len.min(area) {
-            let no = base.checked_add((u64::from(start) + u64::from(i)) % u64::from(area))?;
-            let Ok(map) = self.blocks.at(no, kind::CHECKPOINT_MAP) else { continue };
-            let count = (le32(&map, 36) as usize).min((map.len() - 40) / 40);
-            for e in map[40..].chunks_exact(40).take(count) {
-                if le64(e, 24) == oid && le32(e, 0) as u16 == kind::SPACE_MANAGER {
-                    let b = self.blocks.raw(le64(e, 32)).ok()?;
-                    return (b.oid() == oid && b.kind() == kind::SPACE_MANAGER).then_some(b);
-                }
-            }
-        }
-        None
+        let places = (1..len.min(area)).map(|i| (u64::from(start) + u64::from(i) - 1) % u64::from(area));
+        places.map(|i| self.blocks.at(base.saturating_add(i), kind::CHECKPOINT_MAP)).collect()
+    }
+
+    /// The entries of such a list. They have the type of an object in front, and end with its
+    /// number and its place.
+    pub(super) fn entries(list: &Block) -> impl Iterator<Item = &[u8]> {
+        let count = (le32(list, 36) as usize).min((list.len() - 40) / 40);
+        list[40..].chunks_exact(40).take(count)
+    }
+
+    fn find_space_manager(&self) -> Option<Block> {
+        let oid = le64(&self.head, 152);
+        let is_wanted = |e: &&[u8]| le64(e, 24) == oid && le32(e, 0) as u16 == kind::SPACE_MANAGER;
+        let place = self.lists().iter().flatten().find_map(|l| Self::entries(l).find(is_wanted).map(|e| le64(e, 32)))?;
+        self.blocks.raw(place).ok().filter(|b| b.oid() == oid && b.kind() == kind::SPACE_MANAGER)
     }
 }

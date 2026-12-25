@@ -1,6 +1,6 @@
 [package]
 name = "hfsplus"
-description = "Reads and writes Mac OS Extended (HFS+) volumes, reads APFS volumes, also encrypted ones and those in disk images"
+description = "Reads and writes Mac OS Extended (HFS+) and APFS volumes, also opens encrypted ones and disk images"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

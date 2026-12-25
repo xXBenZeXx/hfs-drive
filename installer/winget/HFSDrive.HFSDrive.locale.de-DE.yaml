@@ -5,7 +5,7 @@ PackageVersion: {version}
 PackageLocale: de-DE
 ShortDescription: Öffnet Mac-Laufwerke, Abbilder und Time-Machine-Backups im Windows-Explorer.
 Description: |-
-  HFS Drive zeigt Laufwerke mit den Formaten Mac OS Extended (HFS+) und APFS im Windows-Explorer. Es liest beide und kann auf HFS+ auch schreiben. Verschlüsselte Laufwerke öffnen sich mit ihrem Passwort.
+  HFS Drive zeigt Laufwerke mit den Formaten Mac OS Extended (HFS+) und APFS im Windows-Explorer. Es kann beide lesen und beschreiben. Das Schreiben auf APFS ist noch experimentell. Verschlüsselte Laufwerke öffnen sich mit ihrem Passwort.
   Auch Abbilder (.dmg, .sparseimage) und Time-Machine-Backups auf einem NAS lassen sich öffnen, aber nur zum Lesen.
   Das Setup installiert außerdem WinFsp, das HFS Drive braucht.
 InstallationNotes: |-

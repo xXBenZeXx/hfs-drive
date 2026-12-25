@@ -9,6 +9,7 @@ use hfsplus::partition::{Content, Partition, Scheme, scan};
 use hfsplus::volume::Volume;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use support::*;
 
 fn contents(disk: &Arc<MemDevice>) -> Vec<(u32, Content)> {
@@ -190,6 +191,9 @@ impl SectorIo for Strict {
     }
     fn flush(&self) -> io::Result<()> {
         Ok(())
+    }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        (Duration::ZERO, Duration::ZERO)
     }
 }
 

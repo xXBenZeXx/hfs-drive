@@ -1,13 +1,15 @@
 //! Blocks with metadata. Most of them carry a checksum, which is verified on first use.
+//!
+//! A changed block waits here until the next checkpoint, and everybody already sees it.
 
 use crate::bytes::*;
 use crate::crypt::{Cipher, UNIT};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::recent::Recent;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Neighbours are often needed next, so blocks are read in pieces of this size.
@@ -26,9 +28,14 @@ pub mod kind {
     pub const TREE: u16 = 0x2;
     pub const TREE_NODE: u16 = 0x3;
     pub const SPACE_MANAGER: u16 = 0x5;
+    /// Lists of the lists below, for very large containers.
+    pub const CHUNK_GROUPS: u16 = 0x6;
+    /// Tells how much of each part of the container is free.
+    pub const CHUNKS: u16 = 0x7;
     pub const OBJECT_MAP: u16 = 0xB;
     pub const CHECKPOINT_MAP: u16 = 0xC;
     pub const VOLUME: u16 = 0xD;
+    pub const REAPER: u16 = 0x11;
 }
 
 /// Fletcher's checksum with 64 bits, over everything behind the checksum itself.
@@ -77,6 +84,11 @@ impl Block {
     fn new(data: Vec<u8>, nth: u64, size: u32) -> Block {
         Block { piece: Arc::new(Piece { data, checked: AtomicU32::new(0) }), nth: nth as usize, size: size as usize }
     }
+    /// A block from this program itself. Its checksum is only calculated when it goes to the disk.
+    pub(super) fn own(data: Vec<u8>) -> Block {
+        let size = data.len();
+        Block { piece: Arc::new(Piece { data, checked: AtomicU32::new(1) }), nth: 0, size }
+    }
     pub fn is_intact(&self) -> bool {
         let bit = 1 << self.nth;
         if self.piece.checked.load(Ordering::Relaxed) & bit != 0 {
@@ -109,13 +121,25 @@ pub struct Blocks {
     recent: Mutex<Recent<Arc<Piece>>>,
     /// Pieces with bad spots. Trying to read them again can take many seconds.
     bad: Mutex<HashSet<u64>>,
+    /// Blocks that were changed and are not on the disk yet.
+    waiting: Mutex<HashMap<u64, Block>>,
+    /// Blocks were written, so there may be single ones that are newer than their pieces.
+    written: AtomicBool,
 }
 
 impl Blocks {
     /// The size of a block has to be a power of two between 4 KB and 64 KB.
     pub fn new(dev: Arc<dyn BlockDevice>, size: u32) -> Blocks {
         let count = dev.size() / u64::from(size);
-        Blocks { dev, size, count, recent: Mutex::new(Recent::new(MEMORY)), bad: Mutex::default() }
+        Blocks {
+            dev,
+            size,
+            count,
+            recent: Mutex::new(Recent::new(MEMORY)),
+            bad: Mutex::default(),
+            waiting: Mutex::default(),
+            written: AtomicBool::new(false),
+        }
     }
     /// Size of a block in bytes.
     pub fn size(&self) -> u32 {
@@ -137,6 +161,14 @@ impl Blocks {
         let (size, bytes) = (self.size as usize, u64::from(self.size));
         let per_piece = PIECE / bytes;
         let (piece, nth) = (no / per_piece, no % per_piece);
+        if self.written.load(Ordering::Relaxed) {
+            if let Some(b) = lock(&self.waiting).get(&no) {
+                return Ok(b.clone());
+            }
+            if let Some(piece) = lock(&self.recent).get(SINGLE | no) {
+                return Ok(Block { piece, nth: 0, size });
+            }
+        }
         if let Some(piece) = lock(&self.recent).get(piece) {
             return Ok(Block { piece, nth: nth as usize, size });
         }
@@ -160,6 +192,51 @@ impl Blocks {
     fn keep(&self, key: u64, block: Block) -> Block {
         lock(&self.recent).put(key, block.piece.clone(), block.piece.data.len());
         block
+    }
+
+    /// Changes a block. It goes to the disk with the next checkpoint. Returns what was waiting before.
+    pub(super) fn put(&self, no: u64, block: Block) -> Option<Block> {
+        self.written.store(true, Ordering::Relaxed);
+        lock(&self.waiting).insert(no, block)
+    }
+
+    /// Takes back a change.
+    pub(super) fn take_back(&self, no: u64, before: Option<Block>) {
+        let mut waiting = lock(&self.waiting);
+        match before {
+            Some(b) => _ = waiting.insert(no, b),
+            None => _ = waiting.remove(&no),
+        }
+    }
+
+    /// Everything that waits for the next checkpoint. It stays here until it is on the disk, because the
+    /// checkpoint can fail.
+    pub(super) fn all_waiting(&self) -> Vec<(u64, Block)> {
+        lock(&self.waiting).iter().map(|(no, b)| (*no, b.clone())).collect()
+    }
+
+    /// How many blocks wait for the next checkpoint.
+    pub(super) fn waiting(&self) -> usize {
+        lock(&self.waiting).len()
+    }
+
+    /// These blocks are not in use any more, so nothing has to be written to them.
+    pub(super) fn forget_waiting(&self, start: u64, end: u64) {
+        let mut waiting = lock(&self.waiting);
+        if end - start > waiting.len() as u64 {
+            waiting.retain(|no, _| !(start..end).contains(no));
+        } else {
+            (start..end).for_each(|no| _ = waiting.remove(&no));
+        }
+    }
+
+    /// The block is on the disk now. What was read before is outdated.
+    pub(super) fn has_written(&self, no: u64, block: Block) {
+        self.written.store(true, Ordering::Relaxed);
+        lock(&self.waiting).remove(&no);
+        let mut recent = lock(&self.recent);
+        recent.remove(no / (PIECE / u64::from(self.size)));
+        recent.put(SINGLE | no, block.piece, self.size as usize);
     }
 
     /// A block of an encrypted volume.

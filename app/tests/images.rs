@@ -141,7 +141,7 @@ fn encrypted_backups() {
             assert_eq!(user.unlock(&now[0], password), Reply::Done);
             now = user.volumes(number_of(&e.key));
         }
-        assert_eq!(now[0].state, State::Ready(Some(ReadOnly::Apfs)));
+        assert_eq!(now[0].state, State::Ready(Some(ReadOnly::ApfsSpecial)));
         let mut dates: Vec<_> = fs::read_dir(root(&now[0])).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         dates.retain(|d| d.starts_with("2024"));
         assert!(dates.len() >= 3, "{dates:?}");

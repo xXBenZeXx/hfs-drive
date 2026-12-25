@@ -4,23 +4,25 @@
 //! an object map. A map is a tree as well. For every object it knows where each version of it is.
 
 use super::blocks::{Block, Blocks, MEMORY, kind, lock};
+use super::writer::Writer;
 use crate::bytes::*;
 use crate::crypt::Cipher;
 use crate::error::{Error, Result};
 use crate::recent::Recent;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-const NODE_HEADER: usize = 56;
+pub(super) const NODE_HEADER: usize = 56;
 /// The root ends with a description of the whole tree.
-const FOOTER: usize = 40;
-const NO_VALUE: usize = 0xFFFF;
+pub(super) const FOOTER: usize = 40;
+pub(super) const NO_VALUE: usize = 0xFFFF;
 
 // Properties of a node.
-const ROOT: u16 = 1;
-const LEAF: u16 = 2;
+pub(super) const ROOT: u16 = 1;
+pub(super) const LEAF: u16 = 2;
 /// Keys and values all have the same size.
-const FIXED: u16 = 4;
+pub(super) const FIXED: u16 = 4;
 /// In sealed volumes, nodes also know the hashes of the nodes below them.
 const HASHED: u16 = 8;
 
@@ -32,16 +34,16 @@ const DELETED: u32 = 1;
 const ENCRYPTED: u32 = 4;
 const NO_HEADER: u32 = 8;
 
-fn damaged(what: &str) -> Error {
+pub(super) fn damaged(what: &str) -> Error {
     Error::Corrupt(format!("tree: {what}"))
 }
 
 #[derive(Clone)]
-struct Node {
-    block: Block,
-    level: u16,
-    count: usize,
-    fixed: bool,
+pub(super) struct Node {
+    pub block: Block,
+    pub level: u16,
+    pub count: usize,
+    pub fixed: bool,
     hashed: bool,
     /// Start of the list of records, start of the keys, end of the values.
     table: usize,
@@ -50,7 +52,7 @@ struct Node {
 }
 
 impl Node {
-    fn new(block: Block, root: bool) -> Result<Node> {
+    pub fn new(block: Block, root: bool) -> Result<Node> {
         let (flags, level) = (le16(&block, 32), le16(&block, 34));
         let count = le32(&block, 36) as usize;
         let table = NODE_HEADER + usize::from(le16(&block, 40));
@@ -66,7 +68,7 @@ impl Node {
     }
 
     /// Position of a record. `sizes` are those of keys and values if all are the same.
-    fn place(&self, i: usize, sizes: (usize, usize)) -> Result<(Range<usize>, Range<usize>)> {
+    pub fn place(&self, i: usize, sizes: (usize, usize)) -> Result<(Range<usize>, Range<usize>)> {
         let at = |n: usize| usize::from(le16(&self.block, self.table + n));
         let (key, key_len, back, len) = if self.fixed {
             // Records above the leaves only have the number of a node as their value.
@@ -88,7 +90,7 @@ impl Node {
     }
 
     /// Number of records from the start for which `test` is true.
-    fn first(&self, sizes: (usize, usize), test: impl Fn(&[u8]) -> bool) -> Result<usize> {
+    pub fn first(&self, sizes: (usize, usize), test: impl Fn(&[u8]) -> bool) -> Result<usize> {
         let (mut from, mut to) = (0, self.count);
         while from < to {
             let mid = (from + to) / 2;
@@ -100,9 +102,9 @@ impl Node {
 
 /// A record in a leaf.
 pub struct Record {
-    block: Block,
-    key: Range<usize>,
-    value: Range<usize>,
+    pub(super) block: Block,
+    pub(super) key: Range<usize>,
+    pub(super) value: Range<usize>,
 }
 
 impl Record {
@@ -114,12 +116,13 @@ impl Record {
     }
 }
 
+#[derive(Clone)]
 pub struct Tree {
     blocks: Arc<Blocks>,
-    root: Node,
-    sizes: (usize, usize),
+    pub(super) root: Node,
+    pub(super) sizes: (usize, usize),
     /// Where the nodes are, unless they are found by position. And the number of the root.
-    map: Option<(Arc<ObjectMap>, u64)>,
+    pub(super) map: Option<(Arc<ObjectMap>, u64)>,
 }
 
 impl Tree {
@@ -147,21 +150,27 @@ impl Tree {
         Tree::open(blocks, blocks.at(no, kind::TREE)?, None)
     }
 
-    fn child(&self, node: &Node, i: usize) -> Result<Node> {
+    pub(super) fn child(&self, node: &Node, i: usize) -> Result<Node> {
         let value = &node.block[node.place(i, self.sizes)?.1];
         if value.len() < 8 {
             return Err(damaged("impossible record"));
         }
         let number = le64(value, 0);
+        // Apple's description does not mention that these are counted from the root.
+        let hashed = self.map.as_ref().filter(|_| node.hashed);
+        let number = hashed.map_or(number, |(_, root)| root.wrapping_add(number));
+        if node.level == 0 { Err(damaged("node on the wrong level")) } else { self.node(number, node.level - 1) }
+    }
+
+    /// The node with this number, which has to be on this level.
+    pub(super) fn node(&self, number: u64, level: u16) -> Result<Node> {
         let block = match &self.map {
-            // Apple's description does not mention that these are counted from the root.
-            Some((map, root)) if node.hashed => map.load(root.wrapping_add(number))?,
             Some((map, _)) => map.load(number)?,
             None => self.blocks.at(number, kind::TREE_NODE)?,
         };
         let child = Node::new(block, false)?;
         // Without this, a damaged tree could be endless.
-        if child.level + 1 != node.level {
+        if child.level != level {
             return Err(damaged("node on the wrong level"));
         }
         Ok(child)
@@ -236,7 +245,9 @@ impl Records<'_> {
 #[derive(Clone)]
 pub struct ObjectMap {
     blocks: Arc<Blocks>,
-    tree: Arc<Tree>,
+    tree: Option<Arc<Tree>>,
+    /// Objects that got a new place after the last checkpoint, or none any more.
+    moved: Arc<Mutex<BTreeMap<u64, Option<u64>>>>,
     /// Later versions are not wanted.
     xid: u64,
     /// For the nodes of an encrypted volume, and the ones that were decrypted lately.
@@ -252,20 +263,105 @@ impl ObjectMap {
             return Err(damaged("unknown kind of object map"));
         }
         let decrypted = Arc::new(Mutex::new(Recent::new(MEMORY)));
-        Ok(ObjectMap { blocks: blocks.clone(), tree: Arc::new(tree), xid, cipher, decrypted })
+        Ok(ObjectMap { blocks: blocks.clone(), tree: Some(Arc::new(tree)), moved: Arc::default(), xid, cipher, decrypted })
+    }
+
+    /// A map of objects whose places are known.
+    pub(super) fn of(blocks: &Arc<Blocks>, places: BTreeMap<u64, u64>) -> ObjectMap {
+        let moved = Arc::new(Mutex::new(places.into_iter().map(|(oid, no)| (oid, Some(no))).collect()));
+        let decrypted = Arc::new(Mutex::new(Recent::new(0)));
+        ObjectMap { blocks: blocks.clone(), tree: None, moved, xid: u64::MAX, cipher: None, decrypted }
     }
 
     /// The map as it was after an earlier change. Everything a snapshot needs is still in it.
     pub(super) fn as_of(&self, xid: u64) -> ObjectMap {
-        ObjectMap { xid, ..self.clone() }
+        ObjectMap { xid, moved: Arc::default(), ..self.clone() }
+    }
+
+    /// Notes a new place, and returns what was noted before.
+    pub(super) fn set_place(&self, oid: u64, place: Option<u64>) -> Option<Option<u64>> {
+        lock(&self.moved).insert(oid, place)
+    }
+
+    /// The opposite of [`set_place`](Self::set_place).
+    pub(super) fn take_back(&self, oid: u64, before: Option<Option<u64>>) {
+        let mut moved = lock(&self.moved);
+        match before {
+            Some(place) => _ = moved.insert(oid, place),
+            None => _ = moved.remove(&oid),
+        }
+    }
+
+    /// How many objects have a new place.
+    pub(super) fn moved(&self) -> usize {
+        lock(&self.moved).len()
+    }
+
+    /// Where an object is that is not encrypted.
+    pub(super) fn place(&self, oid: u64) -> Result<u64> {
+        let missing = || Error::Corrupt(format!("object {oid} is missing"));
+        if let Some(place) = lock(&self.moved).get(&oid) {
+            return place.ok_or_else(missing);
+        }
+        let tree = self.tree.as_ref().ok_or_else(missing)?;
+        let mut versions = tree.from(|k| le64(k, 0) < oid)?;
+        let r = versions.next()?.filter(|r| le64(r.key(), 0) == oid).ok_or_else(missing)?;
+        if versions.next()?.is_some_and(|r| le64(r.key(), 0) == oid) {
+            return Err(damaged("an object has several versions, although there is no snapshot"));
+        }
+        if le32(r.value(), 0) != 0 || le32(r.value(), 4) != self.blocks.size() {
+            return Err(damaged("unknown kind of object"));
+        }
+        Ok(le64(r.value(), 8))
+    }
+
+    /// Whether something has several versions, as snapshots need them.
+    pub(super) fn has_old_versions(&self) -> Result<bool> {
+        let Some(tree) = &self.tree else { return Ok(false) };
+        let (mut all, mut before) = (tree.from(|_| false)?, None);
+        while let Some(r) = all.next()? {
+            let oid = le64(r.key(), 0);
+            if before.replace(oid) == Some(oid) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Enters the new places. The map with this number moves, too. Returns its new version and place. This one
+    /// stays as it is, so that everything can still be read if the checkpoint fails.
+    pub(super) fn save(&self, w: &mut Writer, no: u64) -> Result<(ObjectMap, u64)> {
+        let mut head = self.blocks.at(no, kind::OBJECT_MAP)?.to_vec();
+        let mut tree = Tree::at(&self.blocks, le64(&head, 48))?;
+        let moved = lock(&self.moved).clone();
+        for (oid, place) in moved {
+            let order = |k: &[u8]| le64(k, 0).cmp(&oid);
+            let Some(place) = place else {
+                tree.remove(w, &order)?;
+                continue;
+            };
+            let key = [oid.to_le_bytes(), w.xid.to_le_bytes()].concat();
+            let value = [u64::from(self.blocks.size()) << 32, place].map(u64::to_le_bytes).concat();
+            tree.put(w, &order, &key, &value)?;
+        }
+        put_le64(&mut head, 48, tree.root.block.oid());
+        let no = w.put_at(Some(no), head)?.oid();
+        Ok((ObjectMap { tree: Some(Arc::new(tree)), xid: w.xid, moved: Arc::default(), ..self.clone() }, no))
     }
 
     /// The newest version of an object.
     pub fn load(&self, oid: u64) -> Result<Block> {
+        let place = lock(&self.moved).get(&oid).copied();
+        if let Some(Some(no)) = place {
+            return Blocks::verified(self.blocks.raw(no)?, no, oid);
+        }
+        let Some(tree) = self.tree.as_ref().filter(|_| place.is_none()) else {
+            return Err(Error::Corrupt(format!("object {oid} is missing")));
+        };
         let wanted = (oid, self.xid);
         // Nodes without a fixed size of records would be damaged, but must not cause a crash.
         let key = |k: &[u8]| (le64(k, 0), if k.len() < 16 { 0 } else { le64(k, 8) });
-        let found = self.tree.last(|k| key(k) <= wanted)?.filter(|r| key(r.key()).0 == oid && r.value().len() >= 16);
+        let found = tree.last(|k| key(k) <= wanted)?.filter(|r| key(r.key()).0 == oid && r.value().len() >= 16);
         let Some(r) = found else { return Err(Error::Corrupt(format!("object {oid} is missing"))) };
         let (flags, size, no) = (le32(r.value(), 0), le32(r.value(), 4), le64(r.value(), 8));
         if flags & DELETED != 0 {

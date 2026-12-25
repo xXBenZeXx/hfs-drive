@@ -300,7 +300,8 @@ fn attributes_and_dates() {
     let flags = Basics { hidden: Some(true), read_only: Some(true), ..Default::default() };
     let (h, info) = fs.create(&w("\\a"), false, &flags).unwrap();
     assert!(info.hidden && info.read_only);
-    let dates = Basics { created: Some(3_000_000_001), modified: Some(3_000_000_002), ..Default::default() };
+    let [created, modified] = [3_000_000_001, 3_000_000_002].map(|d| Some(windows_date(d)));
+    let dates = Basics { created, modified, ..Default::default() };
     fs.set_basics(&h, &dates).unwrap();
     fs.close(h).unwrap();
     fs.put("\\.punkt", b"");
@@ -384,7 +385,8 @@ fn a_drive_that_disappears_does_no_harm() {
     assert!(fs.flush(None).is_err());
     assert_eq!(fs.read_only(), Some(ReadOnly::WriteFailed));
     assert!(matches!(fs.create(&w("\\c"), false, &Basics::default()), Err(Error::ReadOnly)));
-    fs.unmount().unwrap();
+    // Nobody may believe that everything went well.
+    assert!(fs.flush(None).is_err() && fs.unmount().is_err());
     dev.broken.store(false, std::sync::atomic::Ordering::Relaxed);
     let vol = Volume::open(MemDevice::new(dev.snapshot()), true).unwrap();
     assert_eq!(vol.read_only(), None);

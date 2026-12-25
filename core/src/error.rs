@@ -38,6 +38,11 @@ impl Error {
     pub fn corrupt(msg: impl Into<String>) -> Self {
         Error::Corrupt(msg.into())
     }
+
+    /// For everybody who relies on something that never got to the disk.
+    pub(crate) fn unsaved() -> Self {
+        Error::Io(io::Error::other("earlier changes could not be saved"))
+    }
 }
 
 impl From<io::Error> for Error {

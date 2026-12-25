@@ -6,6 +6,7 @@ use hfsplus::device::{AlignedDevice, SectorIo};
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::*;
 use windows_sys::Win32::Foundation::*;
@@ -307,6 +308,9 @@ impl SectorIo for RawDisk {
             Err(e) if e.raw_os_error() == Some(ERROR_INVALID_FUNCTION as i32) => Ok(()),
             r => r,
         }
+    }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        win::time_asleep()
     }
 }
 

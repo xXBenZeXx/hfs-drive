@@ -8,7 +8,7 @@ use crate::btree::ForkMap;
 use crate::bytes::{be16, be32, be64};
 use crate::cache::PAGE;
 use crate::decmpfs::{self, Compressed};
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::names;
@@ -16,7 +16,7 @@ use crate::unicode;
 use crate::volume::{Item, ReadOnly, Volume};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Longest time a finished change waits in memory.
@@ -25,6 +25,8 @@ const COMMIT_AFTER: Duration = Duration::from_secs(4);
 const CLEAN_AFTER: Duration = Duration::from_secs(2);
 /// Files that grow step by step get at most this much additional space in advance.
 const ADVANCE_BYTES: u64 = 16 * 1024 * 1024;
+/// How many zeros are written before others get their turn.
+const PIECE: u64 = 1024 * 1024;
 pub(crate) const MAX_LINK_DEPTH: u32 = 16;
 pub(crate) const BACKSLASH: u16 = b'\\' as u16;
 
@@ -52,15 +54,15 @@ pub struct Entry {
     pub info: Info,
 }
 
-/// Values to change, `None` leaves a value as it is. Dates count seconds since 1904.
+/// Values to change, `None` leaves a value as it is. Dates are counted as in [`Info`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Basics {
     pub hidden: Option<bool>,
     pub read_only: Option<bool>,
-    pub created: Option<u32>,
-    pub modified: Option<u32>,
-    pub changed: Option<u32>,
-    pub accessed: Option<u32>,
+    pub created: Option<u64>,
+    pub modified: Option<u64>,
+    pub changed: Option<u64>,
+    pub accessed: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,13 +125,12 @@ struct State {
     open: HashMap<u32, (Arc<File>, usize)>,
     last_change: Instant,
     last_commit: Instant,
-    /// The main header at the time the computer went to sleep. Nothing may be changed until
-    /// it was compared.
-    asleep: Option<Option<[u8; VOLUME_HEADER_SIZE]>>,
+    /// The computer sleeps. Nothing may be changed until it is certain that the disk is still the same.
+    asleep: bool,
 }
 
 pub struct FileSystem {
-    dev: Arc<dyn BlockDevice>,
+    dev: Arc<SameDisk>,
     bs: u32,
     /// Volumes inside an old wrapper do not start at the beginning of the partition.
     base: u64,
@@ -139,6 +140,8 @@ pub struct FileSystem {
     awake: Condvar,
     /// Newer contents from the journal of a volume that may not be written to.
     overlay: Vec<(u64, Box<[u8]>)>,
+    /// If that is no longer possible, something may be lost.
+    was_writable: bool,
     /// File contents were written since the last commit.
     data_written: AtomicBool,
 }
@@ -392,25 +395,35 @@ impl FileSystem {
             bs: vol.block_size(),
             base: vol.base,
             overlay: vol.cache.overlay_pages(),
+            was_writable: vol.read_only().is_none(),
             state: Mutex::new(State {
                 vol,
                 open: HashMap::new(),
                 last_change: Instant::now(),
                 last_commit: Instant::now(),
-                asleep: None,
+                asleep: false,
             }),
             awake: Condvar::new(),
             data_written: AtomicBool::new(false),
         }
     }
 
+    /// If an unexpected error has ended a change in the middle, it must never get to the disk.
+    fn usable<'a>(state: LockResult<MutexGuard<'a, State>>) -> MutexGuard<'a, State> {
+        state.unwrap_or_else(|e| {
+            let mut s = e.into_inner();
+            s.vol.read_only = Some(ReadOnly::WriteFailed);
+            s
+        })
+    }
+
     fn lock_even_asleep(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        Self::usable(self.state.lock())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         let s = self.lock_even_asleep();
-        self.awake.wait_while(s, |s| s.asleep.is_some()).unwrap_or_else(|e| e.into_inner())
+        Self::usable(self.awake.wait_while(s, |s| s.asleep))
     }
 
     fn small_blocks(&self) -> bool {
@@ -527,9 +540,12 @@ impl FileSystem {
         s.open.remove(&id);
         let mut b = h.file.write();
         let mut result = filled;
-        if !h.file.folder && !b.deleted && matches!(b.source, Source::Plain) && s.vol.read_only().is_none() {
+        let is_plain = !h.file.folder && !b.deleted && matches!(b.source, Source::Plain);
+        if is_plain && s.vol.read_only().is_some() && b.map.size != b.size {
+            result = result.and(Err(Error::unsaved()));
+        } else if is_plain && s.vol.read_only().is_none() {
             let needed = b.size.div_ceil(u64::from(self.bs)) as u32;
-            if b.map.blocks > needed && b.size == b.valid {
+            if b.map.blocks > needed && b.size <= b.valid {
                 // Space reserved in advance.
                 result = result.and(s.vol.resize(id, ForkKind::Data, &mut b.map, needed));
             }
@@ -595,6 +611,9 @@ impl FileSystem {
         }
         let b = h.file.read();
         let n = b.size.saturating_sub(off).min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
         let buf = &mut buf[..n];
         match &b.source {
             Source::Compressed(c) => c.read(off, buf)?,
@@ -641,35 +660,33 @@ impl FileSystem {
         Ok(())
     }
 
-    fn put_zeros(&self, mut vol: Option<&mut Volume>, map: &ForkMap, from: u64, to: u64) -> Result<()> {
-        let zero = vec![0u8; (to - from).min(1 << 20) as usize];
-        let mut pos = from;
-        while pos < to {
-            let n = (to - pos).min(zero.len() as u64) as usize;
-            self.put(vol.as_deref_mut(), map, pos, &zero[..n])?;
-            pos += n as u64;
-        }
+    /// Writes zeros behind the contents, up to a position, but only a certain number of them at once.
+    fn put_zeros(&self, vol: Option<&mut Volume>, b: &mut Body, until: u64) -> Result<()> {
+        let n = (until - b.valid).min(PIECE);
+        self.put(vol, &b.map, b.valid, &vec![0; n as usize])?;
+        b.valid += n;
         Ok(())
     }
 
-    /// Fills the part of a file that was reserved but never written with zeros.
+    /// Fills the part of a file that was reserved but never written with zeros. That can take minutes, so
+    /// nothing stays locked for all of it. Otherwise the computer would not wait before it sleeps.
     fn fill_gap(&self, f: &File) -> Result<()> {
-        if f.folder {
+        if f.folder || { let b = f.read(); b.valid >= b.size } {
             return Ok(());
         }
-        {
-            let b = f.read();
-            if b.valid >= b.size {
+        loop {
+            let s = self.lock();
+            if s.vol.read_only().is_some() {
+                return Err(Error::ReadOnly);
+            }
+            let mut b = f.write();
+            if b.valid >= b.size || !matches!(b.source, Source::Plain) {
                 return Ok(());
             }
+            let mut s = self.small_blocks().then_some(s);
+            let until = b.size;
+            self.put_zeros(s.as_mut().map(|s| &mut s.vol), &mut b, until)?;
         }
-        let mut s = self.small_blocks().then(|| self.lock());
-        let mut b = f.write();
-        if b.valid < b.size && matches!(b.source, Source::Plain) {
-            self.put_zeros(s.as_mut().map(|s| &mut s.vol), &b.map, b.valid, b.size)?;
-            b.valid = b.size;
-        }
-        Ok(())
     }
 
     /// Gives a file room for `size` bytes, with something extra if it grows step by step.
@@ -739,31 +756,40 @@ impl FileSystem {
     /// file longer: Windows writes back whole memory pages that way.
     pub fn write(&self, h: &Handle, off: Option<u64>, data: &[u8], constrained: bool) -> Result<(usize, Info)> {
         let f = &h.file;
-        let mut s = self.lock();
-        self.check_writable(&s, f)?;
-        let mut b = f.write();
-        if b.deleted {
-            return Ok((data.len(), self.body_info(f, &b, h.dot)));
+        loop {
+            let mut s = self.lock();
+            self.check_writable(&s, f)?;
+            let mut b = f.write();
+            if b.deleted {
+                return Ok((data.len(), self.body_info(f, &b, h.dot)));
+            }
+            let off = off.unwrap_or(b.size);
+            let len = if constrained { b.size.saturating_sub(off).min(data.len() as u64) as usize } else { data.len() };
+            if len == 0 {
+                return Ok((0, self.body_info(f, &b, h.dot)));
+            }
+            let end = off.checked_add(len as u64).ok_or(Error::NoSpace)?;
+            self.unpack(&mut s, f, &mut b)?;
+            self.make_room(&mut s, f, &mut b, end, true)?;
+            s.last_change = Instant::now();
+            // With small blocks, the metadata cache has to hear about the new contents.
+            let mut s = self.small_blocks().then_some(s);
+            let mut vol = s.as_mut().map(|s| &mut s.vol);
+            // A long gap is filled step by step, see `fill_gap`.
+            let mut r = if off > b.valid { self.put_zeros(vol.as_deref_mut(), &mut b, off) } else { Ok(()) };
+            if r.is_ok() && off > b.valid {
+                continue;
+            }
+            r = r.and_then(|()| self.put(vol, &b.map, off, &data[..len]));
+            if let Err(e) = r {
+                // Nobody knows what is behind the end of the file now.
+                b.valid = b.valid.min(b.size);
+                return Err(e);
+            }
+            b.valid = b.valid.max(end);
+            b.size = b.size.max(end);
+            return Ok((len, self.body_info(f, &b, h.dot)));
         }
-        let off = off.unwrap_or(b.size);
-        let len = if constrained { b.size.saturating_sub(off).min(data.len() as u64) as usize } else { data.len() };
-        if len == 0 {
-            return Ok((0, self.body_info(f, &b, h.dot)));
-        }
-        let end = off.checked_add(len as u64).ok_or(Error::NoSpace)?;
-        self.unpack(&mut s, f, &mut b)?;
-        self.make_room(&mut s, f, &mut b, end, true)?;
-        s.last_change = Instant::now();
-        // With small blocks, the metadata cache has to hear about the new contents.
-        let mut s = self.small_blocks().then_some(s);
-        if off > b.valid {
-            self.put_zeros(s.as_mut().map(|s| &mut s.vol), &b.map, b.valid, off)?;
-            b.valid = off;
-        }
-        self.put(s.as_mut().map(|s| &mut s.vol), &b.map, off, &data[..len])?;
-        b.valid = b.valid.max(end);
-        b.size = b.size.max(end);
-        Ok((len, self.body_info(f, &b, h.dot)))
     }
 
     /// Makes a file shorter or longer.
@@ -833,7 +859,7 @@ impl FileSystem {
     /// Empties an existing file, because it is about to get new contents.
     pub fn overwrite(&self, h: &Handle, basics: &Basics) -> Result<Info> {
         self.set_size(h, 0)?;
-        self.set_basics(h, &Basics { modified: Some(mac_now()), ..*basics })
+        self.set_basics(h, &Basics { modified: Some(windows_now()), ..*basics })
     }
 
     pub fn set_basics(&self, h: &Handle, basics: &Basics) -> Result<Info> {
@@ -917,14 +943,21 @@ impl FileSystem {
 
     // ---- keeping the disk up to date ----
 
+    pub fn flush_file(&self, h: &Handle) -> Result<()> {
+        self.flush(Some(h))
+    }
+
     /// Brings one file, or everything, safely to disk.
     pub fn flush(&self, h: Option<&Handle>) -> Result<()> {
         if let Some(h) = h {
             self.fill_gap(&h.file)?;
         }
-        let mut s = self.lock();
+        self.save_all(&mut self.lock())
+    }
+
+    fn save_all(&self, s: &mut State) -> Result<()> {
         if s.vol.read_only().is_some() {
-            return Ok(());
+            return if self.was_writable { Err(Error::unsaved()) } else { Ok(()) };
         }
         self.data_written.store(false, Ordering::Relaxed);
         s.commit(true)
@@ -934,7 +967,7 @@ impl FileSystem {
     pub fn tick(&self) -> Result<()> {
         let Ok(mut s) = self.state.try_lock() else { return Ok(()) };
         let data = self.data_written.load(Ordering::Relaxed);
-        if s.asleep.is_some() || s.vol.read_only().is_some() || !(data || s.vol.is_in_use()) {
+        if s.asleep || s.vol.read_only().is_some() || !(data || s.vol.is_in_use()) {
             return Ok(());
         }
         let idle = s.last_change.elapsed() >= CLEAN_AFTER;
@@ -956,31 +989,30 @@ impl FileSystem {
 
     /// Finishes everything before the drive goes away.
     pub fn unmount(&self) -> Result<()> {
-        self.finish(false)
+        let files: Vec<Arc<File>> = self.lock().open.values().map(|(f, _)| f.clone()).collect();
+        // Even if one of them cannot be finished, the others can.
+        let mut filled = Ok(());
+        for f in &files {
+            filled = filled.and(self.fill_gap(f));
+        }
+        let mut s = self.lock();
+        filled.and(self.save_all(&mut s).and_then(|()| s.vol.close_cleanly()))
     }
 
     /// Finishes everything before the computer sleeps. Changes have to wait until [`Self::wake_up`].
     pub fn fall_asleep(&self) -> Result<()> {
-        self.finish(true)
-    }
-
-    fn finish(&self, sleep: bool) -> Result<()> {
-        let files: Vec<Arc<File>> = self.lock().open.values().map(|(f, _)| f.clone()).collect();
-        let filled = files.iter().try_for_each(|f| self.fill_gap(f));
-        let mut s = self.lock();
-        let result = filled.and_then(|()| {
-            if s.vol.read_only().is_some() {
-                return Ok(());
-            }
-            s.commit(true)?;
-            s.vol.close_cleanly()
-        });
-        if sleep {
-            // The header changes with every use, so a difference means that somebody else has
-            // written to the drive.
-            s.asleep = Some(header_on_disk(&*self.dev, self.base).ok());
+        let mut s = self.lock_even_asleep();
+        if s.asleep {
+            return Ok(());
         }
-        result
+        // What is just being written still arrives, and nobody can start with anything new.
+        let files: Vec<Arc<File>> = s.open.values().map(|(f, _)| f.clone()).collect();
+        files.iter().for_each(|f| drop(f.write()));
+        // Windows only waits for some seconds, so gaps in files stay for now. What is on the disk never
+        // counts them as contents.
+        let r = self.save_all(&mut s).and_then(|()| s.vol.close_cleanly());
+        s.asleep = true;
+        r
     }
 
     /// The computer is awake again. In the meantime the drive may have been used on a Mac.
@@ -988,19 +1020,22 @@ impl FileSystem {
     /// is outdated. With an error the disk does not answer yet and all changes keep waiting.
     pub fn wake_up(&self) -> Result<bool> {
         let mut s = self.lock_even_asleep();
-        let Some(before) = &s.asleep else { return Ok(true) };
-        let same = *before == Some(header_on_disk(&*self.dev, self.base)?);
-        if !same {
+        if !self.dev.is_same()? {
             s.vol.read_only = Some(ReadOnly::WriteFailed);
         }
-        s.asleep = None;
+        s.asleep = false;
         self.awake.notify_all();
-        Ok(same)
+        Ok(s.vol.read_only() != Some(ReadOnly::WriteFailed))
+    }
+
+    /// Somebody else has used the disk while the computer slept, and [`Self::wake_up`] was not called yet.
+    pub fn is_outdated(&self) -> bool {
+        self.dev.is_outdated()
     }
 
     /// Whether the disk still holds this volume. Somebody may have formatted it.
     pub fn is_still_there(&self) -> Result<bool> {
-        let now = header_on_disk(&*self.dev, self.base)?;
+        let now = header_on_disk(&**self.dev.below(), self.base)?;
         // Signature, date of formatting and size stay the same for as long as the volume exists.
         let lasting = |h: &[u8]| (be16(h, 0), be32(h, 16), be32(h, 44));
         Ok(self.first_header.is_none_or(|h| lasting(&h) == lasting(&now)))
@@ -1008,15 +1043,16 @@ impl FileSystem {
 
     /// Whether somebody else has written to the volume since it was opened for reading.
     pub fn has_changed(&self) -> Result<bool> {
-        let now = header_on_disk(&*self.dev, self.base)?;
+        let now = header_on_disk(&**self.dev.below(), self.base)?;
         Ok(self.first_header.is_some_and(|h| h != now))
     }
 
     /// Something went badly wrong, or the drive is gone. Nothing more is written from here on.
     pub fn give_up(&self) {
+        self.dev.close();
         let mut s = self.lock_even_asleep();
         s.vol.read_only = Some(ReadOnly::WriteFailed);
-        s.asleep = None;
+        s.asleep = false;
         self.awake.notify_all();
     }
 }
@@ -1032,13 +1068,13 @@ fn apply(r: &mut Record, b: &Basics, dot: bool) {
         r.set_flags(if on { f | FLAG_LOCKED } else { f & !FLAG_LOCKED });
     }
     if let Some(d) = b.created {
-        r.set_create_date(d);
+        r.set_create_date(mac_date(d));
     }
     if let Some(d) = b.modified {
-        r.set_content_date(d);
+        r.set_content_date(mac_date(d));
     }
     if let Some(d) = b.accessed {
-        r.set_access_date(d);
+        r.set_access_date(mac_date(d));
     }
-    r.set_attribute_date(b.changed.unwrap_or_else(mac_now));
+    r.set_attribute_date(b.changed.map_or_else(mac_now, mac_date));
 }

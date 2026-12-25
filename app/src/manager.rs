@@ -16,14 +16,16 @@ use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::image::Image;
 use hfsplus::partition::{self, Content, Partition, Scheme};
+use hfsplus::volume::ReadOnly;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
@@ -32,6 +34,8 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// Windows does not wait forever for an answer about removing a device.
 const REMOVAL_PATIENCE: Duration = Duration::from_secs(20);
 const NOTICES: usize = 20;
+/// How long a disk may need until it answers after a standby.
+const AFTER_STANDBY: Duration = Duration::from_secs(10);
 /// Seconds after which a computer that wanted to sleep is considered awake.
 const AWAKE_AFTER: u32 = 15;
 /// Seconds between two looks at an image that a Mac may be changing.
@@ -298,6 +302,8 @@ struct Slot {
     lent: bool,
     /// A Mac has written to the image after it was opened here.
     outdated: bool,
+    /// Volumes of the same container have to know about each other.
+    container: Option<Arc<Container>>,
 }
 
 struct Worker {
@@ -311,6 +317,8 @@ struct Worker {
     /// Drive letters of the whole computer at the last look.
     letters: u32,
     watch: Option<Watch>,
+    /// The disk is no longer there. Another one, or the same one again, can already have its name.
+    gone: Arc<AtomicBool>,
     sender: Sender<Message>,
     shared: Arc<Shared>,
 }
@@ -348,7 +356,9 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
 
 impl Worker {
     fn run(mut self, messages: Receiver<Message>) {
-        self.search();
+        if !self.is_gone() {
+            self.search();
+        }
         let mut checks = 0u32;
         loop {
             let message = messages.recv_timeout(Duration::from_secs(1));
@@ -359,6 +369,13 @@ impl Worker {
                     continue;
                 }
                 self.wake_up();
+            } else if matches!(message, Ok(Message::WakeUp)) {
+                // It may have slept without saying so before.
+                self.wake_up();
+            }
+            if self.is_gone() {
+                self.vanished();
+                break;
             }
             match message {
                 Ok(Message::Eject { key, force, reply }) => {
@@ -381,15 +398,11 @@ impl Worker {
                     let _ = reply.send(self.lend());
                 }
                 Ok(Message::Stays) => self.take_back(),
-                Ok(Message::Gone) => {
-                    self.vanished();
-                    break;
-                }
                 Ok(Message::Sleep(done)) => {
                     self.fall_asleep();
                     let _ = done.send(());
                 }
-                Ok(Message::WakeUp) => {}
+                Ok(Message::WakeUp | Message::Gone) => {}
                 Ok(Message::Describe(reply)) => {
                     let _ = reply.send(self.describe());
                 }
@@ -484,10 +497,11 @@ impl Worker {
             external: self.info.external,
             locked: false,
             write: false,
+            apfs: part.content == Content::Apfs,
             state,
             hint: String::new(),
         };
-        Slot { part, number, entry, id: None, drive: None, unlocked: None, lent: false, outdated: false }
+        Slot { part, number, entry, id: None, drive: None, unlocked: None, lent: false, outdated: false, container: None }
     }
 
     /// What volumes without a name are called.
@@ -511,7 +525,7 @@ impl Worker {
         let mut found = self.partitions();
         // A disk needs a moment after it was plugged in.
         for _ in 0..6 {
-            if found.is_ok() || is_image {
+            if found.is_ok() || is_image || self.is_gone() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -617,9 +631,13 @@ impl Worker {
         guarded(|| Ok(partition::scan(&*self.source.open(false)?)?))
     }
 
+    fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
     fn mount(&mut self, i: usize) {
         let slot = &self.slots[i];
-        if slot.drive.is_some() || !slot.part.content.is_readable() {
+        if slot.drive.is_some() || !slot.part.content.is_readable() || self.is_gone() {
             return;
         }
         if let Err(e) = Api::get() {
@@ -659,26 +677,32 @@ impl Worker {
         let locked = self.source.is_write_protected();
         let (part, number) = (self.slots[i].part.clone(), self.slots[i].number);
         let key = self.slots[i].unlocked.clone();
+        let others: Vec<_> = self.slots.iter().filter(|s| s.part == part).filter_map(|s| s.container.clone()).collect();
         let open = |write: bool| {
             guarded(|| {
                 let dev = self.source.open(write)?;
                 let sector = dev.sector_size();
-                let fs = match number {
-                    None => FileSystem::open_volume(Arc::new(SubDevice::new(dev, part.offset, part.len)), write),
-                    Some(n) => Container::open(dev, &part)?.open_volume(n, key.as_ref(), write),
+                let Some(n) = number else {
+                    let fs = FileSystem::open_volume(Arc::new(SubDevice::new(dev, part.offset, part.len)), write)?;
+                    return Ok((fs, sector, None));
                 };
-                Ok((fs?, sector))
+                // Two of them must never write at the same time.
+                let container = match others.iter().find(|c| write && c.is_writing()) {
+                    Some(c) => c.clone(),
+                    None => Arc::new(Container::open_beside(dev, &part, others.first().map(|c| &**c))?),
+                };
+                Ok((container.open_volume(n, key.as_ref(), write)?, sector, Some(container)))
             })
         };
-        let (mut fs, mut sector) = open(false).map_err(failed)?;
+        let (mut fs, mut sector, mut container) = open(false).map_err(failed)?;
         let label = fs.volume_info().map_err(failed)?.label;
         let id = fs.id();
         let settings = self.shared.settings.as_ref();
-        let write = part.content != Content::Apfs && settings.is_some_and(|s| s.write(&id));
+        let write = settings.is_some_and(|s| s.write(&id));
         if write && !locked {
             // First closed, then opened again, because both at once would be two opinions about one volume.
-            drop(fs);
-            (fs, sector) = open(true).map_err(failed)?;
+            drop((fs, container));
+            (fs, sector, container) = open(true).map_err(failed)?;
         }
         let s = &mut self.slots[i];
         if let Some(w) = fs.warning() {
@@ -686,6 +710,7 @@ impl Worker {
         }
         s.entry.label = String::from_utf16_lossy(&label);
         (s.entry.write, s.entry.locked) = (write, locked);
+        s.container = container;
         s.id = Some(id.clone());
         let mut drive = Drive::new(fs, sector).map_err(|e| (State::Failed(Problem::Other), e.to_string()))?;
         let mut refused = 0;
@@ -762,10 +787,15 @@ impl Worker {
     fn unmount(&mut self, i: usize) -> Result<(), Error> {
         let s = &mut self.slots[i];
         s.entry.letter = None;
+        s.container = None;
         let Some(drive) = s.drive.take() else { return Ok(()) };
         let letter = drive.letter();
-        let r = drive.eject();
+        let mut r = drive.eject();
         lock(&self.shared.letters).ours.remove(&letter);
+        if s.entry.write && matches!(s.entry.state, State::Ready(Some(ReadOnly::WriteFailed | ReadOnly::MarkedDamaged))) {
+            // Everybody could already see that something is missing.
+            r = Ok(());
+        }
         s.entry.state = State::Ejected;
         if let Err(e) = &r {
             crate::log!("{}: ejecting failed: {e}", s.entry.key);
@@ -827,7 +857,7 @@ impl Worker {
     fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
         let Some(i) = self.slot(key) else { return Reply::Unknown };
         let Some(id) = self.slots[i].id.clone() else { return Reply::Unknown };
-        if on && (self.slots[i].part.content == Content::Apfs || self.info.image.is_some()) {
+        if on && (self.slots[i].entry.state == State::Ready(Some(ReadOnly::ApfsSpecial)) || self.info.image.is_some()) {
             // The state already says why. If the wish was noted, a later version that can write
             // would start doing so without being asked.
             return Reply::Done;
@@ -849,6 +879,13 @@ impl Worker {
         self.slots[i].entry.write = on;
         if mounted {
             self.mount(i);
+        }
+        if on && self.slots[i].entry.state == State::Ready(Some(ReadOnly::ApfsSpecial)) {
+            // It only turned out now that this is not possible.
+            if let Some(s) = &self.shared.settings {
+                s.set_write(&id, false);
+            }
+            self.slots[i].entry.write = false;
         }
         Reply::Done
     }
@@ -876,6 +913,8 @@ impl Worker {
 
     /// Closes a volume that does not exist any more, without writing anything.
     fn give_up(&mut self, i: usize) {
+        self.slots[i].container = None;
+        self.slots[i].entry.letter = None;
         if let Some(d) = self.slots[i].drive.take() {
             d.fs().give_up();
             lock(&self.shared.letters).ours.remove(&d.letter());
@@ -899,29 +938,62 @@ impl Worker {
             let Some(d) = &s.drive else { continue };
             if let Err(e) = d.fs().fall_asleep() {
                 crate::log!("{}: saving before standby failed: {e}", s.entry.key);
+                if s.entry.state == State::Ready(None) {
+                    // Afterwards the drive is opened again, and nobody could see that something is missing.
+                    self.shared.board.notice(Notice::LostData, &s.entry.label);
+                }
             }
             self.asleep = Some(0);
         }
     }
 
-    fn wake_up(&mut self) {
-        self.asleep = None;
-        for i in 0..self.slots.len() {
-            let Some(d) = &self.slots[i].drive else { continue };
-            // The disk may need a while.
-            let same = (0..20).find_map(|n| {
-                if n > 0 {
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                d.fs().wake_up().ok()
-            });
-            if same != Some(true) {
-                crate::log!("{} was changed or does not answer after standby", self.slots[i].entry.key);
-                d.fs().give_up();
-                let _ = self.unmount(i);
-                self.mount(i);
+    /// Asks until there is an answer or the time is over. After a standby, a disk may need a while. If Windows
+    /// takes it for a new one, it never answers here.
+    fn ask_patiently<T>(&self, end: Instant, mut f: impl FnMut() -> Result<T, Error>) -> Option<T> {
+        loop {
+            match f() {
+                Ok(answer) => return Some(answer),
+                Err(_) if self.is_gone() || Instant::now() >= end => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(250)),
             }
         }
+    }
+
+    fn wake_up(&mut self) {
+        self.asleep = None;
+        if self.slots.iter().all(|s| s.drive.is_none()) {
+            return;
+        }
+        let end = Instant::now() + AFTER_STANDBY;
+        // The space of a volume may belong to something else now, so this comes first. Nothing of that can
+        // happen to an image.
+        if self.info.image.is_none()
+            && let Some(parts) = self.ask_patiently(end, || self.partitions())
+            && self.slots.iter().any(|s| !parts.contains(&s.part))
+        {
+            crate::log!("disk {} was partitioned while the computer slept", self.number);
+            (0..self.slots.len()).for_each(|i| self.give_up(i));
+            return self.search();
+        }
+        let mut changed = Vec::new();
+        for i in 0..self.slots.len() {
+            let Some(d) = &self.slots[i].drive else { continue };
+            let is_unfinished = d.is_unfinished();
+            let same = self.ask_patiently(end, || d.fs().wake_up());
+            if self.is_gone() {
+                return;
+            }
+            if same != Some(true) {
+                crate::log!("{} was changed or does not answer after standby", self.slots[i].entry.key);
+                if is_unfinished {
+                    self.shared.board.notice(Notice::LostData, &self.slots[i].entry.label);
+                }
+                changed.push(i);
+            }
+        }
+        // First all of them are given up. A volume must not be opened next to one that is still asleep.
+        changed.iter().for_each(|&i| self.give_up(i));
+        changed.iter().for_each(|&i| self.mount(i));
     }
 
     /// A Mac may go on with a backup while it is open here. Then what is in memory does not fit to
@@ -940,6 +1012,10 @@ impl Worker {
     /// Runs every second.
     fn check(&mut self, checks: u32) {
         self.source.rest();
+        if self.slots.iter().filter_map(|s| s.drive.as_ref()).any(|d| d.fs().is_outdated()) {
+            // The computer has slept, and Windows did not say so.
+            self.wake_up();
+        }
         if self.source.can_change() && checks.is_multiple_of(LOOK_AGAIN) {
             self.look_for_changes();
         }
@@ -978,11 +1054,23 @@ struct Disk {
     number: u32,
     sender: Sender<Message>,
     thread: JoinHandle<()>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Disk {
+    /// The thread has to let go of the disk, whatever it is doing right now.
+    fn leave(&self) {
+        self.gone.store(true, Ordering::Relaxed);
+        let _ = self.sender.send(Message::Gone);
+    }
 }
 
 pub struct Manager {
     shared: Arc<Shared>,
     disks: Mutex<HashMap<String, Disk>>,
+    /// Threads of disks that are gone. After a standby, Windows can take a disk away and find it again at
+    /// once. Then the new thread has to wait for the old one, because two of them must never write.
+    leaving: Mutex<HashMap<String, JoinHandle<()>>>,
     next: Mutex<u32>,
     watch: Mutex<Option<Watch>>,
 }
@@ -1011,6 +1099,7 @@ impl Manager {
                 for_everyone,
             }),
             disks: Mutex::default(),
+            leaving: Mutex::default(),
             next: Mutex::new(first),
             watch: Mutex::new(None),
         })
@@ -1047,16 +1136,32 @@ impl Manager {
             *n - 1
         };
         let (sender, messages) = mpsc::channel();
-        let (shared, own_sender) = (self.shared.clone(), sender.clone());
+        let gone = Arc::new(AtomicBool::new(false));
+        let before = lock(&self.leaving).remove(&name);
+        let (shared, own_sender, own_gone) = (self.shared.clone(), sender.clone(), gone.clone());
         let thread = std::thread::Builder::new().name(format!("disk {number}")).spawn(move || {
+            if let Some(b) = before {
+                let _ = b.join();
+            }
             let info = source.info();
-            let slots = Vec::new();
-            Worker { number, source, info, slots, had_media: true, asleep: None, letters: 0, watch: None, sender: own_sender, shared }
-                .run(messages)
+            let worker = Worker {
+                number,
+                source,
+                info,
+                slots: Vec::new(),
+                had_media: true,
+                asleep: None,
+                letters: 0,
+                watch: None,
+                gone: own_gone,
+                sender: own_sender,
+                shared,
+            };
+            worker.run(messages)
         });
         match thread {
             Ok(thread) => {
-                disks.insert(name, Disk { number, sender, thread });
+                disks.insert(name, Disk { number, sender, thread, gone });
             }
             Err(e) => crate::log!("no thread for a new disk: {e}"),
         }
@@ -1065,7 +1170,10 @@ impl Manager {
 
     pub fn remove(&self, name: &str) {
         if let Some(d) = lock(&self.disks).remove(name) {
-            let _ = d.sender.send(Message::Gone);
+            d.leave();
+            let mut leaving = lock(&self.leaving);
+            leaving.retain(|_, t| !t.is_finished());
+            leaving.insert(name.into(), d.thread);
         }
     }
 
@@ -1079,7 +1187,7 @@ impl Manager {
         lock(&self.disks).retain(|_, d| {
             let stays = d.number != number;
             if !stays {
-                let _ = d.sender.send(Message::Gone);
+                d.leave();
             }
             stays
         });
@@ -1138,9 +1246,9 @@ impl Manager {
                 (d.number, rx)
             })
             .collect();
-        let end = std::time::Instant::now() + at_most;
+        let end = Instant::now() + at_most;
         let answer = |(number, rx): (u32, Receiver<Vec<String>>)| {
-            let rest = end.saturating_duration_since(std::time::Instant::now());
+            let rest = end.saturating_duration_since(Instant::now());
             rx.recv_timeout(rest).unwrap_or_else(|e| vec![format!("disk {number}: no answer ({e})")])
         };
         answers.into_iter().flat_map(answer).collect()
@@ -1153,8 +1261,8 @@ impl Manager {
             let _ = d.sender.send(Message::Sleep(tx.clone()));
         }
         drop(tx);
-        let end = std::time::Instant::now() + at_most;
-        while rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).is_ok() {}
+        let end = Instant::now() + at_most;
+        while rx.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok() {}
     }
 
     pub fn wake_up(&self) {
@@ -1170,8 +1278,9 @@ impl Manager {
         for d in &disks {
             let _ = d.sender.send(Message::Stop);
         }
-        for d in disks {
-            let _ = d.thread.join();
+        let leaving: Vec<JoinHandle<()>> = lock(&self.leaving).drain().map(|(_, t)| t).collect();
+        for t in disks.into_iter().map(|d| d.thread).chain(leaving) {
+            let _ = t.join();
         }
     }
 }

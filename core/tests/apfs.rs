@@ -362,14 +362,14 @@ fn the_newest_complete_state_counts() {
     }
     assert_eq!(older, 7, "root of the files, map and its tree, snapshots, volume, map of the container and its tree");
 
-    // Formatted, used on a Mac, and the same as before.
+    // The same as before, used on a Mac, and formatted.
     let dev = MemDevice::new(before.clone());
     let fs = FileSystem::open_apfs(dev.clone(), 0, None).unwrap();
-    assert!(fs.is_still_there().unwrap() && fs.wake_up().unwrap());
+    assert!(fs.is_still_there().unwrap() && fs.wake_up().unwrap() && !fs.has_changed().unwrap());
     dev.replace(c.disk.clone());
-    assert!(!fs.is_still_there().unwrap() && !fs.wake_up().unwrap());
+    assert!(fs.is_still_there().unwrap() && !fs.wake_up().unwrap() && fs.has_changed().unwrap());
     dev.replace(vec![0; before.len()]);
-    assert!(fs.is_still_there().is_err());
+    assert!(!fs.is_still_there().unwrap() && !fs.wake_up().unwrap());
 }
 
 /// A disk with a block that cannot be read any more.
@@ -511,7 +511,7 @@ fn encrypted_volumes() {
         for p in passwords {
             let fs = open_with(&disk, number, p).unwrap_or_else(|e| panic!("{p}: {e}"));
             assert_eq!(s(&fs.volume_info().unwrap().label), name);
-            assert_eq!(fs.read_only(), Some(ReadOnly::Apfs));
+            assert_eq!(fs.read_only(), Some(ReadOnly::ApfsSpecial));
         }
         check_secret_volume(&open_with(&disk, number, passwords[0]).unwrap());
         assert!(matches!(open(disk.clone(), number), Err(Error::Encrypted)));

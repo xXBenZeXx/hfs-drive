@@ -1,4 +1,4 @@
-//! Reading APFS, the format of Macs since 2017.
+//! APFS, the format of Macs since 2017.
 //!
 //! A partition holds a container, and the volumes in it share its space. Nothing is ever
 //! changed in place: every change goes to unused blocks and ends with a new superblock. The
@@ -11,10 +11,28 @@
 //! * [`container`]: finds the newest state and the volumes
 //! * [`volume`]: folders, files and their contents
 //! * [`files`]: paths, open files and Windows names
+//!
+//! And for writing, which is only possible if there is nothing unknown on the drive:
+//! * [`characters`]: which characters new names may have
+//! * [`space`]: which blocks are free
+//! * [`edit`]: changes trees
+//! * [`writer`]: collects changes and makes them valid in one step
+//! * [`modify`]: files, folders and their contents
+//! * [`shared`]: what the volumes of a container have in common while they can change
+//! * [`write`]: the same as [`files`], for everything that changes something
 
 pub mod blocks;
+mod characters;
 pub mod container;
+mod edit;
 pub mod files;
 pub mod keybag;
+mod modify;
+mod names;
+mod ranges;
+pub mod shared;
+mod space;
 pub mod tree;
 pub mod volume;
+mod write;
+mod writer;

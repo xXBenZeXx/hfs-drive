@@ -26,8 +26,19 @@ HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it 
 - "Allow writing" is remembered for the drive. Only administrators can choose it for built-in disks, and only they can change the name of a drive.
 - An encrypted drive also opens with its recovery key. Startup disks from before APFS that were encrypted with FileVault work as well.
 - The password of an encrypted drive is needed again after the drive was ejected or unplugged.
+- Before the PC goes to standby, everything is saved. When it wakes up, HFS Drive first checks whether the drive was used somewhere else, and only then goes on writing.
 - If a Mac has not finished encrypting or decrypting a drive, only the Mac can open it until that is done.
 - On APFS, every Time Machine backup is a folder with the date and time of the backup as its name. Other snapshots are not shown, for example the hourly ones that a Mac keeps on its own disk.
+
+## Writing to APFS
+
+This is new since version 0.8.0 and still experimental. A mistake could destroy everything on the drive. Only allow it if there is a copy of all files somewhere else.
+
+- It is off until you choose "Allow writing (experimental)" for a drive.
+- These APFS drives can only be read: encrypted ones, the startup disk of a Mac, drives that Time Machine uses, and drives with snapshots.
+- If the drive is pulled out or the power fails while something is being written, the last few seconds are lost. Everything from before that is still there.
+- New names can only have characters that the newest Mac that has used the drive knows. If the drive was only used with older Macs, HFS Drive refuses names with a new emoji, for example.
+- It was tested with macOS 15 and 26. Apple's own checker found nothing wrong with the drives, macOS read all files correctly, and Windows and macOS could take turns. Older versions of macOS were not tested.
 
 ## Disk images and backups on a NAS
 
@@ -73,4 +84,6 @@ powershell -File installer\build.ps1
 
 `core` contains the file systems and does not depend on Windows. `app` contains the service, the symbol next to the clock and the command line.
 
-`cargo test` runs all tests. The tests in `app` need WinFsp. If `fsck.hfsplus` is installed in WSL (package `hfsprogs`), Apple's own checker examines the volumes after the tests have changed them. Set `HFS_REQUIRE_FSCK=1` to make sure that this happens.
+`cargo test` runs all tests. The tests in `app` need WinFsp. If `fsck.hfsplus` (package `hfsprogs`) and `apfsck` (package `apfsprogs`) are installed in WSL, they examine the volumes after the tests have changed them. The first one is Apple's own checker for HFS+. Set `HFS_REQUIRE_FSCK=1` to make sure that this happens.
+
+The workflow "Mac" lets macOS itself judge. It runs `mac/run.sh` on the virtual Macs of GitHub: HFS Drive writes, macOS checks everything and changes some of it, and then HFS Drive goes on.

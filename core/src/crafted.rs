@@ -2,7 +2,7 @@
 //! They are put together by hand here, and Apple's checker confirms that they are valid.
 
 #[path = "../tests/support/mod.rs"]
-mod support;
+pub(crate) mod support;
 
 use crate::btree::{AttrKey, ForkMap};
 use crate::bytes::*;

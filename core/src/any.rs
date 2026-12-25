@@ -2,18 +2,21 @@
 
 use crate::apfs::container::Container as ApfsContainer;
 use crate::apfs::files as apfs;
+use crate::apfs::shared::Shared;
 use crate::corestorage::CoreStorage;
 use crate::crypt::Key;
-use crate::device::{BlockDevice, SubDevice};
-use crate::error::{Error, Result};
+use crate::device::{BlockDevice, SameDisk, SubDevice};
+use crate::error::Result;
 use crate::fs::{self, Basics, Entry, Info, VolumeInfo};
 use crate::partition::{self, Content, Partition};
 use crate::volume::{ReadOnly, Volume};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A partition that can hold several volumes, and encrypted ones.
 pub enum Container {
-    Apfs(ApfsContainer, Arc<dyn BlockDevice>),
+    /// The last part is what all volumes share that were opened for writing. There must never be two
+    /// of them, so everybody who opens a volume has to use the same container.
+    Apfs(ApfsContainer, Arc<SameDisk>, Mutex<Option<Arc<Shared>>>),
     CoreStorage(CoreStorage),
 }
 
@@ -24,19 +27,40 @@ impl Container {
     }
 
     pub fn open(disk: Arc<dyn BlockDevice>, part: &Partition) -> Result<Container> {
+        Container::open_beside(disk, part, None)
+    }
+
+    /// Opens a partition that is already open. Otherwise, what is written through one of them would look
+    /// like the work of somebody else to the other one.
+    pub fn open_beside(disk: Arc<dyn BlockDevice>, part: &Partition, other: Option<&Container>) -> Result<Container> {
         let inside = |p: &Partition| -> Arc<dyn BlockDevice> { Arc::new(SubDevice::new(disk.clone(), p.offset, p.len)) };
         if part.content != Content::CoreStorage {
-            return Ok(Container::Apfs(ApfsContainer::open(inside(part))?, inside(part)));
+            let dev = match other {
+                Some(Container::Apfs(_, d, _)) if !d.is_outdated() => Arc::new(d.again(inside(part))),
+                _ => ApfsContainer::watch(inside(part))?,
+            };
+            return Ok(Container::Apfs(ApfsContainer::open(dev.clone())?, dev, Mutex::default()));
         }
         let boot = partition::scan(&*disk)?.iter().filter(|p| p.content == Content::Boot).map(inside).collect();
         Ok(Container::CoreStorage(CoreStorage::open(inside(part), boot)?))
+    }
+
+    /// Volumes were opened for writing, and all others that want to write have to use the same container.
+    /// If something has failed, only a new one helps.
+    pub fn is_writing(&self) -> bool {
+        match self {
+            Container::Apfs(_, _, shared) => {
+                shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| !s.has_failed())
+            }
+            Container::CoreStorage(_) => false,
+        }
     }
 
     /// The volumes that are meant for the user, with their numbers. Those that are too damaged
     /// have no name.
     pub fn volumes(&self) -> Vec<(usize, Option<String>)> {
         match self {
-            Container::Apfs(c, _) => {
+            Container::Apfs(c, ..) => {
                 let all = c.volumes().into_iter().map(|(n, v)| (n, v.ok()));
                 all.filter(|(_, v)| !v.as_ref().is_some_and(|v| v.is_internal())).map(|(n, v)| (n, v.map(|v| v.label()))).collect()
             }
@@ -47,7 +71,7 @@ impl Container {
     /// Finds the key of an encrypted volume with a password or a recovery key.
     pub fn unlock(&self, number: usize, password: &str) -> Result<Key> {
         match self {
-            Container::Apfs(c, _) => c.unlock(number, password),
+            Container::Apfs(c, ..) => c.unlock(number, password),
             Container::CoreStorage(c) => c.unlock(number, password),
         }
     }
@@ -55,7 +79,7 @@ impl Container {
     /// What the owner of a volume has written down to remember the password. Often empty.
     pub fn password_hint(&self, number: usize) -> String {
         match self {
-            Container::Apfs(c, _) => c.password_hint(number),
+            Container::Apfs(c, ..) => c.password_hint(number),
             Container::CoreStorage(c) => c.password_hint(number),
         }
     }
@@ -63,7 +87,24 @@ impl Container {
     /// Opens a volume. Without the key, this leads to [`Error::Encrypted`] if it needs one.
     pub fn open_volume(&self, number: usize, key: Option<&Key>, write: bool) -> Result<FileSystem> {
         match self {
-            Container::Apfs(_, dev) => FileSystem::open_apfs(dev.clone(), number, key),
+            Container::Apfs(_, dev, _) if !write => FileSystem::only_for_reading(dev.clone(), number, key),
+            Container::Apfs(_, dev, shared) => {
+                let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let s = match &*shared {
+                    Some(s) => s.clone(),
+                    None => match Shared::open(dev.clone()) {
+                        Ok(s) => shared.insert(s).clone(),
+                        // Something in it is unknown or damaged. Reading may still work.
+                        Err(e) => {
+                            let fs = apfs::FileSystem::open_volume(dev.clone(), number, key)?;
+                            return Ok(FileSystem::Apfs(fs.with_warning(e.to_string()), Some(ReadOnly::ApfsSpecial)));
+                        }
+                    },
+                };
+                let fs = apfs::FileSystem::open_shared(&s, number, key)?;
+                let refused = fs.refused().is_some().then_some(ReadOnly::ApfsSpecial);
+                Ok(FileSystem::Apfs(fs, refused))
+            }
             Container::CoreStorage(c) => {
                 let (contents, refused) = c.contents(number, key)?;
                 let mut volume = Volume::open(contents, write && refused.is_none())?;
@@ -78,8 +119,8 @@ impl Container {
 
 pub enum FileSystem {
     Hfs(fs::FileSystem),
-    /// The device is needed to see whether somebody else has changed it.
-    Apfs(apfs::FileSystem, Arc<dyn BlockDevice>),
+    /// The last part says why nothing can be written.
+    Apfs(apfs::FileSystem, Option<ReadOnly>),
 }
 
 /// An open file or folder. Only valid for the file system it comes from.
@@ -93,7 +134,7 @@ macro_rules! call {
     ($fs:expr, $h:expr, $function:ident $(, $arg:expr)*) => {
         match ($fs, $h) {
             (FileSystem::Hfs(fs), Handle::Hfs(h)) => fs.$function(h $(, $arg)*),
-            (FileSystem::Apfs(fs, _), Handle::Apfs(h)) => fs.$function(h $(, $arg)*),
+            (FileSystem::Apfs(fs, ..), Handle::Apfs(h)) => fs.$function(h $(, $arg)*),
             _ => unreachable!("handle of another volume"),
         }
     };
@@ -111,13 +152,7 @@ impl Handle {
     pub fn is_linked(&self) -> bool {
         match self {
             Handle::Hfs(h) => h.linked,
-            Handle::Apfs(_) => false,
-        }
-    }
-    fn hfs(&self) -> Result<&fs::Handle> {
-        match self {
-            Handle::Hfs(h) => Ok(h),
-            Handle::Apfs(_) => Err(Error::ReadOnly),
+            Handle::Apfs(h) => h.linked,
         }
     }
 }
@@ -130,15 +165,13 @@ impl FileSystem {
 
     /// Opens an APFS volume, with the key if it is encrypted, see [`Container::unlock`].
     pub fn open_apfs(dev: Arc<dyn BlockDevice>, number: usize, key: Option<&Key>) -> Result<FileSystem> {
-        Ok(FileSystem::Apfs(apfs::FileSystem::open_volume(dev.clone(), number, key)?, dev))
+        FileSystem::only_for_reading(ApfsContainer::watch(dev)?, number, key)
     }
 
-    /// Everything that writes ends here for APFS.
-    fn hfs(&self) -> Result<&fs::FileSystem> {
-        match self {
-            FileSystem::Hfs(fs) => Ok(fs),
-            FileSystem::Apfs(..) => Err(Error::ReadOnly),
-        }
+    fn only_for_reading(dev: Arc<SameDisk>, number: usize, key: Option<&Key>) -> Result<FileSystem> {
+        let fs = apfs::FileSystem::open_volume(dev, number, key)?;
+        let why = if fs.could_change() { ReadOnly::Apfs } else { ReadOnly::ApfsSpecial };
+        Ok(FileSystem::Apfs(fs, Some(why)))
     }
 
     // ---- about the volume ----
@@ -154,14 +187,14 @@ impl FileSystem {
     pub fn volume_info(&self) -> Result<VolumeInfo> {
         match self {
             FileSystem::Hfs(fs) => fs.volume_info(),
-            FileSystem::Apfs(fs, _) => Ok(fs.volume_info()),
+            FileSystem::Apfs(fs, ..) => Ok(fs.volume_info()),
         }
     }
 
     pub fn is_case_sensitive(&self) -> bool {
         match self {
             FileSystem::Hfs(fs) => fs.is_case_sensitive(),
-            FileSystem::Apfs(fs, _) => fs.is_case_sensitive(),
+            FileSystem::Apfs(fs, ..) => fs.is_case_sensitive(),
         }
     }
 
@@ -169,14 +202,15 @@ impl FileSystem {
     pub fn read_only(&self) -> Option<ReadOnly> {
         match self {
             FileSystem::Hfs(fs) => fs.read_only(),
-            FileSystem::Apfs(..) => Some(ReadOnly::Apfs),
+            FileSystem::Apfs(fs, None) if fs.has_failed() => Some(ReadOnly::WriteFailed),
+            FileSystem::Apfs(.., why) => *why,
         }
     }
 
     pub fn block_size(&self) -> u32 {
         match self {
             FileSystem::Hfs(fs) => fs.block_size(),
-            FileSystem::Apfs(fs, _) => fs.block_size(),
+            FileSystem::Apfs(fs, ..) => fs.block_size(),
         }
     }
 
@@ -184,7 +218,7 @@ impl FileSystem {
     pub fn created(&self) -> u64 {
         match self {
             FileSystem::Hfs(fs) => fs.created(),
-            FileSystem::Apfs(fs, _) => fs.created(),
+            FileSystem::Apfs(fs, ..) => fs.created(),
         }
     }
 
@@ -192,7 +226,7 @@ impl FileSystem {
     pub fn warning(&self) -> Option<&str> {
         match self {
             FileSystem::Hfs(_) => None,
-            FileSystem::Apfs(fs, _) => fs.warning(),
+            FileSystem::Apfs(fs, ..) => fs.warning().or(fs.refused()),
         }
     }
 
@@ -200,7 +234,7 @@ impl FileSystem {
     pub fn serial(&self) -> u32 {
         match self {
             FileSystem::Hfs(fs) => fs.serial(),
-            FileSystem::Apfs(fs, _) => fs.id() as u32,
+            FileSystem::Apfs(fs, ..) => fs.id() as u32,
         }
     }
 
@@ -211,7 +245,7 @@ impl FileSystem {
                 0 => format!("{:08x}", fs.serial()),
                 n => format!("{n:016x}"),
             },
-            FileSystem::Apfs(fs, _) => format!("{:032x}", fs.id()),
+            FileSystem::Apfs(fs, ..) => format!("{:032x}", fs.id()),
         }
     }
 
@@ -220,14 +254,14 @@ impl FileSystem {
     pub fn lookup(&self, path: &[u16]) -> Result<Info> {
         match self {
             FileSystem::Hfs(fs) => fs.lookup(path),
-            FileSystem::Apfs(fs, _) => fs.lookup(path),
+            FileSystem::Apfs(fs, ..) => fs.lookup(path),
         }
     }
 
     pub fn open(&self, path: &[u16]) -> Result<(Handle, Info)> {
         match self {
             FileSystem::Hfs(fs) => fs.open(path).map(|(h, info)| (Handle::Hfs(h), info)),
-            FileSystem::Apfs(fs, _) => fs.open(path).map(|(h, info)| (Handle::Apfs(h), info)),
+            FileSystem::Apfs(fs, ..) => fs.open(path).map(|(h, info)| (Handle::Apfs(h), info)),
         }
     }
 
@@ -235,7 +269,8 @@ impl FileSystem {
     pub fn close(&self, h: Handle) -> Result<()> {
         match (self, h) {
             (FileSystem::Hfs(fs), Handle::Hfs(h)) => fs.close(h),
-            _ => Ok(()),
+            (FileSystem::Apfs(fs, ..), Handle::Apfs(h)) => fs.close(h),
+            _ => unreachable!("handle of another volume"),
         }
     }
 
@@ -265,78 +300,114 @@ impl FileSystem {
     // ---- writing ----
 
     pub fn set_label(&self, label: &[u16]) -> Result<()> {
-        self.hfs()?.set_label(label)
+        match self {
+            FileSystem::Hfs(fs) => fs.set_label(label),
+            FileSystem::Apfs(fs, ..) => fs.set_label(label),
+        }
     }
 
     pub fn create(&self, path: &[u16], folder: bool, basics: &Basics) -> Result<(Handle, Info)> {
-        self.hfs()?.create(path, folder, basics).map(|(h, info)| (Handle::Hfs(h), info))
+        match self {
+            FileSystem::Hfs(fs) => fs.create(path, folder, basics).map(|(h, info)| (Handle::Hfs(h), info)),
+            FileSystem::Apfs(fs, ..) => fs.create(path, folder, basics).map(|(h, info)| (Handle::Apfs(h), info)),
+        }
     }
 
     pub fn overwrite(&self, h: &Handle, basics: &Basics) -> Result<Info> {
-        self.hfs()?.overwrite(h.hfs()?, basics)
+        call!(self, h, overwrite, basics)
     }
 
     pub fn write(&self, h: &Handle, off: Option<u64>, data: &[u8], constrained: bool) -> Result<(usize, Info)> {
-        self.hfs()?.write(h.hfs()?, off, data, constrained)
+        call!(self, h, write, off, data, constrained)
     }
 
     pub fn set_size(&self, h: &Handle, size: u64) -> Result<Info> {
-        self.hfs()?.set_size(h.hfs()?, size)
+        call!(self, h, set_size, size)
     }
 
     pub fn set_allocation(&self, h: &Handle, size: u64) -> Result<Info> {
-        self.hfs()?.set_allocation(h.hfs()?, size)
+        call!(self, h, set_allocation, size)
     }
 
     pub fn set_basics(&self, h: &Handle, basics: &Basics) -> Result<Info> {
-        self.hfs()?.set_basics(h.hfs()?, basics)
+        call!(self, h, set_basics, basics)
     }
 
     pub fn can_delete(&self, path: &[u16]) -> Result<()> {
-        self.hfs()?.can_delete(path)
+        match self {
+            FileSystem::Hfs(fs) => fs.can_delete(path),
+            FileSystem::Apfs(fs, ..) => fs.can_delete(path),
+        }
     }
 
     pub fn delete(&self, path: &[u16]) -> Result<()> {
-        self.hfs()?.delete(path)
+        match self {
+            FileSystem::Hfs(fs) => fs.delete(path),
+            FileSystem::Apfs(fs, ..) => fs.delete(path),
+        }
     }
 
     pub fn rename(&self, from: &[u16], to: &[u16], replace: bool) -> Result<()> {
-        self.hfs()?.rename(from, to, replace)
+        match self {
+            FileSystem::Hfs(fs) => fs.rename(from, to, replace),
+            FileSystem::Apfs(fs, ..) => fs.rename(from, to, replace),
+        }
     }
 
     // ---- while the drive is in use ----
 
     pub fn flush(&self, h: Option<&Handle>) -> Result<()> {
-        match self {
-            FileSystem::Hfs(fs) => fs.flush(h.map(Handle::hfs).transpose()?),
-            FileSystem::Apfs(..) => Ok(()),
+        match (self, h) {
+            (_, Some(h)) => call!(self, h, flush_file),
+            (FileSystem::Hfs(fs), None) => fs.flush(None),
+            (FileSystem::Apfs(fs, ..), None) => fs.flush(None),
         }
     }
 
     /// Has to be called about once per second.
     pub fn tick(&self) -> Result<()> {
-        self.hfs().map_or(Ok(()), |fs| fs.tick())
+        match self {
+            FileSystem::Hfs(fs) => fs.tick(),
+            FileSystem::Apfs(fs, ..) => fs.tick(),
+        }
     }
 
     /// Something was changed that is not safely on the disk yet.
     pub fn is_unfinished(&self) -> bool {
-        self.hfs().is_ok_and(|fs| fs.is_unfinished())
+        match self {
+            FileSystem::Hfs(fs) => fs.is_unfinished(),
+            FileSystem::Apfs(fs, ..) => fs.is_unfinished(),
+        }
     }
 
     pub fn unmount(&self) -> Result<()> {
-        self.hfs().map_or(Ok(()), |fs| fs.unmount())
+        match self {
+            FileSystem::Hfs(fs) => fs.unmount(),
+            FileSystem::Apfs(fs, ..) => fs.unmount(),
+        }
     }
 
     /// Brings everything to disk before the computer sleeps.
     pub fn fall_asleep(&self) -> Result<()> {
-        self.hfs().map_or(Ok(()), |fs| fs.fall_asleep())
+        match self {
+            FileSystem::Hfs(fs) => fs.fall_asleep(),
+            FileSystem::Apfs(fs, ..) => fs.fall_asleep(),
+        }
     }
 
     /// Whether the disk is still the same after the computer slept.
     pub fn wake_up(&self) -> Result<bool> {
         match self {
             FileSystem::Hfs(fs) => fs.wake_up(),
-            FileSystem::Apfs(fs, dev) => fs.is_unchanged(dev.clone()),
+            FileSystem::Apfs(fs, ..) => fs.wake_up(),
+        }
+    }
+
+    /// Somebody else has used the disk while the computer slept, and [`Self::wake_up`] was not called yet.
+    pub fn is_outdated(&self) -> bool {
+        match self {
+            FileSystem::Hfs(fs) => fs.is_outdated(),
+            FileSystem::Apfs(fs, ..) => fs.is_outdated(),
         }
     }
 
@@ -344,7 +415,7 @@ impl FileSystem {
     pub fn is_still_there(&self) -> Result<bool> {
         match self {
             FileSystem::Hfs(fs) => fs.is_still_there(),
-            FileSystem::Apfs(fs, dev) => fs.is_unchanged(dev.clone()),
+            FileSystem::Apfs(fs, ..) => fs.is_still_there(),
         }
     }
 
@@ -352,14 +423,15 @@ impl FileSystem {
     pub fn has_changed(&self) -> Result<bool> {
         match self {
             FileSystem::Hfs(fs) => fs.has_changed(),
-            FileSystem::Apfs(fs, dev) => fs.is_unchanged(dev.clone()).map(|same| !same),
+            FileSystem::Apfs(fs, ..) => fs.has_changed(),
         }
     }
 
     /// Writes nothing more, whatever happens.
     pub fn give_up(&self) {
-        if let Ok(fs) = self.hfs() {
-            fs.give_up();
+        match self {
+            FileSystem::Hfs(fs) => fs.give_up(),
+            FileSystem::Apfs(fs, ..) => fs.give_up(),
         }
     }
 }

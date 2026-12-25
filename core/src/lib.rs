@@ -1,5 +1,5 @@
-//! Reading and writing Mac OS Extended (HFS+) volumes, and reading APFS volumes. Both can be
-//! encrypted, and both can be on a disk or in a disk image.
+//! Reading and writing Mac OS Extended (HFS+) and APFS volumes. Both can also be read if they are
+//! encrypted or in a disk image.
 //!
 //! This crate knows nothing about Windows. It works on anything that implements
 //! [`device::BlockDevice`], so all of it can be tested with disk images.

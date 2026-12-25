@@ -30,6 +30,13 @@ pub fn mac_date(windows: u64) -> u32 {
     u32::try_from((windows / 10_000_000).saturating_sub(WINDOWS_TO_MAC_EPOCH)).unwrap_or(u32::MAX)
 }
 
+/// Now, in the steps Windows uses.
+pub fn windows_now() -> u64 {
+    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    UNIX_EPOCH + unix.map_or(0, |d| d.as_nanos() as u64 / 100)
+}
+
 /// Now, in the seconds HFS+ counts. Those run out in February 2040.
 pub fn mac_now() -> u32 {
     let unix = std::time::SystemTime::now()

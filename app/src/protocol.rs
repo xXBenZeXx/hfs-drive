@@ -60,6 +60,8 @@ pub struct Entry {
     pub locked: bool,
     /// The user has allowed writing on this volume.
     pub write: bool,
+    /// It uses APFS. Writing to that is still new.
+    pub apfs: bool,
     pub state: State,
     /// What the owner has written down to remember the password. Often empty.
     pub hint: String,
@@ -142,9 +144,10 @@ words!(read_only: ReadOnly {
     ReadOnly::Protected => "protected",
     ReadOnly::WriteFailed => "write-failed",
     ReadOnly::Apfs => "apfs",
+    ReadOnly::ApfsSpecial => "apfs-special",
     ReadOnly::Unconfirmed => "unconfirmed",
 });
-const READ_ONLY: [ReadOnly; 12] = [
+const READ_ONLY: [ReadOnly; 13] = [
     ReadOnly::Requested,
     ReadOnly::NotEjected,
     ReadOnly::JournalUnusable,
@@ -156,6 +159,7 @@ const READ_ONLY: [ReadOnly; 12] = [
     ReadOnly::Protected,
     ReadOnly::WriteFailed,
     ReadOnly::Apfs,
+    ReadOnly::ApfsSpecial,
     ReadOnly::Unconfirmed,
 ];
 
@@ -240,9 +244,9 @@ impl Snapshot {
         let mut out = String::new();
         for e in &self.entries {
             let letter = e.letter.unwrap_or('-');
-            let (external, locked, write) = (e.external as u8, e.locked as u8, e.write as u8);
+            let (external, locked, write, apfs) = (e.external as u8, e.locked as u8, e.write as u8, e.apfs as u8);
             out += &format!(
-                "volume\t{}\t{letter}\t{}\t{external}\t{locked}\t{write}\t{}\t{}\t{}\n",
+                "volume\t{}\t{letter}\t{}\t{external}\t{locked}\t{write}\t{apfs}\t{}\t{}\t{}\n",
                 e.key,
                 e.size,
                 e.state.encode(),
@@ -260,7 +264,7 @@ impl Snapshot {
     pub fn add_line(&mut self, line: &str) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[..] {
-            ["volume", key, letter, size, external, locked, write, state, label, hint] => {
+            ["volume", key, letter, size, external, locked, write, apfs, state, label, hint] => {
                 let Some(state) = State::decode(state) else { return };
                 // The key ends up in command lines, so nothing else may be hidden in it.
                 if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -275,6 +279,7 @@ impl Snapshot {
                     external: external == "1",
                     locked: locked == "1",
                     write: write == "1",
+                    apfs: apfs == "1",
                     state,
                     hint: hint.into(),
                 });
@@ -399,6 +404,7 @@ mod tests {
             external: i % 3 == 0,
             locked: i % 5 == 0,
             write: i % 2 == 1,
+            apfs: i % 4 == 1,
             state,
             hint: ["", "wie immer"][i % 2].into(),
         });
@@ -446,11 +452,12 @@ mod tests {
             external: true,
             locked: false,
             write: false,
+            apfs: false,
             state: State::Ejected,
             hint: "b\tc".into(),
         };
         let text = Snapshot { entries: vec![e], notices: vec![] }.encode();
         assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 1);
-        assert_eq!(text.lines().next().unwrap().split('\t').count(), 10);
+        assert_eq!(text.lines().next().unwrap().split('\t').count(), 11);
     }
 }

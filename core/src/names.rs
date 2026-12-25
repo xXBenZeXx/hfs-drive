@@ -73,7 +73,7 @@ pub fn allowed(name: Vec<u16>) -> Vec<u16> {
 }
 
 /// Undoes the replacements of [`to_windows`]. `None` if there is nothing to undo.
-fn undo_lookalikes(name: &[u16]) -> Option<Vec<u16>> {
+pub(crate) fn undo_lookalikes(name: &[u16]) -> Option<Vec<u16>> {
     let mut out: Vec<u16> = name
         .iter()
         .map(|&c| match c {
@@ -153,11 +153,13 @@ fn marked(name: &[u16], mark: &[u16]) -> Vec<u16> {
 
 /// Gives every item of a folder a name of its own. `key` turns names into something that is the
 /// same if Windows cannot tell them apart. Items for which `exact` is true keep their names.
+/// Returns whether any of them got another name.
 pub fn make_unique<T>(
     list: &mut [(T, Vec<u16>)],
     exact: impl Fn(&T, &[u16]) -> bool,
     key: impl Fn(&[u16]) -> Vec<u16>,
-) {
+) -> bool {
+    let mut changed = false;
     let mut taken: HashMap<Vec<u16>, usize> = HashMap::with_capacity(list.len());
     // Before any name changes.
     let is_exact: Vec<bool> = list.iter().map(|(item, shown)| exact(item, shown)).collect();
@@ -174,19 +176,25 @@ pub fn make_unique<T>(
                     n += 1;
                 }
                 taken.insert(k, 1);
+                changed = true;
             }
         }
     }
+    changed
+}
+
+/// Refuses names that cannot exist on a Mac.
+pub(crate) fn check(name: &[u16]) -> Result<()> {
+    let impossible = |&c: &u16| c == b':' as u16 || c == b'/' as u16 || c == 0;
+    if name.is_empty() || name == [DOT] || name == [DOT, DOT] || name.iter().any(impossible) {
+        return Err(Error::InvalidName);
+    }
+    Ok(())
 }
 
 /// Checks a name typed on Windows and brings it into the form HFS+ stores.
 pub fn for_new_item(name: &[u16]) -> Result<Vec<u16>> {
-    if name.is_empty() || name == [DOT] || name == [DOT, DOT] {
-        return Err(Error::InvalidName);
-    }
-    if name.iter().any(|&c| c == b':' as u16 || c == b'/' as u16 || c == 0) {
-        return Err(Error::InvalidName);
-    }
+    check(name)?;
     decomposed(name)
 }
 

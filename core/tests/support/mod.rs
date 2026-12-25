@@ -3,18 +3,24 @@
 #![allow(dead_code)]
 
 pub mod apfs;
+pub mod blank;
+pub mod check;
 pub mod corestorage;
 pub mod crypt;
 pub mod image;
+pub mod trouble;
+pub mod work;
 
 use hfsplus::device::BlockDevice;
+use hfsplus::any;
 use hfsplus::fs::{Basics, FileSystem, Handle};
 use hfsplus::volume::Volume;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -27,11 +33,14 @@ pub struct MemDevice {
     data: RwLock<Vec<u8>>,
     log: Mutex<Option<Vec<Op>>>,
     pub broken: AtomicBool,
+    /// Seconds the computer has slept.
+    slept: AtomicU64,
 }
 
 impl MemDevice {
     pub fn new(data: Vec<u8>) -> Arc<Self> {
-        Arc::new(MemDevice { data: RwLock::new(data), log: Mutex::new(None), broken: AtomicBool::new(false) })
+        let (log, broken, slept) = (Mutex::new(None), AtomicBool::new(false), AtomicU64::new(0));
+        Arc::new(MemDevice { data: RwLock::new(data), log, broken, slept })
     }
     pub fn start_log(&self) {
         *self.log.lock().unwrap() = Some(Vec::new());
@@ -42,6 +51,13 @@ impl MemDevice {
     /// Puts other contents on the disk, as if somebody else had used it.
     pub fn replace(&self, data: Vec<u8>) {
         *self.data.write().unwrap() = data;
+    }
+    /// The computer sleeps. In the meantime, somebody else may put other contents on the disk.
+    pub fn sleep(&self, new: Option<Vec<u8>>) {
+        self.slept.fetch_add(60, Ordering::Relaxed);
+        if let Some(new) = new {
+            self.replace(new);
+        }
     }
     pub fn snapshot(&self) -> Vec<u8> {
         self.data.read().unwrap().clone()
@@ -84,6 +100,10 @@ impl BlockDevice for MemDevice {
         }
         Ok(())
     }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        let t = Duration::from_secs(self.slept.load(Ordering::Relaxed));
+        (t, t)
+    }
 }
 
 pub fn image(name: &str) -> Vec<u8> {
@@ -108,16 +128,20 @@ pub fn s(n: &[u16]) -> String {
 
 /// Shortcuts for paths written as ordinary text.
 pub trait Easy {
+    type Handle;
     fn put(&self, path: &str, data: &[u8]);
     fn get(&self, path: &str) -> Vec<u8>;
     fn mkdir(&self, path: &str);
     fn names(&self, path: &str) -> Vec<String>;
-    fn at(&self, path: &str) -> Handle;
+    fn at(&self, path: &str) -> Self::Handle;
     fn mv(&self, from: &str, to: &str);
     fn rm(&self, path: &str);
 }
 
-impl Easy for FileSystem {
+macro_rules! easy {
+    ($fs:ty, $handle:ty) => {
+impl Easy for $fs {
+    type Handle = $handle;
     fn put(&self, path: &str, data: &[u8]) {
         let h = match self.create(&w(path), false, &Basics::default()) {
             Ok((h, _)) => h,
@@ -154,7 +178,7 @@ impl Easy for FileSystem {
         list.sort();
         list
     }
-    fn at(&self, path: &str) -> Handle {
+    fn at(&self, path: &str) -> $handle {
         self.open(&w(path)).unwrap_or_else(|e| panic!("{path}: {e}")).0
     }
     fn mv(&self, from: &str, to: &str) {
@@ -165,6 +189,10 @@ impl Easy for FileSystem {
         self.delete(&w(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
     }
 }
+    };
+}
+easy!(FileSystem, Handle);
+easy!(any::FileSystem, any::Handle);
 
 /// Compresses a file like macOS does: the description of it, and the resource fork if the
 /// method keeps the contents there.
@@ -191,7 +219,11 @@ pub fn packed(method: u32, data: &[u8], pack: impl Fn(&[u8]) -> Vec<u8>) -> (Vec
             fork.resize(256, 0);
             fork.extend(len.to_be_bytes());
             fork.extend(body);
-            fork.extend([0; 50]);
+            // A list that only says that there is one resource, called "cmpf".
+            fork.extend([0; 24]);
+            fork.extend([0, 28, 0, 50, 0, 0]);
+            fork.extend(b"cmpf");
+            fork.extend([0, 0, 0, 10, 0, 1, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]);
         }
         _ => {
             let mut at = (chunks.len() as u32 + 1) * 4;
@@ -323,6 +355,12 @@ pub fn apm(parts: &[(&str, &[u8])]) -> Vec<u8> {
 /// Reproducible numbers that look random.
 pub struct Rng(pub u64);
 
+/// Where random numbers start. Other ones can be tried with the variable SEED.
+pub fn seed(usual: u64) -> u64 {
+    let other = std::env::var("SEED").ok().and_then(|s| s.parse::<u64>().ok());
+    usual + other.unwrap_or(0) * 1_000_003
+}
+
 impl Rng {
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -346,28 +384,67 @@ impl Rng {
 /// Lets Apple's checker look at images. `Err` holds its complaints. Without the checker, the
 /// images pass, unless HFS_REQUIRE_FSCK is set.
 pub fn fsck_all(images: &[(String, Vec<u8>)]) -> Result<(), String> {
+    judge("fsck.hfsplus", "-fn", |dir| {
+        for (name, data) in images {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+    })
+}
+
+/// The same for APFS with `apfsck` from the Linux tools for it. It only accepts containers with at
+/// least 512 MB, but they do not have to be full. If they were `ejected`, that has to be visible.
+pub fn apfsck_all(disks: &[(String, u64, blank::Contents)], ejected: bool) -> Result<(), String> {
+    judge("apfsck", if ejected { "-cuw" } else { "-uw" }, |dir| {
+        for (name, count, blocks) in disks {
+            use std::io::{Seek, SeekFrom, Write};
+            assert!(*count >= 131_072, "{name} is too small for apfsck");
+            let path = dir.join(name);
+            let mut f = std::fs::File::create(&path).unwrap();
+            if cfg!(windows) {
+                // Otherwise hundreds of megabytes with zeros would be written.
+                Command::new("fsutil").args(["sparse", "setflag"]).arg(&path).output().unwrap();
+            }
+            f.set_len(count * blank::SIZE as u64).unwrap();
+            let mut list: Vec<_> = blocks.iter().collect();
+            list.sort_by_key(|b| b.0);
+            for (no, b) in list {
+                f.seek(SeekFrom::Start(no * blank::SIZE as u64)).unwrap();
+                f.write_all(&b[..]).unwrap();
+            }
+        }
+    })
+}
+
+/// Lets a program look at all files that `fill` puts into a folder.
+fn judge(program: &str, options: &str, fill: impl FnOnce(&std::path::Path)) -> Result<(), String> {
     static RUN: AtomicU32 = AtomicU32::new(0);
     let id = format!("hfs-test-{}-{}", std::process::id(), RUN.fetch_add(1, Ordering::Relaxed));
     let dir = std::env::temp_dir().join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, data) in images {
-        std::fs::write(dir.join(name), data).unwrap();
+    fill(&dir);
+    if let Some(keep) = std::env::var_os("KEEP_IMAGES") {
+        // For a closer look with other tools.
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), PathBuf::from(&keep).join(f.file_name())).unwrap();
+        }
     }
-    let script = r#"command -v fsck.hfsplus >/dev/null || { echo MISSING; exit 0; }
-ls | xargs -P 8 -I{} sh -c 'fsck.hfsplus -fn "{}" >/tmp/$$.log 2>&1 || { echo "== {}"; cat /tmp/$$.log; }; rm -f /tmp/$$.log'
+    let script = r#"command -v PROGRAM >/dev/null || { echo MISSING; exit 0; }
+ls | xargs -P 8 -I{} sh -c 'PROGRAM OPTIONS "{}" >/tmp/$$.log 2>&1 || { echo "== {}: result $?"; cat /tmp/$$.log; }; rm -f /tmp/$$.log'
 echo CHECKED"#;
+    let script = &script.replace("PROGRAM", program).replace("OPTIONS", options);
     let run = if cfg!(windows) {
         let d = dir.to_string_lossy().replace('\\', "/");
         let d = format!("/mnt/{}{}", d[..1].to_lowercase(), &d[2..]);
-        Command::new("wsl.exe").env("WSL_UTF8", "1").args(["--cd", &d, "--", "sh", "-c", script]).output()
+        Command::new("wsl.exe").env("WSL_UTF8", "1").args(["--cd", &d, "-e", "sh", "-c", script]).output()
     } else {
         Command::new("sh").current_dir(&dir).args(["-c", script]).output()
     };
     let text = run.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     std::fs::remove_dir_all(&dir).unwrap();
     if !text.contains("CHECKED") {
-        assert!(std::env::var_os("HFS_REQUIRE_FSCK").is_none(), "fsck.hfsplus is not available: {text}");
-        eprintln!("fsck.hfsplus is not installed, so nothing but this program has checked the images");
+        assert!(std::env::var_os("HFS_REQUIRE_FSCK").is_none(), "{program} is not available: {text}");
+        eprintln!("{program} is not installed, so nothing but this program has checked the images");
         return Ok(());
     }
     if text.trim() == "CHECKED" { Ok(()) } else { Err(text) }

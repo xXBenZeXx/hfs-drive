@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Size of the blocks in the log. The label has it as well.
@@ -789,5 +790,8 @@ impl BlockDevice for Contents {
 
     fn flush(&self) -> io::Result<()> {
         self.dev.flush()
+    }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        self.dev.time_asleep()
     }
 }

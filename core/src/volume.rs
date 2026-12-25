@@ -4,7 +4,7 @@ use crate::btree::{AttrKey, BTree, CatalogKey, ExtentKey, ForkMap};
 use crate::bytes::*;
 use crate::cache::{MetaCache, PAGE};
 use crate::decmpfs::Fork;
-use crate::device::BlockDevice;
+use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::journal::Journal;
@@ -40,8 +40,10 @@ pub enum ReadOnly {
     Protected,
     /// Writing failed earlier, so nothing more is written.
     WriteFailed,
-    /// This program can only read APFS.
+    /// Writing to APFS was not switched on.
     Apfs,
+    /// Something about an APFS volume needs more care than this program can give.
+    ApfsSpecial,
     /// On an encrypted volume, it is not certain enough where everything belongs.
     Unconfirmed,
 }
@@ -55,7 +57,7 @@ pub(crate) enum JournalState {
 }
 
 pub struct Volume {
-    pub(crate) dev: Arc<dyn BlockDevice>,
+    pub(crate) dev: Arc<SameDisk>,
     /// Offset of the volume on its partition, not 0 only for wrapped volumes.
     pub(crate) base: u64,
     pub(crate) bs: u32,
@@ -159,6 +161,8 @@ impl Volume {
             base = u64::from(be16(&b, 28)) * 512 + u64::from(be16(&b, 126)) * unit;
             len = (u64::from(be16(&b, 128)) * unit).min(dev.size().saturating_sub(base));
         }
+        // The header changes with every use.
+        let dev = Arc::new(SameDisk::new(dev, &[(base + VOLUME_HEADER_OFFSET, VOLUME_HEADER_SIZE as u64)]));
         let (mut vh, header_ok) = read_header(&*dev, base, len)?;
         let mut read_only = if !write {
             Some(ReadOnly::Requested)

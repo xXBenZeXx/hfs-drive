@@ -10,43 +10,48 @@ use crate::error::{Error, Result};
 use std::sync::Arc;
 
 /// Number of the top folder.
-const ROOT: u64 = 2;
+pub(super) const ROOT: u64 = 2;
 /// Added to all numbers on a system volume that belongs together with a data volume.
 const SYSTEM_NUMBERS: u64 = 0x0800_0000_0000_0000;
 
 // Properties of a volume that change how it has to be read.
-const CASE_INSENSITIVE: u64 = 0x1;
-const NORMALIZATION_INSENSITIVE: u64 = 0x8;
+pub(super) const CASE_INSENSITIVE: u64 = 0x1;
+pub(super) const NORMALIZATION_INSENSITIVE: u64 = 0x8;
 const SEALED: u64 = 0x20;
 const KNOWN: u64 = 0x7F;
 
 /// The tree is found by position, not by a number.
-const PHYSICAL: u32 = 0x4000_0000;
+pub(super) const PHYSICAL: u32 = 0x4000_0000;
 
 // Kinds of records.
 const SNAPSHOT: u8 = 1;
-const INODE: u8 = 3;
-const ATTRIBUTE: u8 = 4;
-const EXTENT: u8 = 8;
-const NAME: u8 = 9;
+pub(super) const INODE: u8 = 3;
+pub(super) const ATTRIBUTE: u8 = 4;
+pub(super) const EXTENT: u8 = 8;
+pub(super) const NAME: u8 = 9;
 
 // Kinds of additional fields of an inode.
-const FINDER_INFO: u8 = 7;
-const CONTENTS: u8 = 8;
+pub(super) const FINDER_INFO: u8 = 7;
+pub(super) const CONTENTS: u8 = 8;
+/// The size a file had before it became longer. A Mac removes this when the new contents are safely on
+/// the disk. If it is still there, somebody has pulled out the drive before.
+pub(super) const PREVIOUS_SIZE: u8 = 5;
+/// The same for a file that became shorter: some of what is behind its end may still be there.
+pub(super) const BEING_SHORTENED: u64 = 0x80;
 
-const UNCOMPRESSED_SIZE_KNOWN: u64 = 0x40000;
+pub(super) const UNCOMPRESSED_SIZE_KNOWN: u64 = 0x40000;
 
 // Marks from the Mac, as in its <sys/stat.h>.
-const USER_IMMUTABLE: u32 = 0x2;
-const COMPRESSED: u32 = 0x20;
-const HIDDEN: u32 = 0x8000;
+pub(super) const USER_IMMUTABLE: u32 = 0x2;
+pub(super) const COMPRESSED: u32 = 0x20;
+pub(super) const HIDDEN: u32 = 0x8000;
 const SYSTEM_IMMUTABLE: u32 = 0x2_0000;
 const DATALESS: u32 = 0x4000_0000;
 /// The same as [`HIDDEN`], for the Finder.
-const INVISIBLE: u16 = 0x4000;
+pub(super) const INVISIBLE: u16 = 0x4000;
 
 const LINK_TARGET: &str = "com.apple.fs.symlink";
-const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+pub(super) const RESOURCE_FORK: &str = "com.apple.ResourceFork";
 /// Snapshots without contents, and those that are just being deleted.
 const SNAPSHOT_UNUSABLE: u32 = 0x1 | 0x2;
 /// Time Machine deletes old ones long before there are so many.
@@ -59,13 +64,13 @@ fn damaged(what: &str) -> Error {
 }
 
 /// Number and kind of the record a key belongs to.
-fn owner(key: &[u8]) -> (u64, u8) {
+pub(super) fn owner(key: &[u8]) -> (u64, u8) {
     let v = le64(key, 0);
     (v & 0x0FFF_FFFF_FFFF_FFFF, (v >> 60) as u8)
 }
 
 /// Text on disk may end with a zero.
-fn text(raw: &[u8]) -> String {
+pub(super) fn text(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
@@ -84,7 +89,7 @@ pub struct Inode {
     pub id: u64,
     pub parent: u64,
     /// Number under which the contents are found. Copies can share them.
-    stream: u64,
+    pub(super) stream: u64,
     pub created: u64,
     pub modified: u64,
     pub changed: u64,
@@ -95,12 +100,21 @@ pub struct Inode {
     /// Size of the contents, and of the space they take up.
     pub size: u64,
     pub allocated: u64,
+    /// A Mac was interrupted while the size changed. Contents behind the end have to go first.
+    pub(super) is_unfinished: bool,
     unpacked: Option<u64>,
+    /// How many names a file has.
+    names: u32,
 }
 
 impl Inode {
     pub fn is_folder(&self) -> bool {
         self.mode & 0o170000 == 0o040000
+    }
+    /// Neither a folder nor a link, and not one of the special files of Unix: a pipe, a socket or a
+    /// device. Those have no contents.
+    pub fn is_ordinary_file(&self) -> bool {
+        self.mode & 0o170000 == 0o100000
     }
     pub fn is_link(&self) -> bool {
         self.mode & 0o170000 == 0o120000
@@ -119,8 +133,11 @@ impl Inode {
     pub fn is_compressed(&self) -> bool {
         self.marks & COMPRESSED != 0 && !self.is_folder() && !self.is_dataless()
     }
+    pub fn has_several_names(&self) -> bool {
+        !self.is_folder() && self.names > 1
+    }
 
-    fn parse(id: u64, v: &[u8]) -> Result<Inode> {
+    pub(super) fn parse(id: u64, v: &[u8]) -> Result<Inode> {
         if v.len() < 92 {
             return Err(damaged("impossible description of a file"));
         }
@@ -137,7 +154,9 @@ impl Inode {
             finder: 0,
             size: 0,
             allocated: 0,
+            is_unfinished: le64(v, 48) & BEING_SHORTENED != 0,
             unpacked: (le64(v, 48) & UNCOMPRESSED_SIZE_KNOWN != 0).then(|| le64(v, 84)),
+            names: le32(v, 56),
         };
         if v.len() < 96 {
             return Ok(inode);
@@ -145,6 +164,7 @@ impl Inode {
         // A list with kind and size of each field comes first, then the fields.
         let count = usize::from(le16(v, 92));
         let mut at = 96 + count * 4;
+        let mut previous = None;
         for i in 0..count {
             let Some(e) = v.get(96 + i * 4..100 + i * 4) else { return Err(damaged("impossible list of fields")) };
             let len = usize::from(le16(e, 2));
@@ -152,9 +172,14 @@ impl Inode {
             match e[0] {
                 CONTENTS if len >= 16 => (inode.size, inode.allocated) = (le64(field, 0), le64(field, 8)),
                 FINDER_INFO if len >= 10 => inode.finder = be16(field, 8),
+                PREVIOUS_SIZE if len >= 8 => previous = Some(le64(field, 0)),
                 _ => {}
             }
             at += len.next_multiple_of(8);
+        }
+        // A Mac does the same: what came after this size may never have been written.
+        if let Some(size) = previous {
+            (inode.size, inode.is_unfinished) = (inode.size.min(size), true);
         }
         Ok(inode)
     }
@@ -179,6 +204,42 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Takes over how the parts around a range look now: position, length and first block of each.
+    pub(super) fn replace(&mut self, parts: &[(u64, u64, u64)], size: u64) {
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            (self.extents, self.size) = (Vec::new(), size);
+            return;
+        };
+        let from = self.extents.partition_point(|e| e.at + e.len <= first.0);
+        let to = self.extents.partition_point(|e| e.at < last.0 + last.1);
+        self.extents.splice(from..to, parts.iter().map(|&(at, len, block)| Extent { at, len, block, encrypted_at: block }));
+        self.size = size;
+    }
+
+    /// Forgets everything behind a position between two parts.
+    pub(super) fn cut(&mut self, end: u64) {
+        self.extents.truncate(self.extents.partition_point(|e| e.at < end));
+    }
+
+    /// Where the contents end, including the unused rest of the last block.
+    pub(super) fn end(&self) -> u64 {
+        self.extents.last().map_or(0, |e| e.at + e.len)
+    }
+
+    /// The stretch of blocks at a position: the first one, and how many follow in the same part. The
+    /// first one is 0 for a hole.
+    pub(super) fn blocks_at(&self, at: u64) -> Option<(u64, u64)> {
+        let size = u64::from(self.blocks.size());
+        let e = self.extents.get(self.extents.partition_point(|e| e.at + e.len <= at)).filter(|e| e.at <= at)?;
+        let skipped = (at - e.at) / size;
+        Some((if e.block == 0 { 0 } else { e.block + skipped }, e.len / size - skipped))
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn parts(&self) -> Vec<(u64, u64, u64)> {
+        self.extents.iter().map(|e| (e.at, e.len, e.block)).collect()
+    }
+
     /// Reads a range that lies inside the stream.
     pub fn read(&self, mut off: u64, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
@@ -256,11 +317,15 @@ pub struct Snapshot {
     superblock: u64,
 }
 
+#[derive(Clone)]
 pub struct Volume {
-    blocks: Arc<Blocks>,
-    head: Header,
-    map: Arc<ObjectMap>,
-    tree: Tree,
+    pub(super) blocks: Arc<Blocks>,
+    pub(super) head: Header,
+    pub(super) map: Arc<ObjectMap>,
+    pub(super) tree: Tree,
+    /// Which blocks are in use, and by whom. Only needed for changes.
+    pub(super) used: Option<Tree>,
+    pub(super) changed: bool,
     /// Sealed volumes keep the places of all contents in a separate tree.
     extents: Option<Tree>,
     cipher: Option<Arc<Cipher>>,
@@ -270,10 +335,11 @@ pub struct Volume {
 impl Volume {
     /// The key is only needed for encrypted volumes, see [`Container::unlock`].
     pub fn open(container: &Container, index: usize, key: Option<&Key>) -> Result<Volume> {
-        Volume::new(container, container.volume(index)?, key)
+        Volume::new(&container.blocks, container.xid(), container.volume(index)?, key)
     }
 
-    pub(super) fn new(container: &Container, head: Header, key: Option<&Key>) -> Result<Volume> {
+    /// `xid` is the number of the last change of the container.
+    pub(super) fn new(blocks: &Arc<Blocks>, xid: u64, head: Header, key: Option<&Key>) -> Result<Volume> {
         Volume::check(&head)?;
         if head.is_half_encrypted() {
             return Err(Error::HalfEncrypted);
@@ -283,12 +349,12 @@ impl Volume {
         }
         let key = key.filter(|k| head.is_encrypted() && k.is_for(&head.uuid()));
         let cipher = key.map(|k| Arc::new(Cipher::new(k, UNIT)));
-        let map = ObjectMap::open(&container.blocks, le64(&head.0, 128), container.xid(), cipher.clone())?;
+        let map = ObjectMap::open(blocks, le64(&head.0, 128), xid, cipher.clone())?;
         if head.is_encrypted() && cipher.is_none() {
             // Up to here, everything can be checked without a key.
             return Err(Error::Encrypted);
         }
-        Volume::with(&container.blocks, head, map, cipher)
+        Volume::with(blocks, head, map, cipher)
     }
 
     fn check(head: &Header) -> Result<()> {
@@ -307,7 +373,7 @@ impl Volume {
             _ => Some(Volume::tree(blocks, &map, le64(&head.0, 1032), le32(&head.0, 1040))?),
         };
         let tree = Volume::tree(blocks, &map, le64(&head.0, 136), le32(&head.0, 116))?;
-        let mut v = Volume { blocks: blocks.clone(), head, map, tree, extents, cipher, root: ROOT };
+        let mut v = Volume { blocks: blocks.clone(), head, map, tree, used: None, changed: false, extents, cipher, root: ROOT };
         if let Err(Error::NotFound) = v.inode(ROOT) {
             v.root |= SYSTEM_NUMBERS;
             v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
@@ -368,7 +434,7 @@ impl Volume {
     }
 
     /// Goes through all records of one kind that belong to an object.
-    fn each(&self, id: u64, kind: u8, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+    pub(super) fn each(&self, id: u64, kind: u8, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
         let mut records = self.tree.from(|k| owner(k) < (id, kind))?;
         while let Some(r) = records.next()? {
             if owner(r.key()) != (id, kind) {

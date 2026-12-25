@@ -7,6 +7,7 @@
 use crate::btree::{AttrKey, BTree, CatalogKey, ExtentKey, ForkMap};
 use crate::bytes::*;
 use crate::cache::PAGE;
+use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::journal::Journal;
@@ -188,7 +189,7 @@ impl Volume {
         let runs = self.cache.dirty_runs();
         // File contents first. Otherwise a file could point to blocks that were never written.
         self.dev.flush()?;
-        let in_place = |dev: &dyn crate::device::BlockDevice| -> Result<()> {
+        let in_place = |dev: &dyn BlockDevice| -> Result<()> {
             for (off, data) in &runs {
                 dev.write_at(*off, data)?;
             }
@@ -247,8 +248,8 @@ impl Volume {
         if self.commit().is_ok() && self.read_only.is_none() {
             self.vh.set_attributes(self.vh.attributes() | ATTR_INCONSISTENT);
             let _ = self.write_header(false);
+            self.read_only = Some(ReadOnly::MarkedDamaged);
         }
-        self.read_only = Some(ReadOnly::MarkedDamaged);
     }
 
     /// Changes are waiting to be committed, or the volume is still marked as in use.
@@ -576,21 +577,30 @@ impl Volume {
         self.change(|v| v.remove_now(&item))
     }
 
-    /// Frees most of a large file in advance and in several steps, because all of it at once
+    /// The contents that would disappear with a file and are so large that freeing them in a single step
     /// might not fit into the journal.
-    fn give_back_most(&mut self, item: &Item) -> Result<()> {
+    fn large_contents(&mut self, item: &Item) -> Result<Vec<(u32, ForkKind, ForkMap)>> {
+        let mut found = Vec::new();
         if item.rec.is_folder() {
-            return Ok(());
+            return Ok(found);
         }
         let target = self.follow_hard_link(item.clone())?;
         if target.link.is_some() && target.rec.special() > 1 {
-            return Ok(());
+            return Ok(found);
         }
         for kind in [ForkKind::Data, ForkKind::Resource] {
-            let mut map = self.map(target.rec.id(), kind, &target.rec.fork(kind))?;
+            let map = self.map(target.rec.id(), kind, &target.rec.fork(kind))?;
             if map.blocks > STEP_BLOCKS || map.runs.len() > STEP_RUNS {
-                self.shrink(target.rec.id(), kind, &mut map, 0)?;
+                found.push((target.rec.id(), kind, map));
             }
+        }
+        Ok(found)
+    }
+
+    /// Frees most of a large file in advance and in several steps.
+    fn give_back_most(&mut self, item: &Item) -> Result<()> {
+        for (id, kind, mut map) in self.large_contents(item)? {
+            self.shrink(id, kind, &mut map, 0)?;
         }
         Ok(())
     }
@@ -736,6 +746,7 @@ impl Volume {
             }
         }
         let target = self.find(to.0, to.1)?.filter(|t| t.rec.id() != id);
+        let mut aside = None;
         if let Some(t) = &target {
             if !replace {
                 return Err(Error::Exists);
@@ -743,32 +754,46 @@ impl Volume {
             if t.rec.is_folder() != item.rec.is_folder() {
                 return Err(if t.rec.is_folder() { Error::IsADirectory } else { Error::NotADirectory });
             }
-            self.give_back_most(t)?;
+            if !self.large_contents(t)?.is_empty() {
+                // It cannot disappear in the same step, so it only gets out of the way.
+                aside = Some(format!(".hfsdrive-replaced-{}", t.rec.id()).encode_utf16().collect::<Vec<u16>>());
+            }
         }
         self.change(|v| {
-            if let Some(t) = &target {
-                v.remove_now(t)?;
+            match (&target, &aside) {
+                (Some(t), Some(name)) => v.move_now(t.rec.id(), to, (to.0, name))?,
+                (Some(t), None) => v.remove_now(t)?,
+                (None, _) => {}
             }
-            v.reserve(Tree::Catalog, 4)?;
-            let now = mac_now();
-            let old = v.key(from.0, from.1);
-            let mut data = v.catalog.remove(&mut v.cache, &old)?;
-            let mut rec = Record::parse(&data)?;
-            rec.set_attribute_date(now);
-            data[..rec.raw().len()].copy_from_slice(rec.raw());
-            let new = v.key(to.0, to.1);
-            v.catalog.insert(&mut v.cache, &new, &data)?;
-            v.remove_thread(id)?;
-            let thread = Thread { folder: rec.is_folder(), parent: to.0, name: to.1.to_vec() };
-            v.catalog.insert(&mut v.cache, &CatalogKey::thread(id), &thread.encode())?;
-            let folders = i32::from(rec.is_folder());
-            if from.0 == to.0 {
-                v.touch_folder(to.0, 0, 0, now)
-            } else {
-                v.touch_folder(from.0, -1, -folders, now)?;
-                v.touch_folder(to.0, 1, folders, now)
-            }
-        })
+            v.move_now(id, from, to)
+        })?;
+        if let Some(name) = aside {
+            // The new file is there, and that is what counts. At worst, some space stays in use.
+            let _ = self.remove(to.0, &name);
+        }
+        Ok(())
+    }
+
+    fn move_now(&mut self, id: u32, from: (u32, &[u16]), to: (u32, &[u16])) -> Result<()> {
+        self.reserve(Tree::Catalog, 4)?;
+        let now = mac_now();
+        let old = self.key(from.0, from.1);
+        let mut data = self.catalog.remove(&mut self.cache, &old)?;
+        let mut rec = Record::parse(&data)?;
+        rec.set_attribute_date(now);
+        data[..rec.raw().len()].copy_from_slice(rec.raw());
+        let new = self.key(to.0, to.1);
+        self.catalog.insert(&mut self.cache, &new, &data)?;
+        self.remove_thread(id)?;
+        let thread = Thread { folder: rec.is_folder(), parent: to.0, name: to.1.to_vec() };
+        self.catalog.insert(&mut self.cache, &CatalogKey::thread(id), &thread.encode())?;
+        let folders = i32::from(rec.is_folder());
+        if from.0 == to.0 {
+            self.touch_folder(to.0, 0, 0, now)
+        } else {
+            self.touch_folder(from.0, -1, -folders, now)?;
+            self.touch_folder(to.0, 1, folders, now)
+        }
     }
 
     /// Renames the volume.

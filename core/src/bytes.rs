@@ -24,6 +24,18 @@ pub fn le64(b: &[u8], o: usize) -> u64 {
     u64::from(le32(b, o)) | (u64::from(le32(b, o + 4)) << 32)
 }
 
+pub fn put_le16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+pub fn put_le32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+pub fn put_le64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+
 pub fn put_be16(b: &mut [u8], o: usize, v: u16) {
     b[o..o + 2].copy_from_slice(&v.to_be_bytes());
 }

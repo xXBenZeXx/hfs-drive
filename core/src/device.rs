@@ -3,7 +3,9 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Something that can be read and written in place, like a disk.
 /// Offsets and lengths may be arbitrary, the implementation takes care of sectors.
@@ -19,6 +21,11 @@ pub trait BlockDevice: Send + Sync {
     /// Returns once everything written so far has really reached the medium.
     fn flush(&self) -> io::Result<()> {
         Ok(())
+    }
+    /// How long the computer has slept since it was started, at least and at most. In that time, somebody
+    /// may have used the disk on another computer.
+    fn time_asleep(&self) -> (Duration, Duration) {
+        (Duration::ZERO, Duration::ZERO)
     }
 }
 
@@ -135,6 +142,178 @@ impl BlockDevice for SubDevice {
     fn flush(&self) -> io::Result<()> {
         self.inner.flush()
     }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        self.inner.time_asleep()
+    }
+}
+
+/// Places are compared in parts of this size. None of them is ever written halfway.
+const SECTOR: usize = 512;
+/// How much of them is read at once.
+const PIECE: u64 = 64 * 1024;
+
+/// A place on a disk, and what is there.
+struct Mark {
+    at: u64,
+    now: Vec<u8>,
+    /// The same, except while it is being written. Until that is done, it can be the one or the other.
+    before: Vec<u8>,
+}
+
+/// What is known about a disk.
+struct Known {
+    /// These places look different whenever somebody else has written to the file system.
+    marks: Mutex<Vec<Mark>>,
+    /// The time asleep, in nanoseconds, when they were compared.
+    compared: AtomicU64,
+    /// Somebody else has used the disk. There is no way back.
+    changed: AtomicBool,
+}
+
+/// The disk below a file system. While the computer sleeps, somebody may use the disk on a Mac, and nothing
+/// tells this program about it. What it knows is wrong then, and the next write would destroy something.
+/// So nobody gets to the disk after a sleep before it is certain that it is still the same.
+pub struct SameDisk {
+    inner: Arc<dyn BlockDevice>,
+    known: Arc<Known>,
+    /// Nothing may be written any more.
+    closed: AtomicBool,
+}
+
+fn nanoseconds(d: Duration) -> u64 {
+    d.as_nanos() as u64
+}
+
+impl SameDisk {
+    /// `places` are positions and lengths. If one of them cannot be read, the disk counts as a different one
+    /// after every sleep.
+    pub fn new(inner: Arc<dyn BlockDevice>, places: &[(u64, u64)]) -> SameDisk {
+        let compared = AtomicU64::new(nanoseconds(inner.time_asleep().1));
+        let read = |at: u64, end: u64| {
+            let mut now = vec![0; PIECE.min(end - at) as usize];
+            inner.read_at(at, &mut now).map(|()| Mark { at, before: now.clone(), now })
+        };
+        let all = places.iter().flat_map(|&(at, len)| (at..at + len).step_by(PIECE as usize).map(move |i| (i, at + len)));
+        let marks = all.map(|(at, end)| read(at, end)).collect::<io::Result<Vec<Mark>>>().unwrap_or_default();
+        let known = Known { marks: Mutex::new(marks), compared, changed: AtomicBool::new(false) };
+        SameDisk { inner, known: Arc::new(known), closed: AtomicBool::new(false) }
+    }
+
+    /// The same disk, opened once more. Each of them knows what the other one has written.
+    pub fn again(&self, inner: Arc<dyn BlockDevice>) -> SameDisk {
+        SameDisk { inner, known: self.known.clone(), closed: AtomicBool::new(false) }
+    }
+
+    /// The disk without any of this, for looking at what somebody else has done with it.
+    pub fn below(&self) -> &Arc<dyn BlockDevice> {
+        &self.inner
+    }
+
+    /// Compares the disk with what is known about it. An error means that it does not answer.
+    pub fn is_same(&self) -> io::Result<bool> {
+        self.compare(&self.marks())
+    }
+
+    /// Somebody has noticed that it is not. From then on, nobody gets to the disk any more.
+    pub fn is_outdated(&self) -> bool {
+        self.known.changed.load(Ordering::Relaxed)
+    }
+
+    /// Whatever happens, nothing more is written.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    fn marks(&self) -> MutexGuard<'_, Vec<Mark>> {
+        self.known.marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn compare(&self, marks: &[Mark]) -> io::Result<bool> {
+        // If the computer falls asleep while this runs, the next one has to compare again.
+        let asleep = nanoseconds(self.inner.time_asleep().1);
+        let mut same = !self.is_outdated() && !marks.is_empty();
+        let mut found = vec![0; PIECE as usize];
+        for m in marks {
+            if !same {
+                break;
+            }
+            let found = &mut found[..m.now.len()];
+            self.inner.read_at(m.at, found)?;
+            let known = m.now.chunks(SECTOR).zip(m.before.chunks(SECTOR));
+            same = found.chunks(SECTOR).zip(known).all(|(f, (now, before))| f == now || f == before);
+        }
+        if same {
+            self.known.compared.store(asleep, Ordering::Relaxed);
+        } else {
+            self.known.changed.store(true, Ordering::Relaxed);
+        }
+        Ok(same)
+    }
+
+    fn has_slept(&self) -> bool {
+        nanoseconds(self.inner.time_asleep().0) > self.known.compared.load(Ordering::Relaxed)
+    }
+
+    /// Fails if somebody else has used the disk.
+    fn check(&self) -> io::Result<()> {
+        if self.has_slept() {
+            let marks = self.marks();
+            // Others may have waited for the same thing.
+            if self.has_slept() {
+                self.compare(&marks)?;
+            }
+        }
+        if self.is_outdated() {
+            return Err(io::Error::other("the drive was used on another computer in the meantime"));
+        }
+        Ok(())
+    }
+
+    /// Takes over what is written to one of the places.
+    fn note(&self, offset: u64, data: &[u8], is_done: bool) {
+        let end = offset + data.len() as u64;
+        for m in self.marks().iter_mut() {
+            let (from, to) = (offset.max(m.at), end.min(m.at + m.now.len() as u64));
+            if from < to {
+                let place = (from - m.at) as usize..(to - m.at) as usize;
+                let known = if is_done { &mut m.before } else { &mut m.now };
+                known[place].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+            }
+        }
+    }
+}
+
+impl BlockDevice for SameDisk {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.check()?;
+        self.inner.read_at(offset, buf)?;
+        self.check()
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(io::Error::other("nothing is written to this drive any more"));
+        }
+        self.check()?;
+        self.note(offset, buf, false);
+        self.inner.write_at(offset, buf)?;
+        self.note(offset, buf, true);
+        // The computer may have slept in the middle of it.
+        self.check()
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.check()?;
+        self.inner.flush()?;
+        self.check()
+    }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        self.inner.time_asleep()
+    }
 }
 
 /// What a real disk driver offers: only whole sectors, from memory on a sector boundary.
@@ -144,6 +323,8 @@ pub trait SectorIo: Send + Sync {
     fn read_sectors(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_sectors(&self, offset: u64, buf: &[u8]) -> io::Result<()>;
     fn flush(&self) -> io::Result<()>;
+    /// See [`BlockDevice::time_asleep`].
+    fn time_asleep(&self) -> (Duration, Duration);
 }
 
 /// Largest single transfer passed to a disk driver.
@@ -156,7 +337,7 @@ pub struct AlignedDevice<T> {
     io: T,
     /// Partial sectors are read, changed and written back. Two of those at once on the
     /// same sector would lose one change.
-    partial: std::sync::Mutex<()>,
+    partial: Mutex<()>,
 }
 
 struct AlignedBuf {
@@ -178,7 +359,7 @@ impl AlignedBuf {
 
 impl<T: SectorIo> AlignedDevice<T> {
     pub fn new(io: T) -> Self {
-        AlignedDevice { io, partial: std::sync::Mutex::new(()) }
+        AlignedDevice { io, partial: Mutex::new(()) }
     }
     pub fn inner(&self) -> &T {
         &self.io
@@ -254,5 +435,170 @@ impl<T: SectorIo> BlockDevice for AlignedDevice<T> {
 
     fn flush(&self) -> io::Result<()> {
         self.io.flush()
+    }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        self.io.time_asleep()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk of a computer that sleeps when a test wants it to.
+    struct Stick {
+        data: Mutex<Vec<u8>>,
+        slept: AtomicU64,
+        is_gone: AtomicBool,
+        /// Falls asleep in the middle of the next write, before or after the data arrive.
+        sleeps_in: Mutex<Option<bool>>,
+        writes: AtomicU64,
+    }
+
+    impl Stick {
+        fn new() -> Arc<Stick> {
+            Arc::new(Stick {
+                data: Mutex::new((0..200_000).map(|i| (i % 251) as u8).collect()),
+                slept: AtomicU64::new(0),
+                is_gone: AtomicBool::new(false),
+                sleeps_in: Mutex::new(None),
+                writes: AtomicU64::new(0),
+            })
+        }
+        fn sleep(&self) {
+            self.slept.fetch_add(5, Ordering::Relaxed);
+        }
+        fn change(&self, at: usize) {
+            self.data.lock().unwrap()[at] ^= 1;
+        }
+    }
+
+    impl BlockDevice for Stick {
+        fn size(&self) -> u64 {
+            200_000
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if self.is_gone.load(Ordering::Relaxed) {
+                return Err(io::Error::other("no answer"));
+            }
+            check_range(offset, buf.len(), self.size())?;
+            buf.copy_from_slice(&self.data.lock().unwrap()[offset as usize..][..buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            let sleeps = self.sleeps_in.lock().unwrap().take();
+            if sleeps == Some(true) {
+                self.sleep();
+                return Err(io::Error::other("lost"));
+            }
+            self.data.lock().unwrap()[offset as usize..][..buf.len()].copy_from_slice(buf);
+            if sleeps.is_some() {
+                self.sleep();
+            }
+            Ok(())
+        }
+        fn time_asleep(&self) -> (Duration, Duration) {
+            let t = Duration::from_secs(self.slept.load(Ordering::Relaxed));
+            (t, t + Duration::from_millis(10))
+        }
+    }
+
+    const PLACES: [(u64, u64); 2] = [(1024, 512), (4096, 150_000)];
+
+    #[test]
+    fn nothing_happens_to_a_disk_that_was_used_elsewhere() {
+        for (at, matters) in [(1024, true), (1535, true), (1536, false), (4096, true), (154_095, true), (154_096, false)] {
+            let stick = Stick::new();
+            let disk = SameDisk::new(stick.clone(), &PLACES);
+            disk.write_at(1000, &[1; 100]).unwrap();
+            disk.write_at(4000, &[2; 100_000]).unwrap();
+            // What came from here is no surprise.
+            stick.sleep();
+            disk.write_at(1500, &[3; 10]).unwrap();
+            assert!(disk.is_same().unwrap());
+            let writes = stick.writes.load(Ordering::Relaxed);
+            // As long as the computer is awake, nobody else can have the disk.
+            stick.change(at);
+            disk.read_at(0, &mut [0; 10]).unwrap();
+            stick.sleep();
+            assert!(!disk.is_outdated());
+            if !matters {
+                disk.write_at(0, &[4; 10]).unwrap();
+                continue;
+            }
+            assert!(disk.write_at(0, &[4; 10]).is_err() && disk.read_at(0, &mut [0; 10]).is_err() && disk.flush().is_err());
+            assert!(!disk.is_same().unwrap() && disk.is_outdated());
+            // Even if it looks the same again.
+            stick.change(at);
+            assert!(!disk.is_same().unwrap() && disk.write_at(0, &[4; 10]).is_err());
+            assert_eq!(stick.writes.load(Ordering::Relaxed), writes);
+            disk.below().read_at(0, &mut [0; 10]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_disk_can_need_a_while_after_a_sleep() {
+        let stick = Stick::new();
+        let disk = SameDisk::new(stick.clone(), &PLACES);
+        stick.sleep();
+        stick.is_gone.store(true, Ordering::Relaxed);
+        assert!(disk.write_at(0, &[1]).is_err() && disk.is_same().is_err());
+        assert_eq!(stick.writes.load(Ordering::Relaxed), 0);
+        stick.is_gone.store(false, Ordering::Relaxed);
+        disk.write_at(0, &[1]).unwrap();
+        disk.close();
+        assert!(disk.write_at(0, &[1]).is_err());
+        disk.read_at(0, &mut [0; 10]).unwrap();
+        // Without anything to compare, nothing is certain.
+        assert!(!SameDisk::new(stick.clone(), &[]).is_same().unwrap());
+        assert!(!SameDisk::new(stick.clone(), &[(1024, 512), (199_000, 2000)]).is_same().unwrap());
+        stick.is_gone.store(true, Ordering::Relaxed);
+        let blind = SameDisk::new(stick.clone(), &PLACES);
+        stick.is_gone.store(false, Ordering::Relaxed);
+        assert!(!blind.is_same().unwrap());
+    }
+
+    #[test]
+    fn a_disk_that_is_open_twice() {
+        let stick = Stick::new();
+        let one = SameDisk::new(stick.clone(), &PLACES);
+        let two = one.again(stick.clone());
+        one.write_at(5000, &[1; 3000]).unwrap();
+        two.write_at(1024, &[2; 512]).unwrap();
+        stick.sleep();
+        assert!(one.is_same().unwrap() && two.is_same().unwrap());
+        one.close();
+        two.write_at(6000, &[3; 3000]).unwrap();
+        stick.sleep();
+        one.read_at(0, &mut [0; 10]).unwrap();
+        stick.change(6000);
+        stick.sleep();
+        assert!(two.read_at(0, &mut [0; 10]).is_err() && one.is_outdated() && !one.is_same().unwrap());
+    }
+
+    #[test]
+    fn falling_asleep_in_the_middle_of_a_write() {
+        for arrives in [true, false] {
+            let stick = Stick::new();
+            let disk = SameDisk::new(stick.clone(), &PLACES);
+            *stick.sleeps_in.lock().unwrap() = Some(!arrives);
+            assert_eq!(disk.write_at(5000, &[9; 3000]).is_ok(), arrives);
+            // The place is the old one or the new one, and both come from here.
+            assert!(disk.is_same().unwrap());
+            stick.sleep();
+            disk.write_at(5000, &[8; 3000]).unwrap();
+            stick.sleep();
+            assert!(disk.is_same().unwrap());
+        }
+        // If it was used elsewhere in exactly this moment, at least nobody is told that all is well.
+        let stick = Stick::new();
+        let disk = SameDisk::new(stick.clone(), &PLACES);
+        *stick.sleeps_in.lock().unwrap() = Some(false);
+        stick.change(1024);
+        assert!(disk.write_at(100_000, &[9; 3000]).is_err());
     }
 }

@@ -1,0 +1,49 @@
+# Lets macOS judge what HFS Drive writes. Only starts by hand.
+name: Mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      macs:
+        description: Which Macs
+        default: '["macos-26"]'
+      parts:
+        description: Some of rounds, interrupted, hfs and random, or nothing for all of them
+        default: ""
+      minutes:
+        description: Go on with random work until so many minutes are over
+        default: "0"
+      seed:
+        description: A number for everything that is random
+        default: "1"
+
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  judge:
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: ${{ fromJSON(inputs.macs) }}
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: cargo test -p hfsplus --lib --test apfs_for_mac --test hfs_for_mac --no-run
+      - name: Let macOS judge
+        run: bash mac/run.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.mac }}
+          PARTS: ${{ inputs.parts }}
+          MINUTES: ${{ inputs.minutes }}
+          SEED: ${{ inputs.seed }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ matrix.mac }}-${{ inputs.seed }}
+          path: ${{ runner.temp }}/hfs-drive/report
+          retention-days: 3

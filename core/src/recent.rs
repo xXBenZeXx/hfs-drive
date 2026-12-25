@@ -24,13 +24,22 @@ impl<V: Clone, K: Copy + Eq + Hash> Recent<V, K> {
         self.put(key, v.clone(), weight);
         Some(v)
     }
+    /// Forgets something that is not true any more.
+    pub fn remove(&mut self, key: K) {
+        if let Some((_, weight)) = self.young.remove(&key) {
+            self.weight -= weight;
+        }
+        self.old.remove(&key);
+    }
     pub fn put(&mut self, key: K, value: V, weight: usize) {
         if self.weight + weight > self.limit {
             self.old = std::mem::take(&mut self.young);
             self.weight = 0;
         }
         self.weight += weight;
-        self.young.insert(key, (value, weight));
+        if let Some((_, before)) = self.young.insert(key, (value, weight)) {
+            self.weight -= before;
+        }
     }
 }
 
@@ -50,5 +59,10 @@ mod tests {
         r.put(4, 40, 1);
         r.put(5, 50, 1);
         assert_eq!((r.get(0), r.get(1), r.get(5)), (Some(0), None, Some(50)));
+        r.put(5, 55, 1);
+        assert_eq!(r.get(5), Some(55));
+        r.remove(5);
+        r.remove(4);
+        assert_eq!((r.get(4), r.get(5), r.weight), (None, None, 1));
     }
 }

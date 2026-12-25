@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use support::blank::{Contents, SIZE, blank, store, volume};
 use support::corestorage::{Partition, Plan};
 use support::crypt::Encryption;
 use support::*;
@@ -46,6 +47,15 @@ impl Test {
         let c = hfsplus::any::Container::open(dev.clone(), &scan(&*dev).unwrap()[0]).unwrap();
         let fs = c.open_volume(0, Some(&c.unlock(0, "geheim").unwrap()), true).unwrap();
         Test { layer: Some(layer), ..Test::with(dev, fs) }
+    }
+    /// An empty APFS volume with this many blocks.
+    fn new_apfs(count: usize) -> Test {
+        let mut data = vec![0; count * SIZE];
+        let blocks = blank(count as u64, &[volume("Test Mac")]).contents();
+        blocks.iter().for_each(|(no, b)| data[*no as usize * SIZE..][..SIZE].copy_from_slice(&b[..]));
+        let dev = MemDevice::new(data);
+        let c = hfsplus::any::Container::open(dev.clone(), &scan(&*dev).unwrap()[0]).unwrap();
+        Test::with(dev, c.open_volume(0, None, true).unwrap())
     }
     fn apfs(data: Vec<u8>, number: usize, password: Option<&str>) -> Test {
         let dev = MemDevice::new(data);
@@ -79,9 +89,27 @@ impl Test {
             assert!(layer.is_untouched(&data));
             data = layer.open(&data);
         }
-        fsck("ejected", data.clone());
+        judge(&data);
         data
     }
+}
+
+/// Apple's checker looks at HFS+ volumes, and one of our own at APFS.
+fn judge(data: &[u8]) {
+    if &data[32..36] != b"NXSB" {
+        return fsck("ejected", data.to_vec());
+    }
+    let mut contents = Contents::new();
+    for (i, b) in data.chunks(SIZE).enumerate().filter(|(_, b)| b.iter().any(|&x| x != 0)) {
+        store(&mut contents, (i * SIZE) as u64, b);
+    }
+    check::check((data.len() / SIZE) as u64, &contents).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Opens a volume again without write access.
+fn reopen(data: Vec<u8>) -> FileSystem {
+    let dev = MemDevice::new(data);
+    if dev.snapshot()[32..36] == *b"NXSB" { FileSystem::open_apfs(dev, 0, None) } else { FileSystem::open_volume(dev, false) }.unwrap()
 }
 
 fn list(p: &Path) -> Vec<String> {
@@ -106,7 +134,15 @@ fn final_path(f: &File) -> String {
 
 #[test]
 fn it_looks_like_any_other_drive() {
-    let t = Test::new(image("journaled"), true);
+    any_other_drive(Test::new(image("journaled"), true), "HFS+");
+}
+
+#[test]
+fn apfs_looks_like_any_other_drive() {
+    any_other_drive(Test::new_apfs((64 << 20) / SIZE), "APFS");
+}
+
+fn any_other_drive(t: Test, format: &str) {
     let (mut label, mut system, mut longest, mut flags) = ([0u16; 64], [0u16; 64], 0, 0);
     let root = wide(&t.root);
     unsafe {
@@ -114,7 +150,7 @@ fn it_looks_like_any_other_drive() {
             root.as_ptr(), label.as_mut_ptr(), 64, null_mut(), &mut longest, &mut flags, system.as_mut_ptr(), 64,
         );
         win::ok(r).unwrap();
-        assert_eq!((win::text(&label).as_str(), win::text(&system).as_str(), longest), ("Test Mac", "HFS+", 255));
+        assert_eq!((win::text(&label).as_str(), win::text(&system).as_str(), longest), ("Test Mac", format, 255));
         const READ_ONLY_VOLUME: u32 = 0x80000;
         assert_eq!(flags & READ_ONLY_VOLUME, 0);
         let (mut free, mut total) = (0, 0);
@@ -143,9 +179,9 @@ fn it_looks_like_any_other_drive() {
     drop(f);
     assert_eq!(list(&t.p("Bilder")), ["Sommer 2024"]);
 
-    // Dates to the second, and the usual marks.
+    // Dates to the second, or more precisely if the format can do it, and the usual marks.
     let f = OpenOptions::new().write(true).open(t.p("Bilder\\Sommer 2024\\Café.jpg")).unwrap();
-    let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    let date = SystemTime::UNIX_EPOCH + Duration::new(1_234_567_890, if format == "APFS" { 123_456_700 } else { 0 });
     f.set_modified(date).unwrap();
     drop(f);
     let m = fs::metadata(t.p("Bilder\\Sommer 2024\\Café.jpg")).unwrap();
@@ -162,14 +198,18 @@ fn it_looks_like_any_other_drive() {
     // Folders that only mean something to Windows are not created.
     assert_eq!(code(fs::create_dir(t.p("$RECYCLE.BIN"))), ERROR_ACCESS_DENIED);
 
-    let data = t.finish();
-    let (_, fs) = mount(data, false);
-    assert_eq!(fs.get("\\Bilder\\Sommer 2024\\Café.jpg"), b"Bild");
+    assert_eq!(reopen(t.finish()).get("\\Bilder\\Sommer 2024\\Café.jpg"), b"Bild");
 }
 
 #[test]
 fn renaming_and_deleting() {
-    let t = Test::new(image("growing"), true);
+    std::thread::scope(|s| {
+        s.spawn(|| rename_and_delete(Test::new(image("growing"), true)));
+        s.spawn(|| rename_and_delete(Test::new_apfs(3000)));
+    });
+}
+
+fn rename_and_delete(t: Test) {
     fs::write(t.p("eins.txt"), b"1").unwrap();
     fs::write(t.p("zwei.txt"), b"2").unwrap();
     // Only the case changes.
@@ -257,12 +297,16 @@ struct Aligned([u8; 65536]);
 /// Every way to change a file, in random order. A copy in memory says what must come out.
 #[test]
 fn random_access_through_all_channels() {
-    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k", "encrypted"]
+    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k", "encrypted", "apfs"]
         .into_iter()
         .enumerate()
         .map(|(n, name)| {
             std::thread::spawn(move || {
-                let t = if name == "encrypted" { Test::encrypted(&image("journaled")) } else { Test::new(image(name), true) };
+                let t = match name {
+                    "encrypted" => Test::encrypted(&image("journaled")),
+                    "apfs" => Test::new_apfs(6000),
+                    _ => Test::new(image(name), true),
+                };
                 let mut rng = Rng(99 + n as u64);
                 let path = t.p("Datei mit wechselndem Inhalt");
                 let mut model: Vec<u8> = Vec::new();
@@ -338,8 +382,7 @@ fn random_access_through_all_channels() {
                 }
                 drop((f, direct));
                 assert!(fs::read(&path).unwrap() == model, "{name}");
-                let (_, fs) = mount(t.finish(), false);
-                assert!(fs.get("\\Datei mit wechselndem Inhalt") == model, "{name}: after ejecting");
+                assert!(reopen(t.finish()).get("\\Datei mit wechselndem Inhalt") == model, "{name}: after ejecting");
             })
         })
         .collect();
@@ -350,7 +393,15 @@ fn random_access_through_all_channels() {
 
 #[test]
 fn many_programs_at_once() {
-    let t = Test::new(image("big8k"), true);
+    many_programs(Test::new(image("big8k"), true));
+}
+
+#[test]
+fn many_programs_at_once_on_apfs() {
+    many_programs(Test::new_apfs(16_000));
+}
+
+fn many_programs(t: Test) {
     std::thread::scope(|s| {
         for n in 0..8u64 {
             let t = &t;
@@ -379,7 +430,13 @@ fn many_programs_at_once() {
 
 #[test]
 fn large_folders_and_patterns() {
-    let t = Test::new(image("growing"), true);
+    std::thread::scope(|s| {
+        s.spawn(|| large_folders(Test::new(image("growing"), true)));
+        s.spawn(|| large_folders(Test::new_apfs(6000)));
+    });
+}
+
+fn large_folders(t: Test) {
     let dir = t.p("viele");
     fs::create_dir(&dir).unwrap();
     for i in 0..3000 {
@@ -408,10 +465,14 @@ fn large_folders_and_patterns() {
 
 #[test]
 fn a_full_drive_reports_it() {
-    let t = Test::new(image("tiny"), true);
+    fill(Test::new(image("tiny"), true));
+    fill(Test::new_apfs(1500));
+}
+
+fn fill(t: Test) {
     let mut f = File::create(t.p("zu groß")).unwrap();
     let block = vec![7u8; 65536];
-    let e = (0..200).find_map(|_| f.write_all(&block).err()).expect("the drive has only 4 MB");
+    let e = (0..200).find_map(|_| f.write_all(&block).err()).expect("the drive has only a few megabytes");
     assert_eq!(e.raw_os_error(), Some(ERROR_DISK_FULL as i32));
     assert_eq!(code(f.set_len(1 << 40)), ERROR_DISK_FULL);
     drop(f);
@@ -588,7 +649,13 @@ fn links_to_the_same_contents_stay_in_step() {
 
 #[test]
 fn ejecting_while_a_file_is_open() {
-    let mut t = Test::new(image("journaled"), true);
+    let data = eject_with_open_file(Test::new(image("journaled"), true));
+    let (_, fs) = mount(data, false);
+    assert!(fs.read_only() == Some(ReadOnly::Requested), "marked as properly ejected");
+    eject_with_open_file(Test::new_apfs(3000));
+}
+
+fn eject_with_open_file(mut t: Test) -> Vec<u8> {
     fs::write(t.p("fertig"), vec![1; 100_000]).unwrap();
     let mut f = File::create(t.p("angefangen")).unwrap();
     f.write_all(&[2; 50_000]).unwrap();
@@ -597,15 +664,20 @@ fn ejecting_while_a_file_is_open() {
     t.drive.take().unwrap().eject().unwrap();
     assert!(f.write_all(&[3; 100]).and_then(|_| f.sync_all()).is_err());
     drop(f);
-    fsck("ejected", t.dev.snapshot());
-    let (_, fs) = mount(t.dev.snapshot(), false);
-    assert!(fs.read_only() == Some(hfsplus::volume::ReadOnly::Requested), "marked as properly ejected");
+    let data = t.dev.snapshot();
+    judge(&data);
+    let fs = reopen(data.clone());
     assert_eq!((fs.get("\\fertig").len(), fs.get("\\angefangen")), (100_000, vec![2; 50_000]));
+    data
 }
 
 #[test]
 fn a_drive_that_is_pulled_out_reports_errors() {
-    let t = Test::new(image("journaled"), true);
+    pull_out(Test::new(image("journaled"), true));
+    pull_out(Test::new_apfs(16_000));
+}
+
+fn pull_out(t: Test) {
     fs::write(t.p("Datei"), vec![1; 5_000_000]).unwrap();
     t.dev.broken.store(true, std::sync::atomic::Ordering::Relaxed);
     // What Windows still has in memory may be read, but nothing beyond that.

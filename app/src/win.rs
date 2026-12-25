@@ -7,8 +7,10 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
 
 /// Text with a zero at the end, as Windows expects it.
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -41,6 +43,19 @@ pub unsafe fn chars<'a>(p: *const u16) -> &'a [u16] {
 pub fn path(b: &[u16]) -> std::path::PathBuf {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     OsString::from_wide(&b[..end]).into()
+}
+
+/// How long the computer has slept since it was started, at least and at most.
+pub fn time_asleep() -> (Duration, Duration) {
+    // One of these clocks stops while the computer sleeps. They cannot be read at the same moment.
+    let (mut before, mut all, mut after) = (0, 0, 0);
+    unsafe {
+        QueryUnbiasedInterruptTime(&mut before);
+        QueryInterruptTime(&mut all);
+        QueryUnbiasedInterruptTime(&mut after);
+    }
+    let without = |awake: u64| Duration::from_nanos(all.saturating_sub(awake).saturating_mul(100));
+    (without(after), without(before))
 }
 
 /// Closes a Windows handle when it is no longer needed.
@@ -125,5 +140,20 @@ pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io:
         let r = RegSetValueExW(h, wide(name).as_ptr(), 0, REG_DWORD, (&raw const value).cast(), 4);
         RegCloseKey(h);
         if r == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+
+    #[test]
+    fn nobody_sleeps_during_this_test() {
+        let (_, before) = time_asleep();
+        std::thread::sleep(Duration::from_millis(100));
+        let (least, most) = time_asleep();
+        assert!(least <= before && before <= most + Duration::from_secs(1), "{before:?}, now {least:?} to {most:?}");
+        assert!(least <= most && most < Duration::from_millis(unsafe { GetTickCount64() }));
     }
 }

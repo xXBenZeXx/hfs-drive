@@ -257,7 +257,7 @@ fn announce(e: &Entry) {
             &t!("Files can be copied and changed. Click here to open the drive.", "Dateien lassen sich kopieren und ändern. Hier klicken, um das Laufwerk zu öffnen."),
             false,
         ),
-        State::Ready(Some(ReadOnly::Requested | ReadOnly::Apfs)) => message(
+        State::Ready(Some(ReadOnly::Requested | ReadOnly::Apfs | ReadOnly::ApfsSpecial)) if !e.write => message(
             about,
             &text::name(e),
             &t!("Files can be copied from this drive. Click here to open it.", "Dateien lassen sich von diesem Laufwerk kopieren. Hier klicken, um es zu öffnen."),
@@ -323,8 +323,8 @@ fn on_news(new: Option<Snapshot>) {
     for e in &new.entries {
         let before = old.entries.iter().find(|o| o.key == e.key);
         let is_new = before.is_none_or(|o| o.state == State::Opening);
-        let has_failed = e.state == State::Ready(Some(ReadOnly::WriteFailed));
-        if is_new || has_failed && before.is_some_and(|o| o.state != e.state) {
+        let has_failed = matches!(e.state, State::Ready(Some(ReadOnly::WriteFailed | ReadOnly::MarkedDamaged)));
+        if is_new || has_failed && before.is_some_and(|o| o.state == State::Ready(None)) {
             announce(e);
         }
     }
@@ -793,7 +793,7 @@ fn actions(e: &Entry) -> Vec<Action> {
     match e.state {
         State::Ready(_) if e.image => vec![Action::Open, Action::Eject],
         State::Encrypted if e.image => vec![Action::Unlock, Action::Eject],
-        State::Ready(Some(ReadOnly::Apfs)) => vec![Action::Open, Action::Eject],
+        State::Ready(Some(ReadOnly::ApfsSpecial)) if !e.write => vec![Action::Open, Action::Eject],
         State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
@@ -813,17 +813,26 @@ fn run_action(action: Action, e: &Entry) {
         Action::Write if e.write => perform(Request::Write { key, on: false, force: false }, e.clone()),
         Action::Write => {
             let name = text::name(e);
+            let can_do = t!(
+                "Programs can then change and delete files on this drive. Deleted files do not go to the recycle bin. ",
+                "Programme können dann Dateien auf diesem Laufwerk ändern und löschen. Gelöschte Dateien landen nicht im Papierkorb. ",
+            );
             let d = Dialog {
                 headline: t!("Allow writing to {name}?", "Schreiben auf {name} erlauben?"),
-                text: t!(
-                    "Programs can then change and delete files on this drive. Deleted files do not go to the recycle bin. Keep a copy of important files somewhere else.",
-                    "Programme können dann Dateien auf diesem Laufwerk ändern und löschen. Gelöschte Dateien landen nicht im Papierkorb. Wichtige Dateien sollten zusätzlich woanders gesichert sein.",
-                ),
+                text: if e.apfs {
+                    t!(
+                        "This is experimental. The drive uses APFS, the format of newer Macs, and HFS Drive has only learned to write to it recently. A mistake could destroy everything on the drive. Only allow it if there is a copy of all files somewhere else.\n\n",
+                        "Das ist experimentell. Das Laufwerk verwendet APFS, das Format neuerer Macs, und HFS Drive kann erst seit Kurzem darauf schreiben. Ein Fehler könnte alles auf dem Laufwerk zerstören. Nur erlauben, wenn es von allen Dateien woanders eine Kopie gibt.\n\n",
+                    ) + &can_do
+                } else {
+                    can_do + &t!("Keep a copy of important files somewhere else.", "Wichtige Dateien sollten zusätzlich woanders gesichert sein.")
+                },
                 choices: vec![(
                     CHOICE,
-                    t!("Allow writing", "Schreiben erlauben"),
+                    if e.apfs { t!("Allow writing (experimental)", "Schreiben erlauben (experimentell)") } else { t!("Allow writing", "Schreiben erlauben") },
                     t!("This stays switched on for this drive.", "Das bleibt für dieses Laufwerk eingeschaltet."),
                 )],
+                warning: e.apfs,
                 ..Dialog::default()
             };
             if d.show() == CHOICE {
@@ -878,17 +887,16 @@ fn show_menu(x: i32, y: i32) {
             if e.state == State::Opening {
                 add(MF_GRAYED, 0, &t!("    is being opened …", "    wird geöffnet …"));
             }
-            if e.image && e.letter.is_some() {
+            if e.image && e.letter.is_some() || e.state == State::Ready(Some(ReadOnly::ApfsSpecial)) {
                 add(MF_GRAYED, 0, &t!("    Read-only", "    Nur Lesen"));
-            } else if e.state == State::Ready(Some(ReadOnly::Apfs)) {
-                add(MF_GRAYED, 0, &t!("    Read-only, because it uses APFS", "    Nur Lesen, weil es APFS verwendet"));
             }
             for a in actions(e) {
                 let id = 16 + i * 8 + a as usize;
                 match a {
                     Action::Open => add(0, id, &t!("    Open", "    Öffnen")),
                     Action::Write => {
-                        add(if e.write { MF_CHECKED } else { 0 }, id, &t!("    Allow writing", "    Schreiben erlauben"))
+                        let name = if e.apfs { t!("    Allow writing (experimental)", "    Schreiben erlauben (experimentell)") } else { t!("    Allow writing", "    Schreiben erlauben") };
+                        add(if e.write { MF_CHECKED } else { 0 }, id, &name)
                     }
                     Action::Eject => add(0, id, &t!("    Eject", "    Auswerfen")),
                     Action::OpenAgain => add(0, id, &t!("    Open again", "    Wieder öffnen")),
@@ -1016,7 +1024,7 @@ fn show_entry(e: &Entry) {
                 (t!("Stop writing", "Schreiben ausschalten"), t!("Protects the drive against changes.", "Schützt das Laufwerk vor Änderungen."))
             }
             Action::Write => (
-                t!("Allow writing", "Schreiben erlauben"),
+                if e.apfs { t!("Allow writing (experimental)", "Schreiben erlauben (experimentell)") } else { t!("Allow writing", "Schreiben erlauben") },
                 t!("Files can then be changed and copied to the drive.", "Dateien lassen sich dann ändern und auf das Laufwerk kopieren."),
             ),
             Action::Eject if e.image => (t!("Eject", "Auswerfen"), t!("Closes the image or backup.", "Schließt das Abbild oder Backup.")),

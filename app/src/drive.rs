@@ -5,7 +5,7 @@ use crate::win::{self, chars, wide};
 use crate::winfsp::{self, Api, DirInfo, FileInfo, Interface, OpenFileInfo, RawFileSystem, VolumeParams, flag, valid};
 use hfsplus::Error;
 use hfsplus::any::{FileSystem, Handle};
-use hfsplus::format::{mac_date, mac_now};
+use hfsplus::format::windows_now;
 use hfsplus::fs::{Basics, Entry, Info};
 use hfsplus::volume::ReadOnly;
 use std::cell::UnsafeCell;
@@ -42,9 +42,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A new date for a file, if Windows gives one.
-fn new_date(windows: u64) -> Option<u32> {
+fn new_date(windows: u64) -> Option<u64> {
     // Zero and -1 both mean "leave it alone".
-    (windows != 0 && windows <= i64::MAX as u64).then(|| mac_date(windows))
+    (windows != 0 && windows <= i64::MAX as u64).then_some(windows)
 }
 
 /// Why an operation did not work.
@@ -403,7 +403,7 @@ unsafe extern "system" fn cleanup(fs: Fs, ctx: Ctx, name: *const u16, flags: u32
         if flags & DELETE != 0 {
             s.fs.delete(chars(name))?;
         } else if flags & (SET_LAST_WRITE_TIME | SET_CHANGE_TIME) != 0 {
-            let now = |bit| (flags & bit != 0).then(mac_now);
+            let now = |bit| (flags & bit != 0).then(windows_now);
             let basics = Basics {
                 modified: now(SET_LAST_WRITE_TIME),
                 changed: now(SET_CHANGE_TIME),
