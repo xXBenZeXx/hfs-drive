@@ -712,7 +712,8 @@ impl FileSystem {
 
     /// Whether pulling out the drive right now would interrupt something.
     pub fn is_unfinished(&self) -> bool {
-        self.shared.as_ref().is_some_and(|s| s.is_unfinished())
+        let Some(shared) = self.shared.as_ref().filter(|s| !s.has_failed()) else { return false };
+        shared.is_unfinished() || lock(&self.open).values().any(|(f, _)| f.is_incomplete())
     }
 
     /// Finishes everything before the drive goes away.

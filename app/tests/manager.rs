@@ -802,7 +802,7 @@ fn standby() {
     let mut open = fs::File::create(r.join("offen.txt")).unwrap();
     io::Write::write_all(&mut open, b"erster Teil, ").unwrap();
 
-    pc.manager.fall_asleep(Duration::from_secs(10));
+    assert!(pc.manager.fall_asleep(Duration::from_secs(10)));
     // Everything has to be on disk now, and nothing may be written until the computer is awake.
     let asleep = disk.medium().snapshot();
     let writer = std::thread::spawn({
@@ -866,6 +866,9 @@ fn a_mac_uses_the_disk_in_the_middle_of_a_copy() {
         assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
         let r = root(&e);
         fs::write(r.join("alt.txt"), b"alt").unwrap();
+        // Another program has not finished this one, and does not notice anything.
+        let half = fs::File::create(r.join("halb")).unwrap();
+        half.set_len(2_000_000).unwrap();
         let stop = AtomicBool::new(false);
         std::thread::scope(|s| {
             let copying = s.spawn(|| -> io::Result<()> {
@@ -901,6 +904,10 @@ fn a_mac_uses_the_disk_in_the_middle_of_a_copy() {
             }
             assert!(disk.medium().snapshot() == mac, "something was written to the disk of the Mac");
         });
+        // If the drive has noticed it first, everybody could see for a moment that writing has failed.
+        let notices = pc.manager.board().snapshot().notices;
+        assert!(notices == [(1, Notice::LostData, e.label.clone())] || !before && notices.is_empty(), "{notices:?}");
+        drop(half);
         fs::write(r.join("danach"), b"1").unwrap();
         pc.manager.stop();
         if is_apfs { apfs_in_order(&disk) } else { disk.check() }
@@ -921,7 +928,9 @@ fn a_disk_that_is_found_again_after_standby() {
     let letters = [both[0].letter, both[1].letter];
     for round in 0..3 {
         fs::write(root(&both[0]).join(format!("vorher {round}")), b"vorher").unwrap();
+        // This one is not finished yet.
         let mut open = fs::File::create(root(&both[1]).join("offen")).unwrap();
+        open.set_len(1_000_000).unwrap();
         pc.manager.fall_asleep(Duration::from_secs(10));
         let start = Instant::now();
         pc.find_again(&disk);
@@ -948,6 +957,7 @@ fn a_disk_that_is_found_again_after_standby() {
         // For this program, the disk is gone.
         assert!(io::Write::write_all(&mut open, b"zu spaet").and_then(|()| open.sync_all()).is_err());
         assert_eq!(fs::read(root(&both[0]).join(format!("vorher {round}"))).unwrap(), b"vorher");
+        assert_eq!(pc.manager.board().snapshot().notices.last(), Some(&(u64::from(round) + 1, Notice::Unplugged, "Zwei".into())));
     }
     pc.manager.stop();
     apfs_in_order(&disk);

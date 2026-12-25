@@ -106,6 +106,10 @@ impl File {
     fn write(&self) -> RwLockWriteGuard<'_, Body> {
         self.body.write().unwrap_or_else(|e| e.into_inner())
     }
+    /// A program has said how long the file is going to be, but not all of it was written yet.
+    fn is_incomplete(&self) -> bool {
+        self.body.try_read().map_or(true, |b| !b.deleted && b.valid < b.size)
+    }
 }
 
 /// An open file or folder.
@@ -984,7 +988,8 @@ impl FileSystem {
     /// Whether pulling out the drive right now would interrupt something.
     pub fn is_unfinished(&self) -> bool {
         let s = self.lock_even_asleep();
-        s.vol.read_only().is_none() && (self.data_written.load(Ordering::Relaxed) || s.vol.is_in_use())
+        let is_waiting = self.data_written.load(Ordering::Relaxed) || s.vol.is_in_use();
+        s.vol.read_only().is_none() && (is_waiting || s.open.values().any(|(f, _)| f.is_incomplete()))
     }
 
     /// Finishes everything before the drive goes away.

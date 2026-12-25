@@ -113,6 +113,10 @@ impl File {
     pub fn write(&self) -> RwLockWriteGuard<'_, Body> {
         self.body.write().unwrap_or_else(|e| e.into_inner())
     }
+    /// A program has said how long the file is going to be, but not all of it was written yet.
+    pub fn is_incomplete(&self) -> bool {
+        self.body.try_read().map_or(true, |b| !b.deleted && b.valid < b.size)
+    }
 }
 
 /// An open file or folder.

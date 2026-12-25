@@ -921,11 +921,21 @@ impl Worker {
         }
     }
 
+    /// For every volume, whether something would be missing on it if it was given up now, and the user cannot
+    /// know that yet. This has to come before the first one is given up, because others may depend on it.
+    fn unfinished(&self) -> Vec<bool> {
+        let is_unfinished = |s: &Slot| {
+            let Some(d) = &s.drive else { return false };
+            let has_failed = d.read_only() == Some(ReadOnly::WriteFailed) && s.entry.state == State::Ready(None);
+            d.is_unfinished() || d.take_lost_data() || has_failed
+        };
+        self.slots.iter().map(is_unfinished).collect()
+    }
+
     /// The disk was unplugged. Whatever was not written yet is lost.
     fn vanished(&mut self) {
-        for i in 0..self.slots.len() {
-            let unfinished = self.slots[i].drive.as_ref().is_some_and(|d| d.is_unfinished());
-            if unfinished {
+        for (i, is_unfinished) in self.unfinished().into_iter().enumerate() {
+            if is_unfinished {
                 self.shared.board.notice(Notice::Unplugged, &self.slots[i].entry.label);
             }
             self.give_up(i);
@@ -934,13 +944,14 @@ impl Worker {
     }
 
     fn fall_asleep(&mut self) {
-        for s in &self.slots {
+        for s in &mut self.slots {
             let Some(d) = &s.drive else { continue };
             if let Err(e) = d.fs().fall_asleep() {
                 crate::log!("{}: saving before standby failed: {e}", s.entry.key);
                 if s.entry.state == State::Ready(None) {
                     // Afterwards the drive is opened again, and nobody could see that something is missing.
                     self.shared.board.notice(Notice::LostData, &s.entry.label);
+                    s.entry.state = State::Ready(Some(ReadOnly::WriteFailed));
                 }
             }
             self.asleep = Some(0);
@@ -965,6 +976,7 @@ impl Worker {
             return;
         }
         let end = Instant::now() + AFTER_STANDBY;
+        let unfinished = self.unfinished();
         // The space of a volume may belong to something else now, so this comes first. Nothing of that can
         // happen to an image.
         if self.info.image.is_none()
@@ -972,20 +984,24 @@ impl Worker {
             && self.slots.iter().any(|s| !parts.contains(&s.part))
         {
             crate::log!("disk {} was partitioned while the computer slept", self.number);
-            (0..self.slots.len()).for_each(|i| self.give_up(i));
+            for (i, is_unfinished) in unfinished.into_iter().enumerate() {
+                if is_unfinished {
+                    self.shared.board.notice(Notice::LostData, &self.slots[i].entry.label);
+                }
+                self.give_up(i);
+            }
             return self.search();
         }
         let mut changed = Vec::new();
         for i in 0..self.slots.len() {
             let Some(d) = &self.slots[i].drive else { continue };
-            let is_unfinished = d.is_unfinished();
             let same = self.ask_patiently(end, || d.fs().wake_up());
             if self.is_gone() {
                 return;
             }
             if same != Some(true) {
                 crate::log!("{} was changed or does not answer after standby", self.slots[i].entry.key);
-                if is_unfinished {
+                if unfinished[i] {
                     self.shared.board.notice(Notice::LostData, &self.slots[i].entry.label);
                 }
                 changed.push(i);
@@ -1254,15 +1270,20 @@ impl Manager {
         answers.into_iter().flat_map(answer).collect()
     }
 
-    /// Brings everything to disk before the computer sleeps.
-    pub fn fall_asleep(&self, at_most: Duration) {
+    /// Brings everything to disk before the computer sleeps. Returns whether all disks have answered in time.
+    pub fn fall_asleep(&self, at_most: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         for d in lock(&self.disks).values() {
             let _ = d.sender.send(Message::Sleep(tx.clone()));
         }
         drop(tx);
         let end = Instant::now() + at_most;
-        while rx.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok() {}
+        loop {
+            match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(()) => {}
+                Err(e) => return e == RecvTimeoutError::Disconnected,
+            }
+        }
     }
 
     pub fn wake_up(&self) {

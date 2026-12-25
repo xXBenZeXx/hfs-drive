@@ -61,8 +61,8 @@ unsafe extern "system" fn control(code: u32, event: u32, _data: *mut c_void, _co
         SERVICE_CONTROL_POWEREVENT => match event {
             // Also happens when the computer is shut down with "fast startup", the normal case.
             PBT_APMSUSPEND => {
-                r.manager.fall_asleep(TIME_BEFORE_STANDBY);
-                crate::log!("the computer goes to standby");
+                let in_time = r.manager.fall_asleep(TIME_BEFORE_STANDBY);
+                crate::log!("the computer goes to standby, everything was saved in time: {in_time}");
             }
             PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
                 crate::log!("the computer is awake again");

@@ -493,6 +493,8 @@ fn long_gaps_can_wait() {
         fs.set_size(&h, 12_000_000).unwrap();
         let written = drive.bytes_written(|| fs.fall_asleep().unwrap());
         assert!(written < 1_000_000, "{kind}: {written} bytes");
+        // Whoever pulls out the drive now has to hear that something is missing.
+        assert!(fs.is_unfinished(), "{kind}");
         let size = |d: &Drive| d.open().lookup(&w("\\Lücke")).unwrap().size;
         assert_eq!(size(&drive.copy()), 6, "{kind}");
         drive.sleep(None);
@@ -500,6 +502,7 @@ fn long_gaps_can_wait() {
         assert_eq!(fs.info(&h).size, 12_000_000);
         fs.close(h).unwrap();
         fs.unmount().unwrap();
+        assert!(!fs.is_unfinished(), "{kind}");
         drop(fs);
         assert_eq!(size(&drive), 12_000_000, "{kind}");
         let found = drive.open().get("\\Lücke");
