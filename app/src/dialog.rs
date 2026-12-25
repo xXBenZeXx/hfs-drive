@@ -1,5 +1,6 @@
 //! Questions and messages in the look of Windows.
 
+use crate::update::Memory;
 use crate::win::{chars, wide};
 use crate::{t, text};
 use std::os::windows::process::CommandExt;
@@ -32,6 +33,8 @@ pub struct Dialog {
     pub choices: Vec<(i32, String, String)>,
     pub warning: bool,
     pub footer: String,
+    /// Shows the switch for looking for new versions, and whether it is on.
+    pub look_for_updates: Option<bool>,
 }
 
 /// The dialog that is open at the moment. There is never more than one.
@@ -123,10 +126,16 @@ impl Dialog {
             choices.iter().map(|(id, t)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: t.as_ptr() }).collect();
         let [title, headline, text, footer] =
             [text::NAME, &self.headline, &self.text, &self.footer].map(|t| if t.is_empty() { vec![] } else { wide(t) });
+        let switch = self.look_for_updates.map_or(vec![], |_| {
+            wide(t!("Look for new versions at github.com", "Bei github.com nach neuen Versionen suchen"))
+        });
         let pointer = |t: &Vec<u16>| if t.is_empty() { null() } else { t.as_ptr() };
         let mut flags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
         if !buttons.is_empty() {
             flags |= TDF_USE_COMMAND_LINKS;
+        }
+        if self.look_for_updates == Some(true) {
+            flags |= TDF_VERIFICATION_FLAG_CHECKED;
         }
         let icon = if self.warning {
             TASKDIALOGCONFIG_0 { pszMainIcon: TD_WARNING_ICON }
@@ -134,7 +143,7 @@ impl Dialog {
             flags |= TDF_USE_HICON_MAIN;
             TASKDIALOGCONFIG_0 { hMainIcon: program_icon(true) }
         };
-        let (mut chosen, mut link) = (NOTHING, NOTHING);
+        let (mut chosen, mut link, mut ticked) = (NOTHING, NOTHING, 0);
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: null_mut(),
@@ -151,7 +160,7 @@ impl Dialog {
             cRadioButtons: 0,
             pRadioButtons: null(),
             nDefaultRadioButton: 0,
-            pszVerificationText: null(),
+            pszVerificationText: pointer(&switch),
             pszExpandedInformation: null(),
             pszExpandedControlText: null(),
             pszCollapsedControlText: null(),
@@ -161,10 +170,12 @@ impl Dialog {
             lpCallbackData: &raw mut link as isize,
             cxWidth: 0,
         };
-        let r = unsafe { TaskDialogIndirect(&config, &mut chosen, null_mut(), null_mut()) };
+        let r = unsafe { TaskDialogIndirect(&config, &mut chosen, null_mut(), &mut ticked) };
         OPEN.store(0, Ordering::Relaxed);
         if r < 0 {
             crate::log!("a dialog could not be shown: {r:#x}");
+        } else if self.look_for_updates.is_some_and(|on| on != (ticked != 0)) {
+            Memory::of_user().switch(ticked != 0);
         }
         match chosen {
             _ if link != NOTHING => link,

@@ -18,5 +18,6 @@ pub mod service;
 pub mod settings;
 pub mod text;
 pub mod tray;
+pub mod update;
 pub mod win;
 pub mod winfsp;

@@ -9,6 +9,7 @@ use hfsdrive::win::{self, wide};
 use hfsplus::any::FileSystem;
 use hfsplus::apfs::container::Container;
 use hfsplus::partition::scan;
+use hfsplus::volume::ReadOnly;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -614,7 +615,12 @@ fn a_drive_that_is_pulled_out_reports_errors() {
     // Windows writes in the background, so the drive has to remember that something was lost.
     let r = File::create(t.p("neu")).and_then(|mut f| f.write_all(&vec![2; 5_000_000]).and_then(|_| f.sync_all()));
     assert!(r.is_err());
-    assert!(t.drive().take_lost_data());
+    // It may also have noticed by itself before that. Then it takes no new files, says so, and has
+    // nothing left to write.
+    let noticed = |d: &Drive| d.read_only() == Some(ReadOnly::WriteFailed);
+    assert!(t.drive().take_lost_data() || noticed(t.drive()));
     let mut t = t;
-    assert!(t.drive.take().unwrap().eject().is_err());
+    let d = t.drive.take().unwrap();
+    let nothing_left = noticed(&d);
+    assert!(d.eject().is_err() || nothing_left);
 }

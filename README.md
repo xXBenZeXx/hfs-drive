@@ -44,6 +44,7 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 - If a drive has errors or was not ejected properly, it may open for reading only.
 - While an encrypted drive is open, everyone who uses the PC can see its files. The password is never stored.
 - Files that are only in iCloud cannot be opened, because they are not on the drive.
+- When a Mac drive is connected, HFS Drive looks for a new version at github.com, at most once a day. You can switch this off in "About HFS Drive".
 - On a Mac's startup disk, your files are in the volume with "Data" in its name.
 
 Anything else is in the [details](DETAILS.md).

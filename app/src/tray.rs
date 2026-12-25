@@ -6,6 +6,7 @@ use crate::dialog::{self, ABOUT, CHOICE, Dialog, OPEN_IMAGE, REPORT};
 use crate::manager::{Manager, number_of};
 use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
+use crate::update::{self, Memory, Version};
 use crate::{choose, password, pipe, report, t, text};
 use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
@@ -34,6 +35,7 @@ const WM_CALL: u32 = WM_APP + 4;
 const WM_SAVED: u32 = WM_APP + 5;
 const WM_IMAGES: u32 = WM_APP + 6;
 const WM_FOUND: u32 = WM_APP + 7;
+const WM_VERSION: u32 = WM_APP + 8;
 /// Chosen with the keyboard. Missing in the Windows library for Rust.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// Time for the user to read a message although no drive is left.
@@ -42,12 +44,17 @@ const LINGER: u32 = 20_000;
 const TOGETHER: Duration = Duration::from_secs(5);
 /// Opening an image is worth a message if it takes longer than this.
 const LONG: u32 = 2_000;
+/// Looking for a new version of this program has to wait until the message about a new drive is gone.
+const SOON: u32 = 30_000;
+/// Time until the next try, as long as a drive is there.
+const LATER: u32 = 3_600_000;
 /// Time for images to describe themselves for a report.
 const PATIENCE: Duration = Duration::from_secs(15);
 
 // Numbers of the timers.
 const LINGER_TIMER: usize = 1;
 const LONG_TIMER: usize = 2;
+const UPDATE_TIMER: usize = 3;
 
 /// What another program, usually the Explorer or the setup, wants from this one.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +108,8 @@ struct App {
     letters: u32,
     /// Volumes that the message on the screen is about.
     message_about: Vec<String>,
+    /// The message on the screen is about a new version.
+    about_version: bool,
     /// Volumes that have just appeared.
     announced: Vec<(Instant, String)>,
     /// Volume the window for the password is about.
@@ -193,6 +202,7 @@ fn message_icon() -> HICON {
 fn message(about: &[Entry], title: &str, body: &str, warning: bool) {
     let window = app(|a| {
         a.message_about = about.iter().map(|e| e.key.clone()).collect();
+        a.about_version = false;
         a.lingering = true;
         a.window
     });
@@ -301,6 +311,7 @@ fn on_news(new: Option<Snapshot>) {
     };
     tell_explorer(&old.entries, &new.entries);
     update_icon();
+    look_for_version_soon(&old.entries, &new.entries);
     let last = app(|a| std::mem::replace(&mut a.last_notice, new.notices.last().map_or(0, |n| n.0)));
     if first {
         // Everything up to now happened before the user logged in.
@@ -328,6 +339,53 @@ fn show_notices(all: &[(u64, Notice, String)], last: u64) {
     }
 }
 
+// ---- new versions ----
+
+/// Somebody who uses a new drive or image is there to hear about a new version as well.
+fn look_for_version_soon(before: &[Entry], after: &[Entry]) {
+    if after.iter().any(|e| before.iter().all(|o| o.key != e.key)) {
+        unsafe { SetTimer(app(|a| a.window), UPDATE_TIMER, SOON, None) };
+    }
+}
+
+fn look_for_version() {
+    let window = app(|a| a.window);
+    if !entries().is_empty() {
+        unsafe { SetTimer(window, UPDATE_TIMER, LATER, None) };
+    }
+    let memory = Memory::of_user();
+    if memory.untold().is_some() {
+        tell_about_version();
+    } else if memory.is_due(update::today()) {
+        let window = window as usize;
+        std::thread::spawn(move || {
+            // Without a connection to the internet there will be another time.
+            if let Ok(newest) = update::newest() {
+                unsafe { PostMessageW(window as HWND, WM_VERSION, newest.0 as usize, 0) };
+            }
+        });
+    }
+}
+
+fn tell_about_version() {
+    let memory = Memory::of_user();
+    let Some(newest) = memory.untold() else { return };
+    let (window, busy) = app(|a| (a.window, a.lingering));
+    if busy {
+        // It would take the place of another message.
+        unsafe { SetTimer(window, UPDATE_TIMER, SOON, None) };
+        return;
+    }
+    message(
+        &[],
+        &t!("HFS Drive {newest} is available", "HFS Drive {newest} ist verfügbar"),
+        &t!("Click here to open the download page.", "Hier klicken, um die Download-Seite zu öffnen."),
+        false,
+    );
+    app(|a| a.about_version = true);
+    memory.told(newest);
+}
+
 // ---- disk images ----
 
 /// Something about the images is different.
@@ -341,6 +399,7 @@ fn on_images() {
     }
     tell_explorer(&old.entries, &new.entries);
     update_icon();
+    look_for_version_soon(&old.entries, &new.entries);
     show_notices(&new.notices, old.notices.last().map_or(0, |n| n.0));
     let mut numbers: Vec<u32> = new.entries.iter().map(|e| number_of(&e.key)).collect();
     numbers.dedup();
@@ -808,6 +867,7 @@ fn show_menu(x: i32, y: i32) {
     let window = app(|a| a.window);
     const ABOUT_ITEM: usize = 1;
     const OPEN_ITEM: usize = 2;
+    const VERSION_ITEM: usize = 3;
     let chosen = unsafe {
         let menu = CreatePopupMenu();
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -839,6 +899,9 @@ fn show_menu(x: i32, y: i32) {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
         add(0, OPEN_ITEM, &t!("Open a disk image or a backup …", "Abbild oder Backup öffnen …"));
+        if let Some(v) = Memory::of_user().available() {
+            add(0, VERSION_ITEM, &t!("Download new version {v}", "Neue Version {v} herunterladen"));
+        }
         add(0, ABOUT_ITEM, &t!("About HFS Drive", "Info über HFS Drive"));
         // Otherwise the menu would stay open when the user clicks somewhere else.
         SetForegroundWindow(window);
@@ -851,6 +914,7 @@ fn show_menu(x: i32, y: i32) {
     match chosen {
         ABOUT_ITEM => show_about(),
         OPEN_ITEM => show_open_image(),
+        VERSION_ITEM => dialog::open(&update::page()),
         _ => {
             let Some(e) = chosen.checked_sub(16).and_then(|n| list.get(n / 8)) else { return };
             if let Some(a) = actions(e).into_iter().find(|a| *a as usize == (chosen - 16) % 8) {
@@ -912,13 +976,19 @@ fn on_saved(file: Option<io::Result<PathBuf>>) {
 fn show_about() {
     let version = env!("CARGO_PKG_VERSION");
     let (winfsp, link) = (text::WINFSP, text::WINFSP_LINK);
+    let memory = Memory::of_user();
+    let news = memory.available().map_or(String::new(), |v| {
+        let page = update::page();
+        t!("<a href=\"{page}\">Version {v} is available</a>\n\n", "<a href=\"{page}\">Version {v} ist verfügbar</a>\n\n")
+    });
     let d = Dialog {
         headline: format!("{} {version}", text::NAME),
-        text: t!(
+        text: news + &t!(
             "Shows drives with the Mac formats Mac OS Extended (HFS+) and APFS in the Explorer.\n\nUses {winfsp}\n<a href=\"{link}\">{link}</a>",
             "Zeigt Laufwerke mit den Mac-Formaten Mac OS Extended (HFS+) und APFS im Explorer.\n\nVerwendet {winfsp}\n<a href=\"{link}\">{link}</a>",
         ),
         footer: t!("<a href=\"log\">Open the log file</a>", "<a href=\"log\">Protokolldatei öffnen</a>"),
+        look_for_updates: Some(memory.is_on()),
         ..Dialog::default()
     };
     if d.with_report().show() == REPORT {
@@ -1041,6 +1111,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT => {
                 show_menu(w as u16 as i16 as i32, (w >> 16) as u16 as i16 as i32);
             }
+            NIN_BALLOONUSERCLICK if app(|a| std::mem::take(&mut a.about_version)) => dialog::open(&update::page()),
             NIN_BALLOONUSERCLICK => match &app(|a| std::mem::take(&mut a.message_about))[..] {
                 [] => {}
                 [key] => {
@@ -1058,6 +1129,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_ANSWER => on_answer(*unsafe { Box::from_raw(l as *mut Answer) }),
         WM_SAVED => on_saved(*unsafe { Box::from_raw(l as *mut Option<io::Result<PathBuf>>) }),
         WM_IMAGES => on_images(),
+        WM_VERSION => {
+            Memory::of_user().remember(Version(w as u32), update::today());
+            tell_about_version();
+        }
         WM_FOUND => on_found(*unsafe { Box::from_raw(l as *mut Vec<PathBuf>) }),
         WM_COPYDATA => {
             // Another copy of this program was started with a file. It waits until this returns.
@@ -1083,6 +1158,10 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         WM_TIMER if w == LONG_TIMER => {
             unsafe { KillTimer(h, w) };
             on_long_wait();
+        }
+        WM_TIMER if w == UPDATE_TIMER => {
+            unsafe { KillTimer(h, w) };
+            look_for_version();
         }
         WM_TIMER => {
             unsafe { KillTimer(h, w) };
@@ -1177,6 +1256,7 @@ pub fn run(call: Call) -> io::Result<()> {
             last_notice: 0,
             letters: GetLogicalDrives(),
             message_about: Vec::new(),
+            about_version: false,
             announced: Vec::new(),
             asking: None,
             waiting: Some(call),

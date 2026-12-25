@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "hfsdrive"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes",
  "bzip2",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "hfsplus"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes",
  "bzip2",

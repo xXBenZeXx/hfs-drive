@@ -30,6 +30,8 @@ WizardStyle=modern
 ShowLanguageDialog=auto
 CloseApplications=no
 ChangesAssociations=yes
+; Only the settings of the user who removes the program are deleted.
+UsedUserAreasWarning=no
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -45,6 +47,8 @@ en.Show=Open HFS Drive
 de.Show=HFS Drive öffnen
 en.Ready=HFS Drive shows drives with the formats Mac OS Extended (HFS+) and APFS in the Explorer.
 de.Ready=HFS Drive zeigt Laufwerke mit den Formaten Mac OS Extended (HFS+) und APFS im Explorer.
+en.ReadyUpdates=HFS Drive looks for new versions at github.com, at most once a day.%nYou can switch this off under "About HFS Drive".
+de.ReadyUpdates=HFS Drive sucht höchstens einmal am Tag bei github.com nach neuen Versionen.%nDas lässt sich unter "Info über HFS Drive" ausschalten.
 en.ReadyWinFsp=This program is installed as well, because HFS Drive needs it:%nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos%nhttps://github.com/winfsp/winfsp
 de.ReadyWinFsp=Dieses Programm wird mitinstalliert, weil HFS Drive es braucht:%nWinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos%nhttps://github.com/winfsp/winfsp
 en.InstallingWinFsp=Installing WinFsp ...
@@ -80,6 +84,7 @@ Name: "{autoprograms}\HFS Drive"; Filename: "{app}\hfsdrive-tray.exe"
 
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\HFS Drive"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\HFS Drive"; Flags: dontcreatekey uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "HFS Drive"; ValueData: """{app}\hfsdrive-tray.exe"" --background"; Flags: uninsdeletevalue
 
 ; Disk images. If another program already opens them, it stays that way.
@@ -131,7 +136,7 @@ end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfo, MemoDir, MemoType, MemoComponents, MemoGroup, MemoTasks: String): String;
 begin
-  Result := CustomMessage('Ready');
+  Result := CustomMessage('Ready') + NewLine + NewLine + CustomMessage('ReadyUpdates');
   if NeedsWinFsp then
     Result := Result + NewLine + NewLine + CustomMessage('ReadyWinFsp');
 end;

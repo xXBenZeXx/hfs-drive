@@ -12,6 +12,13 @@ You can also open HFS Drive in the start menu. The symbol next to the clock show
 
 HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it builds on, stays because other programs may use it. It can be removed in the same place.
 
+## New versions
+
+- HFS Drive tells you once about each new version. A click on the message opens the download page. After that, the menu of the symbol has a command for it.
+- It never downloads or installs anything by itself.
+- To find out, it asks for the address of the newest version at github.com, some time after a Mac drive was connected or an image was opened, and at most once a day. GitHub sees your IP address and the name "HFS Drive". It learns nothing about you, your PC or your drives.
+- The switch is in "About HFS Drive". Every user of the PC has their own.
+
 ## Drives
 
 - HFS+ and APFS work with and without case-sensitive names, HFS+ also with and without journal.
