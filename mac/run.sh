@@ -12,7 +12,8 @@ W="${RUNNER_TEMP:-/tmp}/hfs-drive"
 rm -rf "${W:?}"
 mkdir -p "$W/lists" "$W/samples" "$W/report" "$W/tmp" || exit 1
 T="$W/tmp"; LOG="$W/report/log.txt"; : > "$LOG"
-BAD=0; GOOD=0; SAVED=0; DEV=""; VOLS=""; MP=""; KIND=apfs; EACH=1
+BAD=0; GOOD=0; SAVED=0; DEV=""; VOLS=""; MP=""; KIND=apfs; EACH=1; SECRET=0; BLIND=0
+NO_VERDICT="failed to enable crypto I/O mode"
 PASSWORD=geheim  # of all encrypted volumes, see PASSWORD in core/tests/support/blank.rs
 VERSION=2811160007000004; export SEED="${SEED:-1}"
 
@@ -24,7 +25,7 @@ progress() {
   gh api --silent "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state="${2:-pending}" -f context="$NAME" -f description="$(date +%H:%M:%S) $1" >> "$LOG" 2>&1
 }
 # One value of what the Mac knows about a disk: it is in the line behind its name.
-info() { diskutil info -plist "$1" 2>/dev/null | awk -v k="<key>$2</key>" 'f { gsub(/^[ \t]*<[a-z]+>|<\/[a-z]+>[ \t]*$/, ""); print; exit } index($0, k) { f = 1 }'; }
+info() { diskutil info -plist "$1" 2>/dev/null | awk -v k="<key>$2</key>" 'f { gsub(/^[ \t]+|[ \t]+$/, ""); gsub(/^<[a-z]+>|<\/[a-z]+>$/, ""); print; exit } index($0, k) { f = 1 }'; }
 
 # Attaches an image without mounting it. DEV is the disk, VOLS are its volumes.
 attach() {
@@ -58,9 +59,14 @@ detach() {
   for try in 1 2 3 4 5 6; do hdiutil detach "$DEV" >> "$LOG" 2>&1 && return 0; sleep 1; done
   hdiutil detach -force "$DEV" >> "$LOG" 2>&1
 }
+is_secret() { case "$(info "$1" Encryption)$(info "$1" FileVault)" in *true*) ;; *) return 1 ;; esac; }
 unlocked() {  # opens an encrypted volume without mounting it
-  [ "$(info "$1" Locked)" = "<true/>" ] || return 0
-  diskutil apfs unlockVolume "$1" -nomount -passphrase "$PASSWORD" >> "$LOG" 2>&1 || { problem "$1 does not open with its password"; return 1; }
+  is_secret "$1" && [ "$(info "$1" Locked)" != "<false/>" ] || return 0
+  diskutil apfs unlockVolume "$1" -nomount -passphrase "$PASSWORD" > "$T/unlock.txt" 2>&1 && { cat "$T/unlock.txt" >> "$LOG"; return 0; }
+  cat "$T/unlock.txt" >> "$LOG"
+  grep -qi "not locked\|already" "$T/unlock.txt" && return 0
+  problem "$(info "$1" VolumeName) does not open with its password"
+  return 1
 }
 mounted() {  # mounts a volume and sets MP
   MP=""
@@ -87,11 +93,32 @@ judge() {
   if [ $KIND = hfs ]; then sudo fsck_hfs -n -f "$DEV"; else sudo fsck_apfs -n "$DEV"; fi > "$T/fsck.txt" 2>&1
   r=$?
   cat "$T/fsck.txt" >> "$LOG"; echo "--- result $r" >> "$LOG"
+  # It says the same about encrypted volumes that only this Mac has ever written, see secret_control.
+  [ "$BLIND" = 1 ] && grep -q "$NO_VERDICT" "$T/fsck.txt" && return 0
   if [ $r != 0 ] || grep -qi "error:\|warning:\|corrupt\|is invalid\|could not be verified" "$T/fsck.txt"; then
     problem "$1: Apple's checker found something $2 (result $r)"
     grep -i "error\|warning\|invalid\|corrupt" "$T/fsck.txt" | head -4
     return 1
   fi
+}
+# macOS decrypts everything on a copy of the image. It has to find and to open every part of it for that, and
+# then its checker can look at all of it.
+judge_open() {  # judge_open IMAGE NAME WHEN
+  local copy="$T/open.${1##*.}" v some="" was=$BAD
+  # If the checker can look into encrypted volumes itself, some of them are enough.
+  [ $SECRET = 1 ] && { [ $BLIND = 1 ] || [ $((GOOD % 4)) = 0 ]; } || return 0
+  rm -f "$copy"; cp -c "$1" "$copy"
+  attach "$copy" || { problem "$2: the Mac does not open a copy"; return; }
+  for v in $VOLS; do
+    is_secret "$v" || continue
+    mounted "$v" || { problem "$2: $(info "$v" VolumeName) cannot be mounted $3"; kernel; continue; }
+    diskutil apfs decryptVolume "$v" -user disk -passphrase "$PASSWORD" >> "$LOG" 2>&1 || problem "$2: macOS does not decrypt $(info "$v" VolumeName) $3"
+    settled "$v"; unmounted "$v"
+    if is_secret "$v"; then problem "$2: $(info "$v" VolumeName) is still encrypted"; else some=1; fi
+  done
+  [ -z "$some" ] || judge "$2 without encryption" "$3"
+  detach; rm -f "$copy"
+  [ $BAD = "$was" ] || save "$1" .open
 }
 # Keeps a copy of an image with a problem.
 save() {
@@ -111,7 +138,7 @@ change() {
   {
     cp -c "$to/random.bin" "$to/clone.bin" && echo changed >> "$to/clone.bin"
     echo start > "$to/holes"; echo end | dd of="$to/holes" bs=1 seek=3000000 conv=notrunc
-    ditto --hfsCompression /usr/bin/zprint "$to/compressed"
+    seq 1 30000 > "$to/numbers"; ditto --hfsCompression "$to/numbers" "$to/compressed"
     xattr -w com.example.small 1234 "$to/2.txt"
     xattr -w com.example.large "$(head -c 3000 "$to/random.bin" | xxd -p | tr -d '\n')" "$to/3.txt"
     chflags hidden "$to/4.txt"; chflags uchg "$to/5.txt"
@@ -139,6 +166,7 @@ one() {
   name=$(basename "${1%.*}"); image="$2/$name.after.${1##*.}"
   mv "$1" "$image" || return
   [ $EACH = 1 ] && progress "$name"
+  judge_open "$image" "$name" "in what HFS Drive has written"
   attach "$image" || { problem "$name: the Mac does not open the image"; return; }
   [ -n "$VOLS" ] || { problem "$name: the Mac sees no volume in it"; kernel; }
   judge "$name" "in what HFS Drive has written" || save "$image" .written
@@ -174,6 +202,7 @@ one() {
   done
   judge "$name" "after macOS has worked with it"
   detach
+  judge_open "$image" "$name" "after macOS has worked with it"
   if [ $BAD = "$before" ]; then
     GOOD=$((GOOD + 1)); [ $EACH = 1 ] && say "$name: good"
   else
@@ -236,7 +265,7 @@ fill_a() {
   for i in 1 100 4095 4096 4097 100000; do head -c $i original > "size$i"; done
   echo x > hidden; chflags hidden hidden; echo x > locked; chflags uchg locked; echo x > acl; chmod +a "everyone deny delete" acl
   echo x > attributes; xattr -w com.example.small 1234 attributes; xattr -w com.example.large "$(head -c 3000 original | xxd -p | tr -d '\n')" attributes
-  cp /bin/ls compressed-source; ditto --hfsCompression compressed-source compressed 2>> "$LOG"
+  seq 1 40000 > compressed-source; ditto --hfsCompression compressed-source compressed 2>> "$LOG"
   : > empty; cp size100000 truncated; perl -e 'truncate($ARGV[0], 5000)' truncated
   cp size100000 emptied; : > emptied; cp size100 longer; perl -e 'truncate($ARGV[0], 90000)' longer
 }
@@ -270,7 +299,8 @@ settled() {
 # or that is not encrypted any more ("open").
 secret_sample() {
   local name="secret-$1" v c
-  new "$name" 120m APFS || { problem "sample $name could not be made"; return; }
+  # A smaller container cannot have two volumes.
+  new "$name" 700m APFS || { problem "sample $name could not be made"; return; }
   # shellcheck disable=SC2086
   set -- "$1" $VOLS
   v=$2; c=${v%s*}
@@ -291,6 +321,37 @@ secret_sample() {
   fi
   diskutil apfs list "$c" >> "$LOG" 2>&1
   finish
+  gzip -1 -c "$W/samples/$name.dmg" > "$W/report/sample-$name.dmg.gz"
+}
+# What Apple's checker says about an encrypted volume HFS Drive has nothing to do with.
+secret_control() {
+  local v how r
+  new own 700m APFS || { problem "the control could not be made"; return; }
+  # shellcheck disable=SC2086
+  set -- $VOLS
+  cd "$ROOT" || exit 1
+  v="${1%s*}s2"
+  diskutil apfs addVolume "${1%s*}" APFS Secret -passphrase "$PASSWORD" >> "$LOG" 2>&1 || problem "macOS cannot make an encrypted volume"
+  VOLS="$1 $v"
+  mounted "$v" && cd "$MP" && fill_a; finish
+  attach "$W/samples/own.dmg"; v=${VOLS##* }; diskutil info -plist "$v" >> "$LOG" 2>&1
+  for how in locked unlocked mounted decrypted; do
+    case $how in
+      unlocked) for v in $VOLS; do unlocked "$v"; done ;;
+      mounted) for v in $VOLS; do is_secret "$v" && mounted "$v"; done ;;
+      decrypted)
+        for v in $VOLS; do is_secret "$v" && diskutil apfs decryptVolume "$v" -user disk -passphrase "$PASSWORD" >> "$LOG" 2>&1; done
+        settled "$v"; for v in $VOLS; do unmounted "$v"; done ;;
+    esac
+    if [ $how = mounted ]; then sudo fsck_apfs -n -l "$DEV"; else sudo fsck_apfs -n "$DEV"; fi > "$T/fsck.txt" 2>&1
+    r=$?
+    { echo "--- control, $how: result $r"; cat "$T/fsck.txt"; } >> "$LOG"
+    say "Control, a volume only macOS has written, $how: result $r $(grep -i "error\|warning" "$T/fsck.txt" | head -1)"
+    [ $how = unlocked ] && [ $r != 0 ] && grep -q "$NO_VERDICT" "$T/fsck.txt" && BLIND=1
+    [ $how = decrypted ] && [ $r != 0 ] && problem "the checker does not even like what macOS has decrypted"
+  done
+  finish; rm -f "${W:?}/samples/own.dmg"
+  [ $BLIND = 0 ] || say "The checker cannot look into encrypted volumes here. macOS decrypts a copy of each one instead."
 }
 large_sample() {
   local f="$W/samples/large$1.sparseimage" size=$1 i
@@ -412,12 +473,14 @@ encrypted() {
   say "Encrypted volumes"
   progress "encrypted samples of macOS"
   mkdir -p "$W/samples" "$W/e1" "$W/e2"
+  secret_control
   for how in new later open; do secret_sample $how; done
   cd "$ROOT" || exit 1
   rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/samples"
   rust "--test apfs_for_mac" images_for_a_mac APFS_FOR_MAC="$W/e1" APFS_ENCRYPTED=1
   rust "--lib" apfs::modify::crafted APFS_FOR_MAC="$W/e1" APFS_ENCRYPTED=1
   rust "--test apfs_for_mac" going_on_for_a_mac APFS_FOR_MAC="$W/e1" APFS_IMAGES="$W/samples"
+  SECRET=1
   check "$W/e1" "$W/f1"
   rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/f1"
   rust "--test apfs_for_mac" going_on_for_a_mac APFS_FOR_MAC="$W/e2" APFS_IMAGES="$W/f1"
@@ -425,6 +488,7 @@ encrypted() {
   check "$W/e2" "$W/f2"
   rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/f2"
   rm -rf "${W:?}/f2" "${W:?}/e2" "${W:?}/samples"
+  SECRET=0
 }
 
 pulled_out() {
