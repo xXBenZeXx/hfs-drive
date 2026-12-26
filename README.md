@@ -1,6 +1,6 @@
 # HFS Drive
 
-An open source alternative to MacDrive. Plug a Mac drive into your Windows PC and it appears in the Explorer like any other drive. Mac disk images and Time Machine backups on a NAS open as well.
+An open source alternative to MacDrive, and to HFS+ for Windows and APFS for Windows by Paragon Software. Plug a Mac drive into your Windows PC and it appears in the Explorer like any other drive. Mac disk images and Time Machine backups on a NAS open as well.
 
 **[Download the setup](https://github.com/xXBenZeXx/hfs-drive/releases/latest)**
 
@@ -68,4 +68,4 @@ MIT, see [LICENSE.txt](LICENSE.txt). Licences of the libraries are in [THIRD-PAR
 
 HFS Drive uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp
 
-Not affiliated with OWC or Apple. MacDrive is a product of OWC. Mac and macOS are trademarks of Apple Inc.
+Not affiliated with OWC, Paragon Software or Apple. MacDrive is a product of OWC. HFS+ for Windows and APFS for Windows are products of Paragon Software. Mac and macOS are trademarks of Apple Inc.
