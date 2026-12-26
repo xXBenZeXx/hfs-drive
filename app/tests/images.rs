@@ -89,6 +89,26 @@ fn disk() -> Vec<u8> {
     gpt(512, &[(HFS, &dev.snapshot())])
 }
 
+/// Floppy disks from the time before 1998 are mostly plain copies like this one.
+#[test]
+fn an_old_floppy_disk() {
+    let user = User::new("floppy");
+    let mut damaged = support::image("old");
+    let name = b"Number 50";
+    let at = damaged.windows(name.len()).position(|x| x == name).unwrap();
+    // The node with this file no longer looks like one.
+    damaged[at / 512 * 512 + 8] = 0;
+    for (name, data, why) in [("Diskette.img", support::image("old"), ReadOnly::OldFormat), ("Defekt.dsk", damaged, ReadOnly::OldDamaged)] {
+        let path = user.put(name, &data);
+        let all = user.open(&path);
+        let [e] = &all[..] else { panic!("{all:?}") };
+        assert_eq!((e.label.as_str(), e.state, e.write), ("untitled", State::Ready(Some(why)), false));
+        assert_eq!(fs::read(root(e).join("Size 512")).unwrap().len(), 512);
+        assert_eq!(fs::write(root(e).join("neu.txt"), b"").unwrap_err().raw_os_error(), Some(19));
+        user.close(number_of(&e.key), &path);
+    }
+}
+
 #[test]
 fn an_image_becomes_a_drive() {
     let user = User::new("drive");

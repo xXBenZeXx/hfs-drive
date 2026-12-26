@@ -89,7 +89,7 @@ fn alone(f: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
 
 pub fn image() -> Option<PathBuf> {
     let types = [
-        (t!("Disk images", "Abbilder"), "*.dmg;*.sparseimage;*.cdr;*.img;*.iso"),
+        (t!("Disk images", "Abbilder"), "*.dmg;*.sparseimage;*.cdr;*.img;*.iso;*.dsk;*.hda"),
         (t!("All files", "Alle Dateien"), "*.*"),
     ];
     alone(|| choose(&t!("Choose a disk image", "Abbild auswählen"), &types))

@@ -257,7 +257,7 @@ fn announce(e: &Entry) {
             &t!("Files can be copied and changed. Click here to open the drive.", "Dateien lassen sich kopieren und ändern. Hier klicken, um das Laufwerk zu öffnen."),
             false,
         ),
-        State::Ready(Some(ReadOnly::Requested | ReadOnly::Apfs | ReadOnly::ApfsSpecial)) if !e.write => message(
+        State::Ready(Some(ReadOnly::Requested | ReadOnly::Apfs | ReadOnly::ApfsSpecial | ReadOnly::OldFormat)) if !e.write => message(
             about,
             &text::name(e),
             &t!("Files can be copied from this drive. Click here to open it.", "Dateien lassen sich von diesem Laufwerk kopieren. Hier klicken, um es zu öffnen."),
@@ -793,7 +793,7 @@ fn actions(e: &Entry) -> Vec<Action> {
     match e.state {
         State::Ready(_) if e.image => vec![Action::Open, Action::Eject],
         State::Encrypted if e.image => vec![Action::Unlock, Action::Eject],
-        State::Ready(Some(ReadOnly::ApfsSpecial)) if !e.write => vec![Action::Open, Action::Eject],
+        s if s.is_only_for_reading() && !e.write => vec![Action::Open, Action::Eject],
         State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
@@ -887,7 +887,7 @@ fn show_menu(x: i32, y: i32) {
             if e.state == State::Opening {
                 add(MF_GRAYED, 0, &t!("    is being opened …", "    wird geöffnet …"));
             }
-            if e.image && e.letter.is_some() || e.state == State::Ready(Some(ReadOnly::ApfsSpecial)) {
+            if e.image && e.letter.is_some() || e.state.is_only_for_reading() {
                 add(MF_GRAYED, 0, &t!("    Read-only", "    Nur Lesen"));
             }
             for a in actions(e) {

@@ -34,7 +34,8 @@ pub enum Content {
 
 impl Content {
     pub fn is_readable(self) -> bool {
-        matches!(self, Content::HfsPlus | Content::HfsPlusWrapped | Content::Apfs | Content::CoreStorage)
+        use Content::*;
+        matches!(self, HfsPlus | HfsPlusWrapped | HfsStandard | Apfs | CoreStorage)
     }
     /// Made by a Mac, so the user should hear about it even if it can't be opened.
     pub fn is_mac(self) -> bool {

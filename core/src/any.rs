@@ -1,4 +1,4 @@
-//! One face for both formats, so that a drive does not have to care which one it shows.
+//! One face for all formats, so that a drive does not have to care which one it shows.
 
 use crate::apfs::container::Container as ApfsContainer;
 use crate::apfs::files as apfs;
@@ -6,8 +6,9 @@ use crate::apfs::shared::Shared;
 use crate::corestorage::CoreStorage;
 use crate::crypt::Key;
 use crate::device::{BlockDevice, SameDisk, SubDevice};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fs::{self, Basics, Entry, Info, VolumeInfo};
+use crate::old_hfs;
 use crate::partition::{self, Content, Partition};
 use crate::volume::{ReadOnly, Volume};
 use std::sync::{Arc, Mutex};
@@ -123,12 +124,15 @@ pub enum FileSystem {
     Hfs(fs::FileSystem),
     /// The last part says why nothing can be written.
     Apfs(apfs::FileSystem, Option<ReadOnly>),
+    /// Only for reading.
+    Old(old_hfs::FileSystem),
 }
 
 /// An open file or folder. Only valid for the file system it comes from.
 pub enum Handle {
     Hfs(fs::Handle),
     Apfs(apfs::Handle),
+    Old(old_hfs::Handle),
 }
 
 /// Calls the same function of the file system a handle belongs to.
@@ -137,7 +141,19 @@ macro_rules! call {
         match ($fs, $h) {
             (FileSystem::Hfs(fs), Handle::Hfs(h)) => fs.$function(h $(, $arg)*),
             (FileSystem::Apfs(fs, ..), Handle::Apfs(h)) => fs.$function(h $(, $arg)*),
+            (FileSystem::Old(fs), Handle::Old(h)) => fs.$function(h $(, $arg)*),
             _ => unreachable!("handle of another volume"),
+        }
+    };
+}
+
+/// The same for everything that changes something.
+macro_rules! change {
+    ($fs:expr, $h:expr, $function:ident $(, $arg:expr)*) => {
+        match ($fs, $h) {
+            (FileSystem::Hfs(fs), Handle::Hfs(h)) => fs.$function(h $(, $arg)*),
+            (FileSystem::Apfs(fs, ..), Handle::Apfs(h)) => fs.$function(h $(, $arg)*),
+            _ => Err(Error::ReadOnly),
         }
     };
 }
@@ -148,6 +164,7 @@ impl Handle {
         match self {
             Handle::Hfs(h) => &h.path,
             Handle::Apfs(h) => &h.path,
+            Handle::Old(h) => &h.path,
         }
     }
     /// The same contents can be open and change under a different name.
@@ -155,13 +172,17 @@ impl Handle {
         match self {
             Handle::Hfs(h) => h.linked,
             Handle::Apfs(h) => h.linked,
+            Handle::Old(_) => false,
         }
     }
 }
 
 impl FileSystem {
-    /// Opens a partition that is an HFS+ volume.
+    /// Opens a partition that is an HFS+ volume, or one with the format before it.
     pub fn open_volume(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem> {
+        if old_hfs::is_in(&*dev)? {
+            return Ok(FileSystem::Old(old_hfs::FileSystem::open(dev)?));
+        }
         Ok(FileSystem::Hfs(fs::FileSystem::new(Volume::open(dev, write)?)))
     }
 
@@ -176,6 +197,14 @@ impl FileSystem {
         Ok(FileSystem::Apfs(fs, Some(why)))
     }
 
+    /// Only the oldest format notes dates in the time of the place where the Mac was. `utc` turns them into what
+    /// they mean, both in the steps of [`Info`].
+    pub fn convert_local_dates(&mut self, utc: impl Fn(u64) -> u64) {
+        if let FileSystem::Old(fs) = self {
+            fs.convert_dates(utc);
+        }
+    }
+
     // ---- about the volume ----
 
     /// Name of the format, as Windows shows it.
@@ -183,6 +212,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(_) => "HFS+",
             FileSystem::Apfs(..) => "APFS",
+            FileSystem::Old(_) => "HFS",
         }
     }
 
@@ -190,6 +220,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.volume_info(),
             FileSystem::Apfs(fs, ..) => Ok(fs.volume_info()),
+            FileSystem::Old(fs) => Ok(fs.volume_info()),
         }
     }
 
@@ -197,6 +228,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.is_case_sensitive(),
             FileSystem::Apfs(fs, ..) => fs.is_case_sensitive(),
+            FileSystem::Old(_) => false,
         }
     }
 
@@ -206,6 +238,7 @@ impl FileSystem {
             FileSystem::Hfs(fs) => fs.read_only(),
             FileSystem::Apfs(fs, None) if fs.has_failed() => Some(ReadOnly::WriteFailed),
             FileSystem::Apfs(.., why) => *why,
+            FileSystem::Old(fs) => Some(fs.read_only()),
         }
     }
 
@@ -213,6 +246,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.block_size(),
             FileSystem::Apfs(fs, ..) => fs.block_size(),
+            FileSystem::Old(fs) => fs.block_size(),
         }
     }
 
@@ -221,13 +255,14 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.created(),
             FileSystem::Apfs(fs, ..) => fs.created(),
+            FileSystem::Old(fs) => fs.created(),
         }
     }
 
     /// Something that could not be read when the volume was opened, but does not prevent using it.
     pub fn warning(&self) -> Option<&str> {
         match self {
-            FileSystem::Hfs(_) => None,
+            FileSystem::Hfs(_) | FileSystem::Old(_) => None,
             FileSystem::Apfs(fs, ..) => fs.warning().or(fs.refused()),
         }
     }
@@ -237,6 +272,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.serial(),
             FileSystem::Apfs(fs, ..) => fs.id() as u32,
+            FileSystem::Old(fs) => fs.serial(),
         }
     }
 
@@ -248,6 +284,7 @@ impl FileSystem {
                 n => format!("{n:016x}"),
             },
             FileSystem::Apfs(fs, ..) => format!("{:032x}", fs.id()),
+            FileSystem::Old(fs) => format!("{:08x}", fs.serial()),
         }
     }
 
@@ -257,6 +294,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.lookup(path),
             FileSystem::Apfs(fs, ..) => fs.lookup(path),
+            FileSystem::Old(fs) => fs.lookup(path),
         }
     }
 
@@ -264,6 +302,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.open(path).map(|(h, info)| (Handle::Hfs(h), info)),
             FileSystem::Apfs(fs, ..) => fs.open(path).map(|(h, info)| (Handle::Apfs(h), info)),
+            FileSystem::Old(fs) => fs.open_item(path).map(|(h, info)| (Handle::Old(h), info)),
         }
     }
 
@@ -272,6 +311,7 @@ impl FileSystem {
         match (self, h) {
             (FileSystem::Hfs(fs), Handle::Hfs(h)) => fs.close(h),
             (FileSystem::Apfs(fs, ..), Handle::Apfs(h)) => fs.close(h),
+            (FileSystem::Old(_), Handle::Old(_)) => Ok(()),
             _ => unreachable!("handle of another volume"),
         }
     }
@@ -305,6 +345,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.set_label(label),
             FileSystem::Apfs(fs, ..) => fs.set_label(label),
+            FileSystem::Old(_) => Err(Error::ReadOnly),
         }
     }
 
@@ -312,33 +353,35 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.create(path, folder, basics).map(|(h, info)| (Handle::Hfs(h), info)),
             FileSystem::Apfs(fs, ..) => fs.create(path, folder, basics).map(|(h, info)| (Handle::Apfs(h), info)),
+            FileSystem::Old(_) => Err(Error::ReadOnly),
         }
     }
 
     pub fn overwrite(&self, h: &Handle, basics: &Basics) -> Result<Info> {
-        call!(self, h, overwrite, basics)
+        change!(self, h, overwrite, basics)
     }
 
     pub fn write(&self, h: &Handle, off: Option<u64>, data: &[u8], constrained: bool) -> Result<(usize, Info)> {
-        call!(self, h, write, off, data, constrained)
+        change!(self, h, write, off, data, constrained)
     }
 
     pub fn set_size(&self, h: &Handle, size: u64) -> Result<Info> {
-        call!(self, h, set_size, size)
+        change!(self, h, set_size, size)
     }
 
     pub fn set_allocation(&self, h: &Handle, size: u64) -> Result<Info> {
-        call!(self, h, set_allocation, size)
+        change!(self, h, set_allocation, size)
     }
 
     pub fn set_basics(&self, h: &Handle, basics: &Basics) -> Result<Info> {
-        call!(self, h, set_basics, basics)
+        change!(self, h, set_basics, basics)
     }
 
     pub fn can_delete(&self, path: &[u16]) -> Result<()> {
         match self {
             FileSystem::Hfs(fs) => fs.can_delete(path),
             FileSystem::Apfs(fs, ..) => fs.can_delete(path),
+            FileSystem::Old(_) => Err(Error::ReadOnly),
         }
     }
 
@@ -346,6 +389,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.delete(path),
             FileSystem::Apfs(fs, ..) => fs.delete(path),
+            FileSystem::Old(_) => Err(Error::ReadOnly),
         }
     }
 
@@ -353,6 +397,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.rename(from, to, replace),
             FileSystem::Apfs(fs, ..) => fs.rename(from, to, replace),
+            FileSystem::Old(_) => Err(Error::ReadOnly),
         }
     }
 
@@ -360,7 +405,8 @@ impl FileSystem {
 
     pub fn flush(&self, h: Option<&Handle>) -> Result<()> {
         match (self, h) {
-            (_, Some(h)) => call!(self, h, flush_file),
+            (FileSystem::Old(_), _) => Ok(()),
+            (_, Some(h)) => change!(self, h, flush_file),
             (FileSystem::Hfs(fs), None) => fs.flush(None),
             (FileSystem::Apfs(fs, ..), None) => fs.flush(None),
         }
@@ -371,6 +417,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.tick(),
             FileSystem::Apfs(fs, ..) => fs.tick(),
+            FileSystem::Old(_) => Ok(()),
         }
     }
 
@@ -379,6 +426,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.is_unfinished(),
             FileSystem::Apfs(fs, ..) => fs.is_unfinished(),
+            FileSystem::Old(_) => false,
         }
     }
 
@@ -386,6 +434,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.unmount(),
             FileSystem::Apfs(fs, ..) => fs.unmount(),
+            FileSystem::Old(_) => Ok(()),
         }
     }
 
@@ -394,6 +443,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.fall_asleep(),
             FileSystem::Apfs(fs, ..) => fs.fall_asleep(),
+            FileSystem::Old(_) => Ok(()),
         }
     }
 
@@ -402,6 +452,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.wake_up(),
             FileSystem::Apfs(fs, ..) => fs.wake_up(),
+            FileSystem::Old(fs) => fs.wake_up(),
         }
     }
 
@@ -410,6 +461,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.is_outdated(),
             FileSystem::Apfs(fs, ..) => fs.is_outdated(),
+            FileSystem::Old(fs) => fs.is_outdated(),
         }
     }
 
@@ -418,6 +470,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.is_still_there(),
             FileSystem::Apfs(fs, ..) => fs.is_still_there(),
+            FileSystem::Old(fs) => fs.is_still_there(),
         }
     }
 
@@ -426,6 +479,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.has_changed(),
             FileSystem::Apfs(fs, ..) => fs.has_changed(),
+            FileSystem::Old(fs) => fs.has_changed(),
         }
     }
 
@@ -434,6 +488,7 @@ impl FileSystem {
         match self {
             FileSystem::Hfs(fs) => fs.give_up(),
             FileSystem::Apfs(fs, ..) => fs.give_up(),
+            FileSystem::Old(_) => {}
         }
     }
 }

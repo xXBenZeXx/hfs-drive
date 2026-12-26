@@ -9,7 +9,7 @@ use hfsdrive::manager::{Manager, Source};
 use hfsdrive::pipe;
 use hfsdrive::protocol::{Entry, Notice, Password, Problem, Reply, Request, Snapshot, State};
 use hfsdrive::settings::Settings;
-use hfsdrive::win::wide;
+use hfsdrive::win::{self, wide};
 use hfsplus::device::{BlockDevice, SubDevice};
 use hfsplus::partition::{Content, Partition, scan};
 use hfsplus::volume::{ReadOnly, Volume};
@@ -838,6 +838,57 @@ fn standby() {
     pc.manager.stop();
     disk.check();
     assert!(pc.manager.board().snapshot().notices.is_empty());
+}
+
+/// The format from before 1998. Files can be copied from it, and there is nothing to allow.
+#[test]
+fn old_hfs() {
+    use std::os::windows::fs::MetadataExt;
+    let disk = Fake::new(image("old"));
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let e = pc.drives(1).remove(0);
+    let state = State::Ready(Some(ReadOnly::OldFormat));
+    assert_eq!((e.label.as_str(), e.state, e.write, e.size, e.apfs), ("untitled", state, false, 1_638_400, false));
+    let r = root(&e);
+    assert_eq!(fs::read_dir(&r).unwrap().count(), 18);
+    assert_eq!(fs::read_dir(r.join("Folder\\Inside")).unwrap().count(), 120);
+    // Byte k of file i is made of these two numbers.
+    let content = |i: usize, len: usize| (0..len).map(|k| (31 * i + 7 * k + k / 251) as u8).collect::<Vec<_>>();
+    assert!(fs::read(r.join("In many pieces")).unwrap() == content(8, 150_000));
+    assert!(fs::read(r.join("grüße äöü.TXT")).unwrap() == content(6, 40));
+    assert!(fs::read(r.join("Folder\\Inside\\Number 99")).unwrap() == content(99, 495));
+    let copy = std::env::temp_dir().join(format!("hfsdrive-old-{}", std::process::id()));
+    fs::copy(r.join("Size 5000"), &copy).unwrap();
+    assert!(fs::read(&copy).unwrap() == content(5, 5000));
+    fs::remove_file(copy).unwrap();
+    let hidden = |name: &str| fs::metadata(r.join(name)).unwrap().file_attributes() & 3;
+    assert_eq!((hidden("Size 1"), hidden("Size 511"), hidden("Size 512")), (2, 1, 0));
+    // The clock on the wall showed 14:34 on December 26, 2026, wherever that was.
+    let day = 24 * 60 * 60 * 10_000_000;
+    let created = fs::metadata(r.join("Size 1")).unwrap().creation_time();
+    let wall = 13_442_716_800 * 10_000_000 + day * 14 / 24;
+    assert!((win::utc_of_local(wall)..win::utc_of_local(wall + day / 24)).contains(&created), "{created}");
+
+    assert_eq!(code(fs::write(r.join("neu"), b"x")), WRITE_PROTECT);
+    assert_eq!(code(fs::remove_file(r.join("Size 512"))), WRITE_PROTECT);
+    assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+    let now = pc.manager.board().snapshot().entries.remove(0);
+    assert_eq!((now.state, now.write, now.letter), (state, false, e.letter));
+
+    // An old Mac has renamed a file while the computer was asleep.
+    assert!(pc.manager.fall_asleep(Duration::from_secs(10)));
+    let mut other = image("old");
+    other[1024 + 73] ^= 1;
+    let name = other.windows(8).position(|x| x == b"Size 513").unwrap();
+    other[name + 7] = b'x';
+    disk.medium().sleep(Some(other));
+    pc.manager.wake_up();
+    pc.wait("the drive", |s| s.entries.len() == 1 && s.entries[0].state == state && r.join("Size 51x").exists());
+    assert!(fs::read(r.join("Size 512")).unwrap() == content(3, 512));
+    let e = pc.drives(1).remove(0);
+    assert_eq!(pc.manager.eject(&e.key, false), Reply::Done);
+    pc.manager.stop();
 }
 
 /// An encrypted volume next to one that is not. Both can be changed at the same time.

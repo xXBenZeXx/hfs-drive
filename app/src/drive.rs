@@ -712,8 +712,9 @@ impl Drive {
     }
 
     /// The volume is ready, but nobody can see it before it has a drive letter.
-    pub fn new(fs: FileSystem, sector: u32) -> io::Result<Drive> {
+    pub fn new(mut fs: FileSystem, sector: u32) -> io::Result<Drive> {
         let api = Api::get()?;
+        fs.convert_local_dates(win::utc_of_local);
         let params = volume_params(&fs, sector);
         let shared = Box::new(Shared {
             api,

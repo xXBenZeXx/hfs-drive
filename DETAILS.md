@@ -22,6 +22,7 @@ HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it 
 ## Drives
 
 - HFS+ and APFS work with and without case-sensitive names, HFS+ also with and without journal.
+- Old HFS, the format of Macs from before 1998, can only be read. Names with characters from Western countries are shown correctly, others are not, for example Japanese ones. CDs in a CD drive do not appear, but images of them can be opened.
 - If an APFS drive has several volumes, each one gets its own drive letter. Volumes that only macOS itself needs are not shown.
 - "Allow writing" is remembered for the drive. Only administrators can choose it for built-in disks, and only they can change the name of a drive.
 - An encrypted drive also opens with its recovery key. Startup disks from before APFS that were encrypted with FileVault work as well.
@@ -43,7 +44,7 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 
 ## Disk images and backups on a NAS
 
-- These open: `.dmg` with every kind of compression that macOS uses, `.sparseimage`, `.sparsebundle`, `.backupbundle`, and plain images such as `.cdr`. If they are encrypted, HFS Drive asks for the password.
+- These open: `.dmg` with every kind of compression that macOS uses, `.sparseimage`, `.sparsebundle`, `.backupbundle`, and plain images such as `.cdr`, `.iso`, `.img` or `.dsk`. If they are encrypted, HFS Drive asks for the password.
 - These do not open: images that are split into several files (`.dmgpart`), the format ASIF of macOS 26, images that need a certificate instead of a password, and images that were encrypted before Mac OS X 10.5.
 - You can also right-click the folder of a backup and choose "Open with HFS Drive". In Windows 11, this is under "Show more options".
 - If another program already opens `.dmg` files, the setup does not change that. Right-click such a file and choose "Open with".
@@ -55,7 +56,7 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 ## Files
 
 - Characters that Windows does not allow in names appear as similar wide characters, such as ？ for ?. The names on the drive stay the same.
-- Some old Mac files, such as fonts and clippings, keep their contents in a second part called the resource fork. This part is not copied.
+- Some old Mac files, such as fonts and clippings, keep their contents in a second part called the resource fork. This part is not copied. It also holds most of the programs from the time before Mac OS X, so they often appear with 0 bytes.
 - Owners and permissions from the Mac have no effect.
 - Links to folders appear as small text files with the target in them.
 - Files that macOS has compressed can be read normally. The only exception is the LZBITMAP method.

@@ -46,6 +46,10 @@ pub enum ReadOnly {
     ApfsSpecial,
     /// On an encrypted volume, it is not certain enough where everything belongs.
     Unconfirmed,
+    /// The format from before 1998. This program only reads it.
+    OldFormat,
+    /// The same, and something in its list of files is damaged, so some of them may be missing.
+    OldDamaged,
 }
 
 /// The journal as found on the volume.

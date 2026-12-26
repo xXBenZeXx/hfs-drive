@@ -16,7 +16,8 @@ An open source alternative to MacDrive, and to HFS+ for Windows and APFS for Win
 | APFS, encrypted | ✅ | ✅ [experimental](DETAILS.md#writing-to-apfs) | ✅ |
 | Disk image (`.dmg`, `.sparseimage`), also encrypted | ✅ | ❌ | ✅ |
 | Time Machine backup on a NAS, also encrypted | ✅ | ❌ | ✅ |
-| Old HFS, Fusion Drive, RAID | ❌ | ❌ | ❌ |
+| Old HFS (Macs from before 1998) | ✅ | ❌ | ✅ |
+| Fusion Drive, RAID | ❌ | ❌ | ❌ |
 
 **Writing to APFS is experimental.** A mistake could destroy everything on the drive. Only allow it if there is a copy of all files somewhere else.
 

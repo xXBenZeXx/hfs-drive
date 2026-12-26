@@ -866,7 +866,7 @@ impl Worker {
     fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
         let Some(i) = self.slot(key) else { return Reply::Unknown };
         let Some(id) = self.slots[i].id.clone() else { return Reply::Unknown };
-        if on && (self.slots[i].entry.state == State::Ready(Some(ReadOnly::ApfsSpecial)) || self.info.image.is_some()) {
+        if on && (self.slots[i].entry.state.is_only_for_reading() || self.info.image.is_some()) {
             // The state already says why. If the wish was noted, a later version that can write
             // would start doing so without being asked.
             return Reply::Done;
@@ -889,7 +889,7 @@ impl Worker {
         if mounted {
             self.mount(i);
         }
-        if on && self.slots[i].entry.state == State::Ready(Some(ReadOnly::ApfsSpecial)) {
+        if on && self.slots[i].entry.state.is_only_for_reading() {
             // It only turned out now that this is not possible.
             if let Some(s) = &self.shared.settings {
                 s.set_write(&id, false);

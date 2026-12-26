@@ -1,5 +1,5 @@
 //! Reading and writing Mac OS Extended (HFS+) and APFS volumes. Both can also be read if they are
-//! encrypted or in a disk image.
+//! encrypted or in a disk image. Volumes with HFS, the format before them, can be read.
 //!
 //! This crate knows nothing about Windows. It works on anything that implements
 //! [`device::BlockDevice`], so all of it can be tested with disk images.
@@ -15,7 +15,8 @@
 //! * [`volume`]: folders, files, free space
 //! * [`fs`]: paths, open files and Windows names on top of a volume
 //! * [`apfs`]: the same for APFS, with layers of its own
-//! * [`any`]: one face for both formats
+//! * [`old_hfs`]: the format from before 1998
+//! * [`any`]: one face for all formats
 //! * [`describe`]: facts about a disk for a report about an error
 #![forbid(unsafe_code)]
 
@@ -38,6 +39,7 @@ pub mod image;
 pub mod journal;
 mod modify;
 pub mod names;
+pub mod old_hfs;
 pub mod partition;
 mod plist;
 mod recent;

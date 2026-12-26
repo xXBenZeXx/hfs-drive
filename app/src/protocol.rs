@@ -146,8 +146,10 @@ words!(read_only: ReadOnly {
     ReadOnly::Apfs => "apfs",
     ReadOnly::ApfsSpecial => "apfs-special",
     ReadOnly::Unconfirmed => "unconfirmed",
+    ReadOnly::OldFormat => "old-format",
+    ReadOnly::OldDamaged => "old-damaged",
 });
-const READ_ONLY: [ReadOnly; 13] = [
+const READ_ONLY: [ReadOnly; 15] = [
     ReadOnly::Requested,
     ReadOnly::NotEjected,
     ReadOnly::JournalUnusable,
@@ -161,14 +163,15 @@ const READ_ONLY: [ReadOnly; 13] = [
     ReadOnly::Apfs,
     ReadOnly::ApfsSpecial,
     ReadOnly::Unconfirmed,
+    ReadOnly::OldFormat,
+    ReadOnly::OldDamaged,
 ];
 
 words!(content: Content {
-    Content::HfsStandard => "hfs",
     Content::AppleRaid => "raid",
     _ => "other",
 });
-const CONTENT: [Content; 3] = [Content::HfsStandard, Content::AppleRaid, Content::Other];
+const CONTENT: [Content; 2] = [Content::AppleRaid, Content::Other];
 
 words!(problem: Problem {
     Problem::Damaged => "damaged",
@@ -207,6 +210,11 @@ fn find<T: Copy>(all: &[T], word: impl Fn(T) -> &'static str, text: &str) -> Opt
 }
 
 impl State {
+    /// The volume is open, but there is no way to change anything on it. The state says why.
+    pub fn is_only_for_reading(self) -> bool {
+        matches!(self, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::OldFormat | ReadOnly::OldDamaged)))
+    }
+
     fn encode(self) -> String {
         match self {
             State::Ready(None) => "ready".into(),

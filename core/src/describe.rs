@@ -10,6 +10,7 @@ use crate::crypt::Key;
 use crate::device::{BlockDevice, SubDevice};
 use crate::error::{Error, Result};
 use crate::format::{SIG_HFS_PLUS, SIG_HFSX, VOLUME_HEADER_OFFSET};
+use crate::old_hfs;
 use crate::partition::{Content, Partition, Scheme};
 use crate::volume::{JournalState, Volume};
 use std::sync::Arc;
@@ -54,6 +55,7 @@ pub fn volumes(disk: &Arc<dyn BlockDevice>, p: &Partition, known: &dyn Fn(Option
     let inside = |p: &Partition| -> Arc<dyn BlockDevice> { Arc::new(SubDevice::new(disk.clone(), p.offset, p.len)) };
     match p.content {
         Content::HfsPlus | Content::HfsPlusWrapped => hfs(&inside(p), known(None).is_open),
+        Content::HfsStandard => old_hfs(&inside(p)),
         Content::Apfs => apfs::container::Container::describe(inside(p), known),
         Content::CoreStorage => {
             let parts = crate::partition::scan(&**disk).unwrap_or_default();
@@ -71,6 +73,22 @@ pub(crate) fn outcome<T>(r: &Result<T>) -> String {
         Err(Error::Encrypted) => "needs a password".into(),
         Err(e) => format!("does not open: {e}"),
     }
+}
+
+/// A volume in the format before HFS+.
+fn old_hfs(dev: &Arc<dyn BlockDevice>) -> Vec<String> {
+    let mut b = [0u8; 512];
+    if let Err(e) = dev.read_at(VOLUME_HEADER_OFFSET, &mut b) {
+        return vec![format!("header: {e}")];
+    }
+    let volume = old_hfs::FileSystem::open(dev.clone());
+    vec![
+        format!(
+            "header: attributes {:#x}, {} blocks of {} from sector {}, {} free, {} files, {} folders, indexes of {} and {} bytes",
+            be16(&b, 10), be16(&b, 18), be32(&b, 20), be16(&b, 28), be16(&b, 34), be32(&b, 84), be32(&b, 88), be32(&b, 130), be32(&b, 146)
+        ),
+        outcome(&volume) + if volume.is_ok_and(|v| v.is_damaged()) { ", with errors" } else { "" },
+    ]
 }
 
 /// An HFS+ volume.

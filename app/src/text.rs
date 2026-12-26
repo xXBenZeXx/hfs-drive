@@ -1,7 +1,6 @@
 //! Everything the user gets to read, in German and English.
 
 use crate::protocol::{Entry, Notice, Problem, State};
-use hfsplus::partition::Content;
 use hfsplus::volume::ReadOnly;
 use std::sync::OnceLock;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
@@ -69,7 +68,7 @@ pub fn summary(e: &Entry) -> String {
 /// The same as [`explanation`], where disk images need other words.
 fn about_image(e: &Entry) -> Option<String> {
     Some(match e.state {
-        State::Ready(_) => t!(
+        State::Ready(r) if r != Some(ReadOnly::OldDamaged) => t!(
             "Files can be copied from it. HFS Drive only reads images and backups, so nothing in them is ever changed.",
             "Dateien lassen sich daraus kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
         ),
@@ -96,8 +95,8 @@ fn about_image(e: &Entry) -> Option<String> {
                 "Ein anderes Programm verwendet es, zum Beispiel weil es noch heruntergeladen wird. Bitte dieses Programm schließen und es noch einmal versuchen.",
             ),
             Problem::NothingInside => t!(
-                "There is nothing in the formats Mac OS Extended or APFS in it. It may also be incomplete, for example after an interrupted download.",
-                "Darin ist nichts in den Formaten Mac OS Extended oder APFS. Vielleicht ist es auch unvollständig, zum Beispiel nach einem abgebrochenen Download.",
+                "There is nothing in the formats HFS, Mac OS Extended or APFS in it. It may also be incomplete, for example after an interrupted download.",
+                "Darin ist nichts in den Formaten HFS, Mac OS Extended oder APFS. Vielleicht ist es auch unvollständig, zum Beispiel nach einem abgebrochenen Download.",
             ),
             Problem::Unsupported => t!(
                 "HFS Drive does not know this kind of image or backup.",
@@ -176,6 +175,14 @@ pub fn explanation(e: &Entry) -> String {
                 "Files can be copied from this drive. Nothing on it can be changed until you allow writing. For APFS, the format of newer Macs, writing is still experimental.",
                 "Dateien lassen sich von diesem Laufwerk kopieren. Geändert werden kann darauf nichts, solange Schreiben nicht erlaubt ist. Bei APFS, dem Format neuerer Macs, ist das noch experimentell.",
             ),
+            ReadOnly::OldFormat => t!(
+                "Files can be copied from this drive. It uses HFS, the format of Macs from before 1998. HFS Drive only reads it, so nothing on it is ever changed.",
+                "Dateien lassen sich von diesem Laufwerk kopieren. Es verwendet HFS, das Format der Macs aus der Zeit vor 1998. HFS Drive liest es nur, geändert wird darauf nichts.",
+            ),
+            ReadOnly::OldDamaged => t!(
+                "Files can be copied, but the list of files is damaged, so some of them may be missing.",
+                "Dateien lassen sich kopieren, aber die Liste der Dateien ist beschädigt. Deshalb fehlen vielleicht einige.",
+            ),
             ReadOnly::ApfsSpecial => t!(
                 "Files can be copied from this drive. HFS Drive cannot change anything on it. It belongs to a Mac or to Time Machine, or has something on it that HFS Drive does not know well enough.",
                 "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts. Es gehört zu einem Mac oder zu Time Machine, oder es enthält etwas, das HFS Drive nicht gut genug kennt.",
@@ -187,16 +194,10 @@ pub fn explanation(e: &Entry) -> String {
             "Zum Öffnen das Passwort eingeben. Der Wiederherstellungsschlüssel geht auch.",
         ),
         State::Ejected => t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden."),
-        State::Unsupported(c) => match c {
-            Content::AppleRaid => t!(
-                "This drive belongs to a RAID that was set up on a Mac. HFS Drive cannot open it.",
-                "Dieses Laufwerk gehört zu einem RAID, das an einem Mac eingerichtet wurde. HFS Drive kann es nicht öffnen.",
-            ),
-            _ => t!(
-                "This drive uses HFS, the format that came before Mac OS Extended. HFS Drive cannot open it.",
-                "Dieses Laufwerk verwendet HFS, das Format vor Mac OS Extended. HFS Drive kann es nicht öffnen.",
-            ),
-        },
+        State::Unsupported(_) => t!(
+            "This drive belongs to a RAID that was set up on a Mac. HFS Drive cannot open it.",
+            "Dieses Laufwerk gehört zu einem RAID, das an einem Mac eingerichtet wurde. HFS Drive kann es nicht öffnen.",
+        ),
         State::Failed(p) => match p {
             Problem::Damaged => {
                 t!("The drive is damaged. ", "Das Laufwerk ist beschädigt. ") + &repair()
@@ -214,8 +215,8 @@ pub fn explanation(e: &Entry) -> String {
                 "Das Laufwerk verwendet eine Variante von Mac OS Extended oder APFS, die HFS Drive nicht kennt, oder es gehört zu einem Fusion Drive.",
             ),
             Problem::NothingInside => t!(
-                "There is nothing in the formats Mac OS Extended or APFS in it.",
-                "Darin ist nichts in den Formaten Mac OS Extended oder APFS.",
+                "There is nothing in the formats HFS, Mac OS Extended or APFS in it.",
+                "Darin ist nichts in den Formaten HFS, Mac OS Extended oder APFS.",
             ),
             Problem::NoAccess | Problem::InUse => t!(
                 "Another program is using the drive. Close it and plug the drive in again.",

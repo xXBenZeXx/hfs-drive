@@ -10,11 +10,26 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::Time::*;
 use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
 
 /// Text with a zero at the end, as Windows expects it.
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// What a date in local time means, both in steps of 100 nanoseconds since 1601. Whether it was summer or
+/// winter then makes a difference.
+pub fn utc_of_local(local: u64) -> u64 {
+    let from = FILETIME { dwLowDateTime: local as u32, dwHighDateTime: (local >> 32) as u32 };
+    let mut to = from;
+    let done = unsafe {
+        let (mut wall, mut utc) = std::mem::zeroed();
+        FileTimeToSystemTime(&from, &mut wall) != 0
+            && TzSpecificLocalTimeToSystemTime(null(), &wall, &mut utc) != 0
+            && SystemTimeToFileTime(&utc, &mut to) != 0
+    };
+    if done { u64::from(to.dwHighDateTime) << 32 | u64::from(to.dwLowDateTime) } else { local }
 }
 
 /// Text up to the first zero.
@@ -147,6 +162,25 @@ pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io:
 mod tests {
     use super::*;
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+
+    #[test]
+    fn dates_in_local_time() {
+        let local_of_utc = |utc: u64| unsafe {
+            let from = FILETIME { dwLowDateTime: utc as u32, dwHighDateTime: (utc >> 32) as u32 };
+            let (mut a, mut b) = (std::mem::zeroed(), std::mem::zeroed());
+            let mut to = from;
+            assert!(FileTimeToSystemTime(&from, &mut a) != 0 && SystemTimeToTzSpecificLocalTime(null(), &a, &mut b) != 0);
+            assert!(SystemTimeToFileTime(&b, &mut to) != 0);
+            u64::from(to.dwHighDateTime) << 32 | u64::from(to.dwLowDateTime)
+        };
+        // A winter day and a summer day in 1994, at noon.
+        for seconds in [12_403_800_000u64, 12_419_438_400] {
+            let utc = seconds * 10_000_000;
+            assert_eq!(utc_of_local(local_of_utc(utc)), utc);
+        }
+        // Nobody knows what this means, so it stays.
+        assert_eq!(utc_of_local(u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn nobody_sleeps_during_this_test() {
