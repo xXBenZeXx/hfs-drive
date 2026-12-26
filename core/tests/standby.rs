@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::blank::*;
 use support::check::check;
+use support::work::volume_in;
 use support::*;
 
 /// A drive with one volume in either format.
@@ -22,13 +23,14 @@ enum Drive {
 }
 
 /// With and without a journal, and with small blocks, where everything goes through the same memory.
-const ALL: [&str; 4] = ["apfs", "journaled", "plain", "small512"];
-const SMALL: [&str; 4] = ["apfs", "tiny", "tinyx", "small512"];
+const ALL: [&str; 5] = ["apfs", "encrypted", "journaled", "plain", "small512"];
+const SMALL: [&str; 5] = ["apfs", "encrypted", "tiny", "tinyx", "small512"];
 
 impl Drive {
     fn new(kind: &str) -> Drive {
         match kind {
             "apfs" => Drive::Apfs(blank(16_000, &[volume("Mac")])),
+            "encrypted" => Drive::Apfs(blank(16_000, &[Wanted { password: Some(PASSWORD), ..volume("Mac") }])),
             _ => Drive::Hfs(MemDevice::new(image(kind))),
         }
     }
@@ -48,7 +50,7 @@ impl Drive {
             Drive::Hfs(_) => FileSystem::open_volume(dev, true).unwrap(),
             Drive::Apfs(_) => {
                 let part = &scan(&*dev).unwrap()[0];
-                Container::open(dev.clone(), part).unwrap().open_volume(0, None, true).unwrap()
+                volume_in(&Container::open(dev.clone(), part).unwrap(), 0, true)
             }
         }
     }
@@ -452,11 +454,21 @@ fn reading_after_a_mac_has_used_the_drive() {
 /// the work of a Mac.
 #[test]
 fn next_to_a_volume_that_changes() {
-    let disk = blank(4000, &[volume("Lesen"), volume("Schreiben")]);
+    for nth in [None, Some(0), Some(1)] {
+        next_to_each_other(nth);
+    }
+}
+
+fn next_to_each_other(encrypted: Option<usize>) {
+    let mut volumes = [volume("Lesen"), volume("Schreiben")];
+    if let Some(nth) = encrypted {
+        volumes[nth].password = Some(PASSWORD);
+    }
+    let disk = blank(4000, &volumes);
     let part = &scan(&*disk).unwrap()[0];
     let first = Container::open(disk.clone(), part).unwrap();
-    let reading = first.open_volume(0, None, false).unwrap();
-    let writing = Container::open_beside(disk.clone(), part, Some(&first)).unwrap().open_volume(1, None, true).unwrap();
+    let reading = volume_in(&first, 0, false);
+    let writing = volume_in(&Container::open_beside(disk.clone(), part, Some(&first)).unwrap(), 1, true);
     for i in 0..5 {
         writing.put(&format!("\\{i}"), &[i; 50_000]);
         writing.fall_asleep().unwrap();
@@ -471,13 +483,13 @@ fn next_to_a_volume_that_changes() {
     }
     writing.fall_asleep().unwrap();
     let mac = Disk::new(disk.count(), disk.contents());
-    let on_mac = Container::open(mac.clone(), part).unwrap().open_volume(0, None, true).unwrap();
+    let on_mac = volume_in(&Container::open(mac.clone(), part).unwrap(), 0, true);
     on_mac.put("\\vom Mac", b"neu");
     on_mac.unmount().unwrap();
     disk.sleep(Some(mac.contents()));
     assert!(!reading.wake_up().unwrap() && writing.is_outdated() && !writing.wake_up().unwrap());
     // What is known now is of no use for anybody else.
-    let again = Container::open_beside(disk.clone(), part, Some(&first)).unwrap().open_volume(0, None, true).unwrap();
+    let again = volume_in(&Container::open_beside(disk.clone(), part, Some(&first)).unwrap(), 0, true);
     assert!(again.wake_up().unwrap());
     assert_eq!(again.names("\\"), ["vom Mac"]);
 }

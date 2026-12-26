@@ -147,7 +147,7 @@ impl Queue {
             let key = [xid, start].map(u64::to_le_bytes).concat();
             (key, if n == 1 { Vec::new() } else { n.to_le_bytes().to_vec() })
         });
-        let nodes = self.shape().build(&self.root, records.collect(), new_oid);
+        let nodes = self.shape().build(&self.root, records.collect(), new_oid)?;
         if nodes.len() > self.limit.max(1) {
             return Err(damaged("a queue is too long"));
         }
@@ -481,7 +481,10 @@ impl Space {
     /// Finds up to `want` free blocks in one piece, directly at `goal` if possible. They are kept
     /// for the caller, who has to [`use`](Self::take) them or [`give them back`](Self::give_back).
     pub fn reserve(&mut self, goal: Option<u64>, want: u64, purpose: For) -> Result<(u64, u64)> {
-        debug_assert!(want > 0);
+        if want == 0 {
+            // The search for it would never end.
+            return Err(damaged("nobody needs these blocks"));
+        }
         let mut found = None;
         if let Some(g) = goal.filter(|&g| g < self.count) {
             found = self.next_gap(g, self.count.min(g.saturating_add(want)), want)?.filter(|r| r.0 == g);

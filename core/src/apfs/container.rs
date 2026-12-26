@@ -39,9 +39,9 @@ const HARDWARE: u16 = 0x140;
 const BACKUP: u16 = 0x180;
 
 // How a volume is encrypted.
-const UNENCRYPTED: u64 = 0x1;
+pub(super) const UNENCRYPTED: u64 = 0x1;
 /// There is one key for everything. Otherwise every file has its own, as on an iPhone.
-const ONE_KEY: u64 = 0x8;
+pub(super) const ONE_KEY: u64 = 0x8;
 
 /// Steps of 100 nanoseconds since 1601, from nanoseconds since 1970. 0 means that there is no date.
 pub(super) fn date(nanoseconds: u64) -> u64 {
@@ -113,6 +113,8 @@ pub struct Container {
     pub(super) map: Arc<ObjectMap>,
     /// There is no later state, not even an incomplete one.
     pub(super) is_newest: bool,
+    /// Number of the latest change on the disk, even if it is not complete.
+    pub(super) newest: u64,
 }
 
 impl Container {
@@ -144,6 +146,12 @@ impl Container {
     }
 
     pub fn open(dev: Arc<dyn BlockDevice>) -> Result<Container> {
+        Self::open_for(dev, None)
+    }
+
+    /// The same for somebody who has the key of a volume. Only with the key, it shows whether the latest state
+    /// of an encrypted volume is complete.
+    pub fn open_for(dev: Arc<dyn BlockDevice>, known: Option<(usize, &Key)>) -> Result<Container> {
         let (size, area) = Self::layout(&*dev)?;
         let blocks = Arc::new(Blocks::new(dev, size));
         let read: Vec<Result<Block>> = std::iter::once(0).chain(area).map(|no| blocks.raw(no)).collect();
@@ -155,14 +163,15 @@ impl Container {
             .filter(|b| &b[32..36] == MAGIC && b.kind() == kind::CONTAINER && le32(b, 36) == size && b.is_intact())
             .collect();
         heads.sort_by_key(|b| std::cmp::Reverse(b.xid()));
+        let newest = heads.first().map_or(0, |b| b.xid());
 
         // After a power failure, parts of the latest state may be missing. The one before is
         // complete then. If it is not, the disk has bad spots, and the latest state is the best.
         let (mut best, mut error) = (None, Error::corrupt("the container has no valid superblock"));
         for (i, head) in heads.into_iter().enumerate() {
             match Self::with(&blocks, head) {
-                Ok(c) if c.is_complete() => return Ok(Container { is_newest: i == 0 && all_read, ..c }),
-                Ok(c) => best = best.or(Some(c)),
+                Ok(c) if c.is_complete(known) => return Ok(Container { is_newest: i == 0 && all_read, newest, ..c }),
+                Ok(c) => best = best.or(Some(Container { newest, ..c })),
                 Err(e) if i == 0 => error = e,
                 Err(_) => {}
             }
@@ -179,7 +188,7 @@ impl Container {
             return Err(Error::Unsupported(format!("container with unknown features ({features:#x})")));
         }
         let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid(), None)?);
-        Ok(Container { blocks: blocks.clone(), head, map, is_newest: false })
+        Ok(Container { blocks: blocks.clone(), head, map, is_newest: false, newest: 0 })
     }
 
     /// See [`describe`](crate::describe).
@@ -198,7 +207,7 @@ impl Container {
         let Ok(c) = container else { return out };
         let keys = c.keybag();
         let free = c.free().map_or("unknown".into(), |n| n.to_string());
-        out.push(format!("newest change {}, complete: {}, free bytes: {free}", c.xid(), c.is_complete()));
+        out.push(format!("newest change {}, complete: {}, free bytes: {free}", c.xid(), c.is_complete(None)));
         out.push(format!("writing: {}", outcome(&Writer::open(&c))));
         for (i, volume) in c.volumes() {
             let head = match volume {
@@ -215,17 +224,20 @@ impl Container {
                 outcome(&Volume::open(&c, i, known(Some(i)).key.as_ref()))
             ));
             if head.is_encrypted() {
-                out.push(format!("volume {i}: keys {}", keys.as_ref().map_or_else(Error::to_string, |k| k.kinds(&head.uuid()))));
+                let keys = keys.as_ref().map_or_else(Error::to_string, |k| k.kinds(&head.uuid()));
+                let map = c.blocks.at(le64(h, 128), kind::OBJECT_MAP).map_or_else(|e| e.to_string(), |m| format!("{:#x}", le32(&m, 32)));
+                out.push(format!("volume {i}: keys {keys}, object map {map}"));
             }
         }
         out
     }
 
-    fn is_complete(&self) -> bool {
-        self.volumes().into_iter().all(|(_, v)| {
+    fn is_complete(&self, known: Option<(usize, &Key)>) -> bool {
+        self.volumes().into_iter().all(|(i, v)| {
             v.is_ok_and(|head| {
+                let key = known.filter(|k| k.0 == i).map(|k| k.1);
                 let has_snapshots = Volume::has_list_of_snapshots(&self.blocks, &head);
-                has_snapshots && matches!(Volume::new(&self.blocks, self.xid(), head, None), Ok(_) | Err(Error::Encrypted))
+                has_snapshots && matches!(Volume::new(&self.blocks, self.xid(), head, key), Ok(_) | Err(Error::Encrypted))
             })
         })
     }
@@ -257,12 +269,16 @@ impl Container {
         (0..MAX_VOLUMES).filter(used).map(|i| (i, self.volume(i))).collect()
     }
 
-    pub fn volume(&self, index: usize) -> Result<Header> {
-        let oid = if index < MAX_VOLUMES { le64(&self.head, 184 + index * 8) } else { 0 };
-        if oid == 0 {
-            return Err(Error::NotFound);
+    /// The number of the superblock of a volume. It stays the same for as long as the volume exists.
+    pub(super) fn volume_oid(&self, index: usize) -> Result<u64> {
+        match if index < MAX_VOLUMES { le64(&self.head, 184 + index * 8) } else { 0 } {
+            0 => Err(Error::NotFound),
+            oid => Ok(oid),
         }
-        Header::new(self.map.load(oid)?)
+    }
+
+    pub fn volume(&self, index: usize) -> Result<Header> {
+        Header::new(self.map.load(self.volume_oid(index)?)?)
     }
 
     fn keybag(&self) -> Result<Keybag> {
@@ -274,7 +290,11 @@ impl Container {
     pub fn unlock(&self, index: usize, password: &str) -> Result<Key> {
         let head = self.volume(index)?;
         let key = self.keybag()?.unlock(&head.uuid(), password)?;
-        Volume::new(&self.blocks, self.xid(), head, Some(&key)).map(|_| key)
+        match Volume::new(&self.blocks, self.xid(), head, Some(&key)) {
+            // The key is right, and the state before the latest one can still be complete.
+            Ok(_) | Err(Error::Corrupt(_)) => Ok(key),
+            Err(e) => Err(e),
+        }
     }
 
     /// What the owner of a volume has written down to remember the password. Often empty.

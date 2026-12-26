@@ -3,12 +3,10 @@
 //! Nodes refer to the nodes below them by position, or by a number that has to be looked up in
 //! an object map. A map is a tree as well. For every object it knows where each version of it is.
 
-use super::blocks::{Block, Blocks, MEMORY, kind, lock};
+use super::blocks::{Block, Blocks, Vault, kind, lock};
 use super::writer::Writer;
 use crate::bytes::*;
-use crate::crypt::Cipher;
 use crate::error::{Error, Result};
-use crate::recent::Recent;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -33,6 +31,9 @@ const PHYSICAL: u32 = 0x10;
 const DELETED: u32 = 1;
 const ENCRYPTED: u32 = 4;
 const NO_HEADER: u32 = 8;
+/// Changes every time a Mac begins to encrypt or decrypt a volume that already has something on it. The map
+/// has this property as well. Everything that still differs from it has to be done.
+pub(super) const GENERATION: u32 = 0x10;
 
 pub(super) fn damaged(what: &str) -> Error {
     Error::Corrupt(format!("tree: {what}"))
@@ -139,10 +140,12 @@ impl Tree {
         };
         let sizes = (le32(&root, info + 8) as usize, le32(&root, info + 12) as usize);
         let limit = root.len();
-        if sizes.0 > limit || sizes.1 > limit {
+        let root = Node::new(root, true)?;
+        // Every key starts with a number of 64 bits.
+        if sizes.0 > limit || sizes.1 > limit || root.fixed && sizes.0 < 8 {
             return Err(damaged("impossible size of records"));
         }
-        Ok(Tree { blocks: blocks.clone(), root: Node::new(root, true)?, sizes, map })
+        Ok(Tree { blocks: blocks.clone(), root, sizes, map })
     }
 
     /// Opens a tree that is found by position.
@@ -250,27 +253,37 @@ pub struct ObjectMap {
     moved: Arc<Mutex<BTreeMap<u64, Option<u64>>>>,
     /// Later versions are not wanted.
     xid: u64,
-    /// For the nodes of an encrypted volume, and the ones that were decrypted lately.
-    cipher: Option<Arc<Cipher>>,
-    decrypted: Arc<Mutex<Recent<Block>>>,
+    /// Opens the nodes of an encrypted volume.
+    vault: Option<Arc<Vault>>,
+    /// What every entry has if no Mac is in the middle of something.
+    properties: u32,
 }
 
 impl ObjectMap {
-    pub(super) fn open(blocks: &Arc<Blocks>, no: u64, xid: u64, cipher: Option<Arc<Cipher>>) -> Result<ObjectMap> {
+    pub(super) fn open(blocks: &Arc<Blocks>, no: u64, xid: u64, vault: Option<Arc<Vault>>) -> Result<ObjectMap> {
         let map = blocks.at(no, kind::OBJECT_MAP)?;
         let tree = Tree::at(blocks, le64(&map, 48))?;
         if tree.sizes != (16, 16) || !tree.root.fixed {
             return Err(damaged("unknown kind of object map"));
         }
-        let decrypted = Arc::new(Mutex::new(Recent::new(MEMORY)));
-        Ok(ObjectMap { blocks: blocks.clone(), tree: Some(Arc::new(tree)), moved: Arc::default(), xid, cipher, decrypted })
+        let properties = le32(&map, 32) & GENERATION | if vault.is_some() { ENCRYPTED } else { 0 };
+        Ok(ObjectMap { blocks: blocks.clone(), tree: Some(Arc::new(tree)), moved: Arc::default(), xid, vault, properties })
     }
 
     /// A map of objects whose places are known.
     pub(super) fn of(blocks: &Arc<Blocks>, places: BTreeMap<u64, u64>) -> ObjectMap {
         let moved = Arc::new(Mutex::new(places.into_iter().map(|(oid, no)| (oid, Some(no))).collect()));
-        let decrypted = Arc::new(Mutex::new(Recent::new(0)));
-        ObjectMap { blocks: blocks.clone(), tree: None, moved, xid: u64::MAX, cipher: None, decrypted }
+        ObjectMap { blocks: blocks.clone(), tree: None, moved, xid: u64::MAX, vault: None, properties: 0 }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_properties_for_test(&self, properties: u32) -> ObjectMap {
+        ObjectMap { properties: self.properties & !GENERATION | properties, ..self.clone() }
+    }
+
+    /// What the objects have to be encrypted with.
+    pub(super) fn vault(&self) -> Option<&Arc<Vault>> {
+        self.vault.as_ref()
     }
 
     /// The map as it was after an earlier change. Everything a snapshot needs is still in it.
@@ -297,7 +310,7 @@ impl ObjectMap {
         lock(&self.moved).len()
     }
 
-    /// Where an object is that is not encrypted.
+    /// Where an object is that is going to change.
     pub(super) fn place(&self, oid: u64) -> Result<u64> {
         let missing = || Error::Corrupt(format!("object {oid} is missing"));
         if let Some(place) = lock(&self.moved).get(&oid) {
@@ -309,7 +322,7 @@ impl ObjectMap {
         if versions.next()?.is_some_and(|r| le64(r.key(), 0) == oid) {
             return Err(damaged("an object has several versions, although there is no snapshot"));
         }
-        if le32(r.value(), 0) != 0 || le32(r.value(), 4) != self.blocks.size() {
+        if le32(r.value(), 0) != self.properties || le32(r.value(), 4) != self.blocks.size() {
             return Err(damaged("unknown kind of object"));
         }
         Ok(le64(r.value(), 8))
@@ -341,7 +354,7 @@ impl ObjectMap {
                 continue;
             };
             let key = [oid.to_le_bytes(), w.xid.to_le_bytes()].concat();
-            let value = [u64::from(self.blocks.size()) << 32, place].map(u64::to_le_bytes).concat();
+            let value = [u64::from(self.blocks.size()) << 32 | u64::from(self.properties), place].map(u64::to_le_bytes).concat();
             tree.put(w, &order, &key, &value)?;
         }
         put_le64(&mut head, 48, tree.root.block.oid());
@@ -353,7 +366,9 @@ impl ObjectMap {
     pub fn load(&self, oid: u64) -> Result<Block> {
         let place = lock(&self.moved).get(&oid).copied();
         if let Some(Some(no)) = place {
-            return Blocks::verified(self.blocks.raw(no)?, no, oid);
+            // It is encrypted in the same way as everything else.
+            let block = self.vault.as_ref().map_or_else(|| self.blocks.raw(no), |v| self.blocks.decrypted(no, v))?;
+            return Blocks::verified(block, no, oid);
         }
         let Some(tree) = self.tree.as_ref().filter(|_| place.is_none()) else {
             return Err(Error::Corrupt(format!("object {oid} is missing")));
@@ -370,17 +385,11 @@ impl ObjectMap {
         if size != self.blocks.size() {
             return Err(Error::Corrupt(format!("object {oid} has an impossible size")));
         }
-        let block = if flags & ENCRYPTED != 0 { self.decrypt(no)? } else { self.blocks.raw(no)? };
+        let block = match &self.vault {
+            _ if flags & ENCRYPTED == 0 => self.blocks.raw(no)?,
+            Some(v) => self.blocks.decrypted(no, v)?,
+            None => return Err(Error::Encrypted),
+        };
         if flags & NO_HEADER != 0 { Ok(block) } else { Blocks::verified(block, no, oid) }
-    }
-
-    fn decrypt(&self, no: u64) -> Result<Block> {
-        let Some(cipher) = &self.cipher else { return Err(Error::Encrypted) };
-        if let Some(b) = lock(&self.decrypted).get(no) {
-            return Ok(b);
-        }
-        let b = self.blocks.decrypted(no, cipher)?;
-        lock(&self.decrypted).put(no, b.clone(), b.len());
-        Ok(b)
     }
 }

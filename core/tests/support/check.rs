@@ -3,10 +3,14 @@
 //!
 //! It shares no code with the program except for the checksum. The rules come from Apple's
 //! description of the format, and all of them were confirmed with containers made by Macs.
+//!
+//! It also looks into encrypted volumes if one of the usual passwords opens them.
 
-use super::blank::{Contents, SIZE};
+use super::blank::{Contents, PASSWORD, SIZE};
+use super::crypt;
 use hfsplus::apfs::blocks::checksum;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 use unicode_normalization::UnicodeNormalization;
 
 fn g16(b: &[u8], at: usize) -> u16 {
@@ -20,7 +24,15 @@ fn g64(b: &[u8], at: usize) -> u64 {
 }
 
 type Records = Vec<(Vec<u8>, Vec<u8>)>;
+type Key = [u8; 32];
 const ID: u64 = (1 << 60) - 1;
+/// Part of the type of an encrypted object.
+const CLOSED: u32 = 0x1000_0000;
+/// Changes when a Mac begins to encrypt or decrypt a volume. Objects and their map have to agree.
+const GENERATION: u32 = 0x10;
+
+/// Those of the tests, and of real Macs in containers that everybody can download.
+pub const PASSWORDS: [&str; 3] = [PASSWORD, "password", "apfs-TEST"];
 
 struct Check<'a> {
     disk: &'a Contents,
@@ -31,6 +43,12 @@ struct Check<'a> {
     /// macOS sometimes leaves things in a way that HFS Drive never does.
     from_mac: bool,
     unfinished: u64,
+    /// The keys of encrypted volumes by the numbers of those volumes.
+    keys: HashMap<crypt::Id, Key>,
+    /// Nodes of encrypted volumes after they were decrypted.
+    open: HashMap<u64, Vec<u8>>,
+    /// The files of every volume, and the key to their contents.
+    trees: Vec<(Records, Option<Key>)>,
 }
 
 macro_rules! expect {
@@ -58,8 +76,53 @@ pub struct Report {
 }
 
 impl Check<'_> {
-    fn block(&self, no: u64) -> Vec<u8> {
+    fn raw(&self, no: u64) -> Vec<u8> {
         self.disk.get(&no).map_or_else(|| vec![0; SIZE], |b| b.to_vec())
+    }
+
+    fn block(&self, no: u64) -> Vec<u8> {
+        self.open.get(&no).cloned().unwrap_or_else(|| self.raw(no))
+    }
+
+    fn decrypted(&self, no: u64, encrypted_at: u64, key: &Key) -> Vec<u8> {
+        let mut b = self.raw(no);
+        crypt::decrypt(key, encrypted_at * SIZE as u64 / 512, 512, &mut b);
+        b
+    }
+
+    /// Reads a keybag, which is only hidden with the number of its owner.
+    fn keybag(&mut self, (place, count): (u64, u64), id: &crypt::Id, kind: u32) -> Vec<(crypt::Id, u16, Vec<u8>)> {
+        expect!(self, count == 1, "keys: {count} blocks");
+        self.mark(place, "keys");
+        let b = self.decrypted(place, place, &[*id, *id].concat().try_into().unwrap());
+        let ok = g64(&b, 0) == checksum(&b) && g32(&b, 24) == kind;
+        expect!(self, ok, "keys: block {place} is damaged");
+        if ok { crypt::entries(&b) } else { Vec::new() }
+    }
+
+    /// Finds the keys of all volumes that one of the usual passwords opens.
+    fn unlock(&mut self, head: &[u8]) {
+        static KNOWN: Mutex<Vec<(Vec<u8>, Key)>> = Mutex::new(Vec::new());
+        let place = (g64(head, 1296), g64(head, 1304));
+        if place.0 == 0 {
+            return;
+        }
+        let all = self.keybag(place, &head[72..88].try_into().unwrap(), crypt::FOR_CONTAINER);
+        for (id, _, volume_key) in all.iter().filter(|e| e.1 == 2) {
+            let place = all.iter().find(|e| e.0 == *id && e.1 == 3).map(|e| (g64(&e.2, 0), g64(&e.2, 8)));
+            let Some(place) = place else { continue };
+            let own = self.keybag(place, id, crypt::FOR_VOLUME);
+            let users: Vec<&[u8]> = own.iter().filter(|e| e.1 == 3).map(|e| &e.2[..]).collect();
+            // On a real Mac, this takes a while by design.
+            let known = KNOWN.lock().unwrap().iter().find(|k| k.0 == *volume_key).map(|k| k.1);
+            let find = || PASSWORDS.iter().find_map(|p| crypt::unlock(volume_key, &users, p));
+            if let Some(key) = known.or_else(find) {
+                if known.is_none() {
+                    KNOWN.lock().unwrap().push((volume_key.clone(), key));
+                }
+                self.keys.insert(*id, key);
+            }
+        }
     }
 
     fn mark(&mut self, no: u64, what: &'static str) {
@@ -183,7 +246,11 @@ impl Check<'_> {
             };
             numbers.push(child);
             let c = self.object(no, child, kind.0 | 3, kind.1, limit, what);
-            expect!(self, g16(&c, 34) + 1 == level && g16(&c, 32) & 1 == 0, "{what}: node {child} is on the wrong level");
+            if g16(&c, 34).checked_add(1) != Some(level) || g16(&c, 32) & 1 != 0 {
+                // It could lead back to where we came from.
+                self.errors.push(format!("{what}: node {child} is on the wrong level"));
+                continue;
+            }
             let before = out.len();
             self.walk(&c, sizes, kind, limit, find, what, out, numbers);
             let first = out.get(before).map(|r| r.0.clone());
@@ -191,11 +258,14 @@ impl Check<'_> {
         }
     }
 
-    /// Reads a map of objects and returns their places.
-    fn map(&mut self, no: u64, limit: u64, flags: u32, what: &'static str) -> (BTreeMap<u64, u64>, u64) {
+    /// Reads a map of objects and returns their places. If they are encrypted and the key is known, they can be
+    /// read from then on.
+    fn map(&mut self, no: u64, limit: u64, flags: u32, closed: Option<Option<Key>>, what: &'static str) -> (BTreeMap<u64, u64>, u64) {
         self.mark(no, what);
         let b = self.object(no, no, 0x4000_000B, 0, limit, what);
-        expect!(self, g32(&b, 32) == flags && g32(&b, 36) == 0, "{what}: properties {:#x}, {} snapshots", g32(&b, 32), g32(&b, 36));
+        let generation = if self.from_mac { g32(&b, 32) & GENERATION } else { 0 };
+        expect!(self, g32(&b, 32) == flags | generation && g32(&b, 36) == 0, "{what}: properties {:#x}, {} snapshots", g32(&b, 32), g32(&b, 36));
+        let marks = generation | if closed.is_some() { 4 } else { 0 };
         let (records, nodes, _) = self.tree(g64(&b, 48), 0x4000_0000, 11, 0x12, limit, &Some, what);
         nodes.iter().for_each(|&n| self.mark(n, what));
         let mut out = BTreeMap::new();
@@ -203,12 +273,15 @@ impl Check<'_> {
         for (k, v) in records {
             let (oid, xid) = (g64(&k, 0), g64(&k, 8));
             expect!(self, oid > before && xid <= limit, "{what}: object {oid} of change {xid} after {before}");
-            // The objects of an encrypted volume have a mark, and nobody can look into them.
-            let is_encrypted = self.from_mac && g32(&v, 0) == 4;
-            expect!(self, (g32(&v, 0) == 0 || is_encrypted) && g32(&v, 4) as usize == SIZE, "{what}: properties of object {oid}");
-            let b = self.block(g64(&v, 8));
-            expect!(self, is_encrypted || g64(&b, 16) == xid, "{what}: object {oid} has change {} instead of {xid}", g64(&b, 16));
-            out.insert(oid, g64(&v, 8));
+            expect!(self, g32(&v, 0) == marks && g32(&v, 4) as usize == SIZE, "{what}: properties {:#x} of object {oid}", g32(&v, 0));
+            let place = g64(&v, 8);
+            if let Some(Some(key)) = &closed {
+                let b = self.decrypted(place, place, key);
+                self.open.insert(place, b);
+            }
+            let b = self.block(place);
+            expect!(self, closed == Some(None) || g64(&b, 16) == xid, "{what}: object {oid} has change {} instead of {xid}", g64(&b, 16));
+            out.insert(oid, place);
             before = oid;
         }
         (out, nodes.len() as u64)
@@ -363,7 +436,8 @@ impl Check<'_> {
         expect!(self, objects.keys().all(|&o| o < next_oid), "superblock: next number of an object");
 
         let (bits, free, waiting) = self.space(manager, xid, &objects);
-        let (volumes, _) = self.map(g64(&head, 160), xid, 1, "map of the container");
+        self.unlock(&head);
+        let (volumes, _) = self.map(g64(&head, 160), xid, 1, None, "map of the container");
         let mut report = Report { xid, free, waiting, before_end: data - data_index, ..Report::default() };
         let ids: Vec<u64> = (0..100).map(|i| g64(&head, 184 + 8 * i)).filter(|&o| o != 0).collect();
         expect!(self, volumes.keys().copied().collect::<Vec<_>>() == ids, "superblock: volumes {ids:?}");
@@ -390,9 +464,13 @@ impl Check<'_> {
     fn volume(&mut self, oid: u64, no: u64, xid: u64, next_oid: u64, report: &mut Report) {
         self.mark(no, "a volume");
         let v = self.object(no, oid, 13, 0, xid, "volume");
-        let (map, map_nodes) = self.map(g64(&v, 128), xid, 0, "map of a volume");
-        if self.from_mac && g64(&v, 264) & 1 == 0 {
-            // The files of an encrypted volume cannot be read here. It is enough to know its blocks.
+        let is_closed = g64(&v, 264) & 1 == 0;
+        expect!(self, g64(&v, 264) == if is_closed { 8 } else { 1 } && g64(&v, 976) == 0, "volume: encryption {:#x}", g64(&v, 264));
+        let key = self.keys.get(&v[240..256]).copied().filter(|_| is_closed);
+        let (map, map_nodes) = self.map(g64(&v, 128), xid, 0, is_closed.then_some(key), "map of a volume");
+        if is_closed && key.is_none() {
+            // Without the key, the files cannot be read here. Then it is enough to know the blocks.
+            expect!(self, self.from_mac, "volume: nobody knows the password");
             let (extents, used_nodes, _) = self.tree(g64(&v, 144), 0x4000_0000, 15, 0x52, xid, &Some, "used blocks");
             let (_, snapshot_nodes, _) = self.tree(g64(&v, 152), 0x4000_0000, 16, 0x52, xid, &Some, "snapshots");
             map.values().chain(&used_nodes).chain(&snapshot_nodes).for_each(|&n| self.mark(n, "an encrypted volume"));
@@ -404,7 +482,7 @@ impl Check<'_> {
             return;
         }
         let find = |oid: u64| map.get(&oid).copied();
-        let (records, nodes, level) = self.tree(g64(&v, 136), 0, 14, 0x42, xid, &find, "files");
+        let (records, nodes, level) = self.tree(g64(&v, 136), if is_closed { CLOSED } else { 0 }, 14, 0x42, xid, &find, "files");
         (report.nodes, report.levels) = (report.nodes + nodes.len() as u64, report.levels.max(level + 1));
         let known: HashSet<u64> = nodes.iter().copied().collect();
         expect!(self, known.len() == nodes.len() && map.keys().all(|o| known.contains(o)), "files: nodes that nobody needs");
@@ -433,10 +511,20 @@ impl Check<'_> {
         for (block, (counted, found)) in users {
             expect!(self, counted == found, "block {block}: {found} users, {counted} counted");
         }
+        self.trees.push((records, key));
+    }
+
+    /// Whether contents say with which key they are encrypted, and in the right way.
+    fn key_of_contents(&mut self, id: u64, closed: bool, key: u64) {
+        // A copy can refer to the key of the original.
+        let ok = if closed { key == 4 || key == u64::MAX } else { key == 0 };
+        expect!(self, ok, "contents of {id}: key {key}");
     }
 
     fn files(&mut self, v: &[u8], records: &Records, users: &mut HashMap<u64, (u32, u32)>) {
         let ignore_case = g64(v, 56) & 1 != 0;
+        let closed = g64(v, 264) & 1 == 0;
+        let mut has_key = false;
         let mut order = None;
         let mut inodes: BTreeMap<u64, &[u8]> = BTreeMap::new();
         let mut names: BTreeMap<u64, Vec<(u64, String, u16, Option<u64>)>> = BTreeMap::new();
@@ -464,6 +552,7 @@ impl Check<'_> {
                     let name = String::from_utf8_lossy(&k[10..k.len() - 1]).into_owned();
                     expect!(self, g16(k, 8) as usize == k.len() - 10, "attribute {name}: length");
                     if g16(x, 0) & 1 != 0 {
+                        self.key_of_contents(g64(x, 4), closed, g64(x, 28));
                         attributes.push((id, name, g64(x, 4), g64(x, 12), g64(x, 20)));
                     }
                 }
@@ -473,8 +562,20 @@ impl Check<'_> {
                     links.insert((id, g64(k, 8)), (g64(x, 0), name));
                 }
                 6 => _ = streams.insert(id, (g32(x, 0), 0)),
+                7 => {
+                    expect!(self, closed && id == 4 && g32(x, 0) == 1, "key {id} with {} users", g32(x, 0));
+                    has_key = true;
+                }
                 8 => {
-                    let (at, len, block) = (g64(k, 8), g64(x, 0), g64(x, 8));
+                    let (at, len, block) = (g64(k, 8), g64(x, 0) & ((1 << 56) - 1), g64(x, 8));
+                    let (marks, encrypted_at) = (x[7], g64(x, 16));
+                    let ok = match (closed, block) {
+                        (false, _) => marks == 0 && encrypted_at == 0,
+                        (true, 0) => marks <= 1 && encrypted_at == 0,
+                        // macOS can move contents without encrypting them again.
+                        (true, _) => marks == 1 && (encrypted_at == block || self.from_mac),
+                    };
+                    expect!(self, ok, "contents of {id}: part {at} in block {block} has mark {marks}, encrypted for {encrypted_at}");
                     let list = parts.entry(id).or_default();
                     let end = list.last().map_or(0, |p| p.0 + p.1);
                     expect!(self, at == end && len > 0 && len % SIZE as u64 == 0, "contents of {id}: part {at} {len} after {end}");
@@ -539,7 +640,17 @@ impl Check<'_> {
                 counters[match mode >> 12 { 8 => 0, 4 => 1, 10 => 2, _ => 3 }] += 1;
             }
             expect!(self, mode >> 12 == 8 || !fields.contains_key(&8), "file {id}: contents without being an ordinary file");
+            let protection = g32(d, 60);
+            let ok = match protection {
+                // A Mac leaves it out for the very first file, and for everything that came from HFS+.
+                0 => !closed || mode >> 12 != 8 || self.from_mac,
+                3 => closed && mode >> 12 != 4,
+                4 => ![4, 8].contains(&(mode >> 12)),
+                _ => false,
+            };
+            expect!(self, ok, "file {id}: protection {protection}");
             if let Some(f) = fields.get(&8) {
+                self.key_of_contents(id, closed, g64(f, 16));
                 match streams.get_mut(&stream) {
                     Some(s) => {
                         s.1 += 1;
@@ -560,6 +671,7 @@ impl Check<'_> {
                 expect!(self, !streams.contains_key(&stream), "file {id}: stream without a size");
             }
         }
+        expect!(self, has_key == closed, "volume: the record for the key is missing");
         for (id, name, stream, size, allocated) in &attributes {
             expect!(self, inodes.contains_key(id), "attribute {name} without a file");
             let list = parts.get(stream).cloned().unwrap_or_default();
@@ -622,8 +734,67 @@ pub fn check_from_mac(count: u64, disk: &Contents) -> Result<Report, String> {
     look(count, disk, true)
 }
 
+fn begin(count: u64, disk: &Contents, from_mac: bool) -> Check<'_> {
+    let (used, errors, keys, open, trees) = Default::default();
+    Check { disk, count, used, errors, from_mac, unfinished: 0, keys, open, trees }
+}
+
+/// All files and folders of every volume, read without any help of the program. `None` stands for a folder.
+/// This does not tell whether the container is in order.
+pub fn everything(count: u64, disk: &Contents) -> Vec<BTreeMap<String, Option<Vec<u8>>>> {
+    let mut c = begin(count, disk, true);
+    c.container();
+    let c = &c;
+    c.trees.iter().map(|(records, key)| {
+        let (mut names, mut sizes, mut parts) = (Vec::new(), HashMap::new(), HashMap::<u64, Vec<_>>::new());
+        for (k, x) in records {
+            let (id, kind) = (g64(k, 0) & ID, g64(k, 0) >> 60);
+            match kind {
+                3 => {
+                    let mut at = 96 + 4 * g16(x, 92) as usize;
+                    for e in x[96..at].chunks_exact(4) {
+                        if e[0] == 8 {
+                            sizes.insert(id, (g64(x, 8), g64(x, at) as usize));
+                        }
+                        at += (g16(e, 2) as usize).next_multiple_of(8);
+                    }
+                }
+                8 => parts.entry(id).or_default().push((g64(x, 0) & ((1 << 56) - 1), g64(x, 8), g64(x, 16))),
+                9 => names.push((id, String::from_utf8(k[12..k.len() - 1].to_vec()).unwrap(), g64(x, 0), g16(x, 16) & 15 == 4)),
+                _ => {}
+            }
+        }
+        let contents = |id: u64| {
+            let Some(&(stream, size)) = sizes.get(&id) else { return Vec::new() };
+            let mut out = Vec::new();
+            for (len, block, encrypted_at) in parts.get(&stream).into_iter().flatten() {
+                for i in 0..len / SIZE as u64 {
+                    out.extend(match key {
+                        _ if *block == 0 => vec![0; SIZE],
+                        Some(key) => c.decrypted(block + i, encrypted_at + i, key),
+                        None => c.raw(block + i),
+                    });
+                }
+            }
+            out.truncate(size);
+            out
+        };
+        let (mut out, mut folders) = (BTreeMap::new(), vec![(2, String::new())]);
+        while let Some((folder, path)) = folders.pop() {
+            for (_, name, id, is_folder) in names.iter().filter(|n| n.0 == folder) {
+                let path = format!("{path}\\{name}");
+                out.insert(path.clone(), (!is_folder).then(|| contents(*id)));
+                if *is_folder {
+                    folders.push((*id, path));
+                }
+            }
+        }
+        out
+    }).collect()
+}
+
 fn look(count: u64, disk: &Contents, from_mac: bool) -> Result<Report, String> {
-    let mut c = Check { disk, count, used: HashMap::new(), errors: Vec::new(), from_mac, unfinished: 0 };
+    let mut c = begin(count, disk, from_mac);
     let report = c.container();
     if c.errors.is_empty() {
         return Ok(report);
@@ -634,6 +805,6 @@ fn look(count: u64, disk: &Contents, from_mac: bool) -> Result<Report, String> {
 
 /// Everything that can be said about a container from a Mac, and all problems.
 pub fn report(count: u64, disk: &Contents) -> (Report, Vec<String>) {
-    let mut c = Check { disk, count, used: HashMap::new(), errors: Vec::new(), from_mac: true, unfinished: 0 };
+    let mut c = begin(count, disk, true);
     (c.container(), c.errors)
 }

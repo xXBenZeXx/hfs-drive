@@ -6,6 +6,7 @@
 //! * APFS_FROM_MAC: what came back from the Mac, with lists of what it has seen
 //! * APFS_INTERRUPTED: the containers in APFS_IMAGES are from a Mac that was stopped in the middle of
 //!   something, so some of them may be refused
+//! * APFS_ENCRYPTED: all volumes that are made here are encrypted
 //! * SEED: a number for everything that is random
 mod support;
 use hfsplus::Error;
@@ -203,7 +204,7 @@ fn go_on(out: &Path, path: &Path) {
     let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
     let volumes = container.volumes().len();
     if std::env::var_os("APFS_INTERRUPTED").is_some() {
-        let fs = container.open_volume(0, None, true).unwrap();
+        let fs = volume_in(&container, 0, true);
         if let Some(why) = fs.read_only() {
             println!("{name}: refused, {why:?} {:?}", fs.warning());
             return;
@@ -276,7 +277,7 @@ fn images_for_a_mac() {
 
     let disk = blank(140_000, &[volume("Eins"), volume("Zwei")]);
     let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
-    let [a, b] = [0, 1].map(|n| container.open_volume(n, None, true).unwrap());
+    let [a, b] = [0, 1].map(|n| volume_in(&container, n, true));
     let mut runs = [Run::new(seed(1)), Run::new(seed(2))];
     for _ in 0..3000 {
         runs[0].step(&a);
@@ -317,7 +318,7 @@ fn look(path: &Path) -> Vec<String> {
             problems.push(format!("no list for {label}"));
             continue;
         };
-        let fs = container.open_volume(n, None, true).unwrap();
+        let fs = volume_in(&container, n, true);
         if let Some(why) = fs.read_only() {
             problems.push(format!("{label} is read-only: {why:?} {:?}", fs.warning()));
             continue;

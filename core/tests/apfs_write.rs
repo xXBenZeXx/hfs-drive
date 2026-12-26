@@ -1,4 +1,5 @@
-//! Changing APFS volumes. A checker of our own looks at every block afterwards.
+// Changing APFS volumes. A checker of our own looks at every block afterwards. All of this runs a second time
+// with encrypted volumes, see apfs_write_encrypted.rs.
 mod support;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
@@ -8,7 +9,8 @@ use hfsplus::volume::ReadOnly;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use support::blank::*;
-use support::check::{Report, check};
+use support::check::{Report, check, everything, report};
+use support::work::volume_in;
 use support::*;
 
 #[track_caller]
@@ -18,7 +20,7 @@ fn in_order(disk: &Disk) -> Report {
 
 fn open(disk: &Arc<Disk>, number: usize) -> FileSystem {
     let container = Container::open(disk.clone(), &scan(&**disk).unwrap()[0]).unwrap();
-    let fs = container.open_volume(number, None, true).unwrap();
+    let fs = volume_in(&container, number, true);
     assert_eq!(fs.read_only(), None, "{:?}", fs.warning());
     fs
 }
@@ -85,6 +87,10 @@ fn a_few_files() {
     let fs = open(&disk, 0);
     assert_eq!(fs.names("\\"), ["Grüße.txt", "klein"]);
     assert_eq!((fs.get("\\klein"), fs.get("\\Grüße.txt")), (b"12345".to_vec(), b"Hallo".to_vec()));
+    // Somebody who knows nothing about this program finds the same.
+    let found = &everything(disk.count(), &disk.contents())[0];
+    let wanted = [("\\Grüße.txt", b"Hallo"), ("\\klein", b"12345")].map(|(n, c)| (n.to_string(), Some(c.to_vec())));
+    assert_eq!(found, &BTreeMap::from(wanted));
 }
 
 #[test]
@@ -159,6 +165,10 @@ fn only_names_that_a_mac_accepts() {
 #[test]
 fn a_file_with_more_than_4_gb() {
     const GB: u64 = 1 << 30;
+    if ENCRYPTED.get() {
+        // Only zeros fit into the memory in such amounts, and encrypted ones are none any more.
+        return;
+    }
     let disk = blank(2_000_000, &[volume("Filme")]);
     let fs = open(&disk, 0);
     fs.put("\\Film.mov", b"Anfang");
@@ -212,7 +222,8 @@ fn a_very_large_drive() {
             torn += u32::from(in_order(&disk).before_end == 1);
         }
     }
-    assert!(torn > 0, "the end of the ring was never in the way");
+    // With an encrypted volume, the number of blocks is always even.
+    assert!(torn > 0 || ENCRYPTED.get(), "the end of the ring was never in the way");
     fs.unmount().unwrap();
     assert_eq!(open(&disk, 0).get("\\Datei 0"), vec![639u32 as u8; 9000]);
 }
@@ -223,7 +234,7 @@ fn two_volumes_in_one_container() {
     let limited = Wanted { quota: 300, ..volume("Zwei") };
     let disk = blank(140_000, &[volume("Eins"), limited]);
     let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
-    let [a, b] = [0, 1].map(|n| container.open_volume(n, None, true).unwrap());
+    let [a, b] = [0, 1].map(|n| volume_in(&container, n, true));
     let free = |fs: &FileSystem| fs.volume_info().unwrap().free;
     let before = free(&a);
     for i in 0..60 {
@@ -252,6 +263,81 @@ fn two_volumes_in_one_container() {
     let b = open(&disk, 1);
     assert_eq!(b.get("\\b59"), [2; 3000]);
     apfsck_all(&[("two".into(), disk.count(), disk.contents())], true).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// One volume is closed and opened again, for example because writing was switched off and on, while another one
+/// goes on. In the meantime, everything has moved.
+#[test]
+fn a_volume_is_opened_again_next_to_another_one() {
+    let disk = blank(4000, &[volume("Eins"), volume("Zwei")]);
+    let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
+    let other = volume_in(&container, 1, true);
+    for round in 0..6 {
+        let fs = volume_in(&container, 0, true);
+        assert_eq!((fs.read_only(), fs.names("\\").len()), (None, 10 * round));
+        for i in 0..10 {
+            fs.put(&format!("\\{round} {i}"), &[i as u8; 5000]);
+            fs.flush(None).unwrap();
+        }
+        fs.unmount().unwrap();
+        other.put(&format!("\\{round}"), &[1; 3000]);
+    }
+    other.unmount().unwrap();
+    in_order(&disk);
+}
+
+/// Some sticks say too early that everything has arrived. If they are pulled out then, the newest superblock can
+/// be there, but not everything it leads to. The state before that is still complete, so it has to open. Then
+/// nobody may write, because that would need the blocks of this state.
+#[test]
+fn a_block_that_never_arrived() {
+    let disk = blank(4000, &[volume("Eins"), Wanted { password: None, ..volume("Zwei") }]);
+    let fs = open(&disk, 0);
+    (0..120).for_each(|i| fs.put(&format!("\\{i}"), &[i as u8; 3000]));
+    fs.flush(None).unwrap();
+    let before = disk.contents();
+    disk.start_log();
+    fs.put("\\neu", b"neu");
+    fs.flush(None).unwrap();
+    let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+    for op in disk.take_log() {
+        if let Op::Write(at, data) = op {
+            writes.extend((at..).step_by(SIZE).zip(data.chunks(SIZE).map(<[u8]>::to_vec)));
+        }
+    }
+    let (mut older, mut hidden) = (0, 0);
+    for missing in 0..writes.len() - 1 {
+        let mut now = before.clone();
+        writes.iter().enumerate().filter(|(i, _)| *i != missing).for_each(|(_, (at, b))| store(&mut now, *at, b));
+        let after = Disk::new(disk.count(), now);
+        let container = Container::open(after.clone(), &scan(&*after).unwrap()[0]).unwrap();
+        let fs = volume_in(&container, 0, false);
+        // Deeper nodes are only looked at when somebody needs them.
+        let Ok(names) = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h)) else { continue };
+        if names.len() == 120 {
+            older += 1;
+            assert!(matches!(fs.lookup(&w("\\neu")), Err(Error::NotFound)), "block {missing}");
+            for n in [0, 1] {
+                assert_eq!(volume_in(&container, n, true).read_only(), Some(ReadOnly::ApfsSpecial), "block {missing}");
+            }
+            // Without the key, nobody can know that there is something missing. Then it is too late for the older
+            // state, and an error is better than contents that are not from this file any more.
+            drop(fs);
+            let again = Container::open(after.clone(), &scan(&*after).unwrap()[0]).unwrap();
+            let other = volume_in(&again, 1, true);
+            if ENCRYPTED.get() && other.read_only().is_none() {
+                hidden += 1;
+                let key = again.unlock(0, PASSWORD).unwrap();
+                assert!([false, true].iter().all(|&write| matches!(again.open_volume(0, Some(&key), write), Err(Error::Corrupt(_)))));
+                drop(other);
+                drop(again.open_volume(1, None, false).unwrap());
+            } else {
+                assert_eq!(other.read_only(), Some(ReadOnly::ApfsSpecial));
+            }
+        }
+    }
+    assert!(older >= 3, "only {older} of {} blocks matter", writes.len());
+    assert_eq!(hidden, usize::from(ENCRYPTED.get()), "only the root of the tree with the files");
 }
 
 /// Somebody pulls the cable, or the disk breaks. There must not be any crash, and what is on the disk
@@ -318,7 +404,7 @@ fn a_drive_that_was_used_elsewhere() {
 fn two_volumes_fall_asleep() {
     let disk = blank(3000, &[volume("Eins"), volume("Zwei")]);
     let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
-    let [a, b] = [0, 1].map(|n| container.open_volume(n, None, true).unwrap());
+    let [a, b] = [0, 1].map(|n| volume_in(&container, n, true));
     let (h, _) = b.create(&w("\\offen"), false, &Basics::default()).unwrap();
     b.write(&h, None, &[1; 5000], false).unwrap();
     b.set_size(&h, 10_000).unwrap();
@@ -388,7 +474,7 @@ fn an_unfinished_copy_never_shows_foreign_data() {
 fn many_programs_at_once() {
     let disk = blank(20_000, &[volume("Viele"), volume("Andere")]);
     let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
-    let volumes = Arc::new([0, 1].map(|n| container.open_volume(n, None, true).unwrap()));
+    let volumes = Arc::new([0, 1].map(|n| volume_in(&container, n, true)));
     let (done, wait) = std::sync::mpsc::channel();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
     for no in 0..8usize {
@@ -534,10 +620,25 @@ fn containers_from_macs() {
     let jobs: Vec<_> = std::fs::read_dir(folder).unwrap().map(|entry| std::thread::spawn(move || {
         let path = entry.unwrap().path();
         let disk = load(&std::fs::read(&path).unwrap());
-        println!("{path:?}: {:?}", in_order(&disk));
+        let is_encrypted = disk.contents()[&0][1296..1304] != [0; 8];
+        // When macOS makes APFS out of HFS+, some blocks stay in use for nothing. There must not be more of them.
+        let known = report(disk.count(), &disk.contents()).1;
+        let in_order = |disk: &Disk| {
+            let (r, mut problems) = report(disk.count(), &disk.contents());
+            problems.retain(|p| !known.contains(p) && !p.ends_with(" items"));
+            assert!(problems.is_empty(), "{path:?}: {} new problems: {:?}", problems.len(), &problems[..problems.len().min(12)]);
+            r
+        };
+        println!("{path:?}: {} oddities, {:?}", known.len(), in_order(&disk));
         let fs = open(&disk, 0);
         let (mut model, mut rng, mut images) = (BTreeMap::new(), Rng(3), Vec::new());
         walk(&fs, "", &mut model);
+        if is_encrypted {
+            // What the program shows is right: somebody who does not use it finds the same contents.
+            let found = &everything(disk.count(), &disk.contents())[0];
+            let same = model.iter().filter(|(path, c)| c.as_ref().is_some_and(|c| !c.is_empty()) && found.get(*path) == Some(c)).count();
+            assert!(same > 3, "{path:?}: only {same} files are the same");
+        }
         fs.set_label(&w("Neu")).unwrap();
         fs.unmount().unwrap();
         in_order(&disk);

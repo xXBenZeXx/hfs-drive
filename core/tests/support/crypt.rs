@@ -4,6 +4,7 @@
 use super::Rng;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 pub type Id = [u8; 16];
@@ -75,13 +76,97 @@ pub fn wrap(with: &[u8], key: &[u8]) -> Vec<u8> {
     [&check[..], &out].concat()
 }
 
+/// The opposite of [`wrap`]. Nothing if it was closed with another key.
+pub fn unwrap(with: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
+    let decrypt = |b: [u8; 16]| -> [u8; 16] {
+        let mut block = Array::from(b);
+        match with.len() {
+            16 => Aes128::new_from_slice(with).unwrap().decrypt_block(&mut block),
+            _ => Aes256::new_from_slice(with).unwrap().decrypt_block(&mut block),
+        }
+        block.into()
+    };
+    let (mut check, mut out) = (u64::from_be_bytes(wrapped[..8].try_into().unwrap()), wrapped[8..].to_vec());
+    for step in (0..6 * out.len() / 8).rev() {
+        let at = step * 8 % out.len();
+        let b = decrypt([&(check ^ (step as u64 + 1)).to_be_bytes()[..], &out[at..at + 8]].concat().try_into().unwrap());
+        check = u64::from_be_bytes(b[..8].try_into().unwrap());
+        out[at..at + 8].copy_from_slice(&b[8..]);
+    }
+    (check == 0xA6A6_A6A6_A6A6_A6A6).then_some(out)
+}
+
+/// The elements of a list in DER.
+fn elements(mut list: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    while list.len() > 1 && list[0] != 0 {
+        let (mut len, mut at) = (list[1] as usize, 2);
+        if len & 0x80 != 0 {
+            at += len & 0x7F;
+            len = list[2..at].iter().fold(0, |n, &b| n << 8 | b as usize);
+        }
+        out.push((list[0], &list[at..at + len]));
+        list = &list[at + len..];
+    }
+    out
+}
+
+/// A wrapped key as it is written down, with its properties, and the number of rounds and the salt for the
+/// password.
+struct Written<'a> {
+    id: &'a [u8],
+    key: &'a [u8],
+    password: Option<(u32, &'a [u8])>,
+}
+
+fn written(record: &[u8]) -> Written<'_> {
+    fn find(list: &[u8], kind: u8) -> Option<&[u8]> {
+        elements(list).into_iter().find(|e| e.0 == kind).map(|e| e.1)
+    }
+    let details = find(find(record, 0x30).unwrap(), 0xA3).unwrap();
+    let get = |kind| find(details, kind);
+    let short = get(0x82).unwrap()[0] & 2 != 0;
+    let rounds = get(0x84).map(|r| r.iter().fold(0, |n, &b| n << 8 | u32::from(b)));
+    Written { id: get(0x81).unwrap(), key: &get(0x83).unwrap()[..if short { 24 } else { 40 }], password: rounds.zip(get(0x85)) }
+}
+
+/// Finds the key of a volume from what is written down about it and its users.
+pub fn unlock(volume_key: &[u8], users: &[&[u8]], password: &str) -> Option<[u8; 32]> {
+    let volume_key = written(volume_key);
+    let user_key = users.iter().find_map(|u| {
+        let u = written(u);
+        let (rounds, salt) = u.password?;
+        let mut key = vec![0; u.key.len() - 8];
+        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, rounds, &mut key);
+        unwrap(&key, u.key)
+    })?;
+    let mut key = unwrap(&user_key, volume_key.key)?;
+    if key.len() == 16 {
+        key.extend(&Sha256::new().chain_update(&key).chain_update(volume_key.id).finalize()[..16]);
+    }
+    Some(key.try_into().unwrap())
+}
+
+/// Everything in a keybag that was read from a disk: whose it is, what it is, and the data.
+pub fn entries(keybag: &[u8]) -> Vec<(Id, u16, Vec<u8>)> {
+    let n16 = |at: usize| u16::from_le_bytes(keybag[at..at + 2].try_into().unwrap()) as usize;
+    let (mut out, mut at) = (Vec::new(), 48);
+    for _ in 0..n16(34) {
+        let len = n16(at + 18);
+        out.push((keybag[at..at + 16].try_into().unwrap(), n16(at + 16) as u16, keybag[at + 24..at + 24 + len].to_vec()));
+        at = (at + 24 + len).next_multiple_of(16);
+    }
+    out
+}
+
 /// An element in DER.
 pub fn der(kind: u8, contents: &[u8]) -> Vec<u8> {
     let len = contents.len() as u8;
     [&if len < 0x80 { vec![kind, len] } else { vec![kind, 0x81, len] }[..], contents].concat()
 }
 
-/// A wrapped key the way it is written down. `password` has the number of rounds and the salt.
+/// A wrapped key the way a Mac writes it down: that of a volume, or with the number of rounds and the salt for
+/// a password the one of a user.
 fn record(id: &Id, wrapped: &[u8], password: Option<(u32, &[u8])>) -> Vec<u8> {
     let short = wrapped.len() == 24;
     let mut key = wrapped.to_vec();
@@ -89,16 +174,22 @@ fn record(id: &Id, wrapped: &[u8], password: Option<(u32, &[u8])>) -> Vec<u8> {
     let mut details = [
         der(0x80, &[0]),
         der(0x81, id),
-        der(0x82, &[if short { 2 } else { 0 }, 0, 0, 0, 0, 1, 0, 0]),
+        der(0x82, &[if short { 2 } else { 0 }, 0, 0, 0, if password.is_some() { 2 } else { 1 }, 0, 0, 0]),
         der(0x83, &key),
     ]
     .concat();
     if let Some((rounds, salt)) = password {
-        details.extend(der(0x84, &rounds.to_be_bytes()));
+        // As short as possible, but the first bit would make it a negative number.
+        let rounds = rounds.to_be_bytes();
+        let start = (0..3).find(|&i| rounds[i] != 0 || rounds[i + 1] & 0x80 != 0).unwrap_or(3);
+        details.extend(der(0x84, &rounds[start..]));
         details.extend(der(0x85, salt));
     }
-    // Here belongs a check sum of the details. This program does not look at it.
-    der(0x30, &[der(0x80, &[0]), der(0x81, &[0; 32]), der(0x82, &[0; 8]), der(0xA3, &details)].concat())
+    // This program does not look at the check sum, but a Mac does.
+    let (details, salt) = (der(0xA3, &details), [0x5A; 8]);
+    let key = Sha256::new().chain_update([1, 0x16, 0x20, 0x17, 0x15, 5]).chain_update(salt).finalize();
+    let sum = Hmac::<Sha256>::new_from_slice(&key).unwrap().chain_update(&details).finalize().into_bytes();
+    der(0x30, &[der(0x80, &[0]), der(0x81, &sum), der(0x82, &salt), details].concat())
 }
 
 pub struct Encryption {
@@ -166,13 +257,15 @@ impl Encryption {
         let user_key = Rng(u64::from(volume[0]) + 2).bytes(self.len());
         let mut entries = Vec::new();
         for (i, p) in self.passwords.iter().enumerate() {
-            let (user, salt, mut key) = ([i as u8 + 1; 16], [i as u8 + 0x30; 16], [0u8; 32]);
+            // The one who has the password of the drive has the same number as the volume.
+            let user = if i == 0 { *volume } else { [i as u8 + 1; 16] };
+            let (salt, mut key) = ([i as u8 + 0x30; 16], [0u8; 32]);
             let key = &mut key[..self.len()];
             pbkdf2::pbkdf2_hmac::<Sha256>(p.as_bytes(), &salt, self.rounds, key);
             entries.push((user, 3, record(volume, &wrap(key, &user_key), Some((self.rounds, &salt)))));
         }
         if !self.hint.is_empty() {
-            entries.push(([1; 16], 4, self.hint.as_bytes().to_vec()));
+            entries.push((*volume, 4, self.hint.as_bytes().to_vec()));
         }
         (record(volume, &wrap(&user_key, &self.key(volume)[..self.len()]), None), entries)
     }
@@ -185,6 +278,7 @@ pub fn keybag(entries: &[(Id, u16, Vec<u8>)]) -> Vec<u8> {
         list.extend([&id[..], &kind.to_le_bytes(), &(data.len() as u16).to_le_bytes(), &[0; 4], data].concat());
         list.resize(list.len().next_multiple_of(16), 0);
     }
-    let head = [&2u16.to_le_bytes()[..], &(entries.len() as u16).to_le_bytes(), &(list.len() as u32).to_le_bytes(), &[0; 8]];
+    let len = list.len() as u32 + 16;
+    let head = [&2u16.to_le_bytes()[..], &(entries.len() as u16).to_le_bytes(), &len.to_le_bytes(), &[0; 8]];
     [&head.concat()[..], &list].concat()
 }

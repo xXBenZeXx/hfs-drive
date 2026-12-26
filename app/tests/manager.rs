@@ -21,7 +21,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::corestorage::{self, Plan};
 use support::crypt::Encryption;
-use support::blank::{Contents, SIZE, blank, store, volume};
+use support::blank::{Contents, PASSWORD, SIZE, Wanted, blank, store, volume};
+use support::work::volume_in;
 use support::*;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
@@ -351,9 +352,12 @@ const APFS_BLOCKS: usize = 12_000;
 
 /// A disk with an APFS container and empty volumes.
 fn with_apfs(volumes: &[&'static str]) -> Arc<Fake> {
-    let wanted: Vec<_> = volumes.iter().map(|v| volume(v)).collect();
+    with_volumes(&volumes.iter().map(|v| volume(v)).collect::<Vec<_>>())
+}
+
+fn with_volumes(wanted: &[Wanted]) -> Arc<Fake> {
     let mut bytes = vec![0; APFS_BLOCKS * SIZE];
-    for (no, b) in blank(APFS_BLOCKS as u64, &wanted).contents() {
+    for (no, b) in blank(APFS_BLOCKS as u64, wanted).contents() {
         bytes[no as usize * SIZE..][..SIZE].copy_from_slice(&b[..]);
     }
     Fake::new(gpt(512, &[(EFI, &[0; 65536]), (APFS, &bytes)]))
@@ -836,12 +840,81 @@ fn standby() {
     assert!(pc.manager.board().snapshot().notices.is_empty());
 }
 
+/// An encrypted volume next to one that is not. Both can be changed at the same time.
+#[test]
+fn changing_encrypted_apfs() {
+    let disk = with_volumes(&[Wanted { password: Some(PASSWORD), ..volume("Geheim") }, volume("Offen")]);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let locked = pc.drives(1);
+    let untouched = State::Ready(Some(ReadOnly::Apfs));
+    assert_eq!(locked.iter().map(|e| (e.label.as_str(), e.state)).collect::<Vec<_>>(), [("Geheim", State::Encrypted), ("Offen", untouched)]);
+    let [secret, open] = [0, 1].map(|i| locked[i].key.clone());
+    assert_eq!(pc.manager.set_write(&open, true, false, false), Reply::Done);
+    let shopping = root(&pc.drives(1)[1]);
+    fs::write(shopping.join("Liste"), b"Brot").unwrap();
+
+    assert_eq!(pc.manager.unlock(&secret, password("falsch")), Reply::WrongPassword);
+    assert_eq!(pc.manager.unlock(&secret, password(PASSWORD)), Reply::Done);
+    let e = pc.drives(2).remove(0);
+    assert_eq!((e.state, e.write), (untouched, false));
+    let diary = root(&e);
+    assert_eq!(code(fs::write(diary.join("a"), b"x")), WRITE_PROTECT);
+    // Allowing changes does not need the password again, and nobody else is disturbed.
+    let mut half = fs::File::create(shopping.join("halb")).unwrap();
+    assert_eq!(pc.manager.set_write(&secret, true, false, false), Reply::Done);
+    assert_eq!(pc.manager.board().snapshot().entries[0].state, State::Ready(None));
+    io::Write::write_all(&mut half, b"und Butter").unwrap();
+    let text = "Das geht niemanden etwas an. ".repeat(20_000);
+    fs::create_dir(diary.join("2026")).unwrap();
+    fs::write(diary.join("2026\\Tagebuch.txt"), &text).unwrap();
+    fs::copy(diary.join("2026\\Tagebuch.txt"), diary.join("Kopie.txt")).unwrap();
+    fs::remove_file(diary.join("Kopie.txt")).unwrap();
+    drop(half);
+
+    // Used on a Mac while the computer was asleep.
+    pc.manager.fall_asleep(Duration::from_secs(10));
+    apfs_in_order(&disk);
+    let parts = scan(&*disk.medium()).unwrap();
+    let c = hfsplus::any::Container::open(disk.medium(), parts.iter().find(|p| p.content == Content::Apfs).unwrap()).unwrap();
+    let mac = volume_in(&c, 0, true);
+    assert!(mac.get("\\2026\\Tagebuch.txt") == text.as_bytes());
+    mac.put("\\vom Mac", b"neu");
+    mac.unmount().unwrap();
+    drop((mac, c));
+    pc.manager.wake_up();
+    pc.wait("the new file", |_| diary.join("vom Mac").exists());
+    fs::write(diary.join("danach"), b"1").unwrap();
+    fs::write(shopping.join("danach"), b"2").unwrap();
+
+    // Next time, the password is needed again, but the permission to write is still there.
+    assert_eq!(pc.manager.eject(&secret, false), Reply::Done);
+    apfs_in_order(&disk);
+    pc.pull_out(&disk);
+    pc.wait("empty list", |s| s.entries.is_empty());
+    disk.medium().broken.store(false, Ordering::Relaxed);
+    pc.plug_in(&disk);
+    let again = pc.drives(1);
+    assert_eq!((again[0].state, again[1].state), (State::Encrypted, State::Ready(None)));
+    fs::write(shopping.join("noch eins"), b"3").unwrap();
+    assert_eq!(pc.manager.unlock(&again[0].key, password(PASSWORD)), Reply::Done);
+    let again = pc.drives(2);
+    assert_eq!((again[0].letter, again[0].state), (e.letter, State::Ready(None)));
+    assert!(fs::read(diary.join("2026\\Tagebuch.txt")).unwrap() == text.as_bytes());
+    fs::write(diary.join("Ende"), &text[..5000]).unwrap();
+    pc.manager.stop();
+    apfs_in_order(&disk);
+    let data = disk.medium().snapshot();
+    let holds = |what: &str| data.windows(what.len()).any(|w| w == what.as_bytes());
+    assert_eq!(["Brot", "niemanden", "Tagebuch"].map(holds), [true, false, false]);
+}
+
 /// What a Mac leaves on a disk with a single volume.
 fn used_on_a_mac(disk: &Fake) -> Vec<u8> {
     let mac = MemDevice::new(disk.medium().snapshot());
     let part = scan(&*mac).unwrap().into_iter().find(|p| p.content.is_readable()).unwrap();
     let fs = if part.content == Content::Apfs {
-        hfsplus::any::Container::open(mac.clone(), &part).unwrap().open_volume(0, None, true).unwrap()
+        volume_in(&hfsplus::any::Container::open(mac.clone(), &part).unwrap(), 0, true)
     } else {
         hfsplus::any::FileSystem::open_volume(Arc::new(SubDevice::new(mac.clone(), part.offset, part.len)), true).unwrap()
     };

@@ -361,6 +361,15 @@ pub fn seed(usual: u64) -> u64 {
     usual + other.unwrap_or(0) * 1_000_003
 }
 
+/// Numbers of random runs. HFS_SEEDS says how many there are, HFS_SEED is the first one or a single one that
+/// has failed.
+pub fn runs(usual: u64) -> std::ops::Range<u64> {
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let first = number("HFS_SEED");
+    let count = number("HFS_SEEDS").unwrap_or(if first.is_some() { 1 } else { usual });
+    first.unwrap_or(0)..first.unwrap_or(0) + count
+}
+
 impl Rng {
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -394,6 +403,12 @@ pub fn fsck_all(images: &[(String, Vec<u8>)]) -> Result<(), String> {
 /// The same for APFS with `apfsck` from the Linux tools for it. It only accepts containers with at
 /// least 512 MB, but they do not have to be full. If they were `ejected`, that has to be visible.
 pub fn apfsck_all(disks: &[(String, u64, blank::Contents)], ejected: bool) -> Result<(), String> {
+    // That program cannot open encrypted volumes, and does not want to have anything to do with them.
+    let has_keys = |blocks: &blank::Contents| blocks[&0][1296..1304] != [0; 8];
+    let disks: Vec<_> = disks.iter().filter(|d| !has_keys(&d.2)).collect();
+    if disks.is_empty() {
+        return Ok(());
+    }
     judge("apfsck", if ejected { "-cuw" } else { "-uw" }, |dir| {
         for (name, count, blocks) in disks {
             use std::io::{Seek, SeekFrom, Write};

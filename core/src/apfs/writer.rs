@@ -5,7 +5,7 @@
 //! superblock makes all of it valid at once. If that one is missing after a power failure, the state
 //! before is still complete.
 
-use super::blocks::{Block, Blocks, HEADER, checksum, kind};
+use super::blocks::{Block, Blocks, HEADER, Vault, Waiting, checksum, kind, sealed};
 use super::container::Container;
 use super::edit::TYPES;
 use super::space::{For, Space, Written};
@@ -13,7 +13,7 @@ use super::tree::ObjectMap;
 use super::volume::Volume;
 use crate::bytes::*;
 use crate::error::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 // Positions in the superblock of the container.
@@ -42,6 +42,9 @@ const FLAGS: usize = 1264;
 /// Has to disappear with the first change.
 const TEMPORARY: u64 = 0x2;
 
+/// Property of the reaper: it has begun with something.
+const IN_THE_MIDDLE: u32 = 0x2;
+
 /// Entries in the list of a checkpoint, and where they start.
 const ENTRY: usize = 40;
 /// Marks the last of these lists.
@@ -50,10 +53,14 @@ const LAST: u32 = 1;
 const MOST_BLOCKS: u64 = 4;
 /// Largest amount written in one go.
 const PIECE: usize = 1 << 20;
+/// No change needs more steps than this. In a damaged tree, one could go on until there is no memory left.
+const MOST_STEPS: u64 = if cfg!(test) { 100_000 } else { 10_000_000 };
+/// A block that was not changed before counts more, because it stays in memory.
+const NEW_BLOCK: u64 = 20;
 
 /// What has to happen to undo a change.
 enum Undo {
-    Put(u64, Option<Block>),
+    Put(u64, Option<Waiting>),
     /// The last part says whether the blocks belong to the caller, who might try again.
     Taken(u64, u64, bool),
     Moved(ObjectMap, u64, Option<Option<u64>>),
@@ -70,6 +77,9 @@ pub(super) struct Writer {
     /// Objects that every checkpoint has to write again: their entry in its list, and what is in them.
     kept: Vec<(Vec<u8>, Vec<u8>)>,
     undo: Vec<Undo>,
+    /// Blocks that have a new version because of the change, and how much it has done so far.
+    touched: HashSet<u64>,
+    steps: u64,
     /// Blocks that the change does not need any more.
     freed: Vec<(u64, u64)>,
     /// How many blocks more are in use because of the change.
@@ -148,9 +158,17 @@ impl Writer {
             let b = kept.iter().map(|(_, b)| b).find(|b| le64(b, 8) == oid && le16(b, TYPES) == wanted);
             b.ok_or_else(|| Error::corrupt("the checkpoint is not complete"))
         };
-        // The reaper deletes large things step by step. It has to be finished.
+        // The reaper deletes large things step by step. It has to be finished. Its lists stay when they are empty,
+        // for example after a Mac has encrypted a new volume.
         let reaper = find(le64(head, REAPER), kind::REAPER)?;
-        if le64(reaper, 48) != 0 || le64(reaper, 56) != 0 || le64(reaper, 68) != 0 {
+        let is_idle = le32(reaper, 64) & IN_THE_MIDDLE == 0 && le64(reaper, 32) == le64(reaper, 40).wrapping_add(1);
+        let (mut list, mut lists, mut is_empty) = (le64(reaper, 48), 0, true);
+        while list != 0 && lists <= kept.len() {
+            let b = find(list, kind::REAPER_LIST)?;
+            is_empty &= le32(b, 48) == 0;
+            (list, lists) = (le64(b, 32), lists + 1);
+        }
+        if !is_idle || !is_empty || lists != le32(reaper, 68) as usize {
             return unsupported("a Mac has not finished to delete something");
         }
         let manager = find(le64(head, SPACE_MANAGER), kind::SPACE_MANAGER)?.clone();
@@ -164,7 +182,7 @@ impl Writer {
             return unsupported("the area for checkpoints is too small");
         }
         let map = blocks.at(le64(head, MAP), kind::OBJECT_MAP)?;
-        check_map(&map)?;
+        check_map(&map, KEPT_BY_HAND)?;
         // The copy at the beginning has counters that only macOS needs. If they are the same everywhere,
         // a new copy only changes the first sector, so it can never be half written.
         let mut head = head.to_vec();
@@ -184,6 +202,8 @@ impl Writer {
             space,
             kept,
             undo: Vec::new(),
+            touched: HashSet::new(),
+            steps: 0,
             freed: Vec::new(),
             balance: 0,
             keep: 0,
@@ -206,7 +226,8 @@ impl Writer {
     /// Something is about to change. Ends with [`accept`](Self::accept) or [`take_back`](Self::take_back).
     pub fn begin(&mut self, keep: u64) {
         debug_assert!(self.undo.is_empty() && self.freed.is_empty());
-        (self.balance, self.keep) = (0, keep);
+        (self.balance, self.keep, self.steps) = (0, keep, 0);
+        self.touched.clear();
     }
 
     /// Whether the queues have room for everything that was freed, and for some entries more.
@@ -275,18 +296,27 @@ impl Writer {
         self.new_block()
     }
 
-    fn put(&mut self, place: u64, oid: u64, mut data: Vec<u8>) -> Block {
+    fn put(&mut self, place: u64, oid: u64, mut data: Vec<u8>, vault: Option<Arc<Vault>>) -> Result<Block> {
         put_le64(&mut data, 8, oid);
         put_le64(&mut data, 16, self.xid);
         let b = Block::own(data);
-        self.undo.push(Undo::Put(place, self.blocks.put(place, b.clone())));
-        b
+        let before = self.blocks.put(place, b.clone(), vault);
+        self.steps += 1;
+        if self.touched.insert(place) {
+            // Versions from the middle of a change are never needed again.
+            self.undo.push(Undo::Put(place, before));
+            self.steps += NEW_BLOCK;
+        }
+        if self.steps > MOST_STEPS {
+            return Err(Error::corrupt("a change does not come to an end"));
+        }
+        Ok(b)
     }
 
     /// Writes an object that is found by its place, which changes.
     pub fn put_at(&mut self, old: Option<u64>, data: Vec<u8>) -> Result<Block> {
         let place = self.place_for(old)?;
-        Ok(self.put(place, place, data))
+        self.put(place, place, data, None)
     }
 
     pub fn new_oid(&mut self) -> u64 {
@@ -308,7 +338,7 @@ impl Writer {
         if old != Some(place) {
             self.set_place(map, oid, Some(place));
         }
-        Ok(self.put(place, oid, data))
+        self.put(place, oid, data, map.vault().cloned())
     }
 
     pub fn drop_object(&mut self, map: &ObjectMap, oid: u64) -> Result<()> {
@@ -363,7 +393,7 @@ impl Writer {
         put_le64(&mut head, NEXT_XID, xid + 1);
         put_le64(&mut head, MAP, place);
         let mut writes = bare;
-        writes.extend(self.blocks.all_waiting().into_iter().map(|(no, b)| (no, sealed(b.to_vec()))));
+        writes.extend(self.blocks.all_waiting().into_iter().map(|(no, w)| (no, w.for_disk(no))));
 
         // Both areas are rings. The last checkpoint has to stay complete until this one is.
         let ring = |head: &[u8], count: usize, next: usize, len: usize, needed: usize| {
@@ -450,7 +480,7 @@ impl Writer {
         }
         dev.flush()?;
         for (no, b) in list {
-            self.blocks.has_written(no, Block::own(b));
+            self.blocks.has_written(no, b);
         }
         Ok(())
     }
@@ -466,15 +496,15 @@ impl Writer {
     }
 }
 
-fn sealed(mut b: Vec<u8>) -> Vec<u8> {
-    let sum = checksum(&b);
-    put_le64(&mut b, 0, sum);
-    b
-}
+/// Property of the map with the volumes of a container.
+const KEPT_BY_HAND: u32 = 1;
 
-/// Whether a map of objects can be changed: there are no snapshots, and nothing is going on with it.
-pub(super) fn check_map(map: &[u8]) -> Result<()> {
-    const KEPT_BY_HAND: u32 = 1;
-    let busy = le32(map, 32) & !KEPT_BY_HAND != 0 || le64(map, 72) != 0 || le64(map, 80) != 0;
+/// Whether a map of objects can be changed: there are no snapshots, and nothing is going on with it. `usual`
+/// are the properties it may have.
+pub(super) fn check_map(map: &[u8], usual: u32) -> Result<()> {
+    if le32(map, 32) & !usual != 0 {
+        return unsupported("a map of objects has unknown properties");
+    }
+    let busy = le64(map, 72) != 0 || le64(map, 80) != 0;
     if le32(map, 36) != 0 || busy { unsupported("there are snapshots") } else { Ok(()) }
 }

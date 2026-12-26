@@ -90,9 +90,11 @@ impl Container {
             Container::Apfs(_, dev, _) if !write => FileSystem::only_for_reading(dev.clone(), number, key),
             Container::Apfs(_, dev, shared) => {
                 let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                // Maybe the key was not known yet the last time, and that can make a difference.
+                shared.take_if(|s| s.is_unused());
                 let s = match &*shared {
                     Some(s) => s.clone(),
-                    None => match Shared::open(dev.clone()) {
+                    None => match Shared::open(dev.clone(), key.map(|k| (number, k))) {
                         Ok(s) => shared.insert(s).clone(),
                         // Something in it is unknown or damaged. Reading may still work.
                         Err(e) => {

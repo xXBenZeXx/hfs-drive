@@ -13,8 +13,8 @@ use std::ops::Range;
 
 /// Position of the two types in the header of an object.
 pub(super) const TYPES: usize = 24;
-/// These say how an object is found.
-const STORAGE: u32 = 0xC000_0000;
+/// What an object is. The rest says how it is found, and whether it is encrypted.
+const KIND: u32 = 0xFFFF;
 
 // Positions in the description of a tree.
 const LONGEST_KEY: usize = 16;
@@ -112,15 +112,19 @@ impl Shape {
     }
 
     /// Puts a node together. The root has a description of the tree at its end.
-    pub fn node<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, level: u16, records: &[(K, V)], footer: Option<&[u8]>) -> Vec<u8> {
+    fn node<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, level: u16, records: &[(K, V)], footer: Option<&[u8]>) -> Result<Vec<u8>> {
+        let records: Records = records.iter().map(|(k, v)| (k.as_ref(), v.as_ref())).collect();
         let mut b = vec![0; self.size];
         let root = footer.is_some();
+        if !self.fits(level, root, &records) {
+            // In a damaged tree, a single record can be larger than a node.
+            return Err(damaged("impossible record"));
+        }
         let table = self.table(level, root, records.len());
         let keys = NODE_HEADER + table;
         let end = self.size - if root { FOOTER } else { 0 };
         let (mut key_at, mut value_at) = (0, 0);
         for (i, (key, value)) in records.iter().enumerate() {
-            let (key, value) = (key.as_ref(), value.as_ref());
             b[keys + key_at..][..key.len()].copy_from_slice(key);
             value_at += value.len();
             b[end - value_at..][..value.len()].copy_from_slice(value);
@@ -149,11 +153,11 @@ impl Shape {
         if let Some(f) = footer {
             b[end..].copy_from_slice(f);
         }
-        b
+        Ok(b)
     }
 
     /// Builds a whole tree out of records with a fixed size. It gets the same root as another tree.
-    pub fn build(&self, root: &[u8], mut records: Owned, mut new_oid: impl FnMut() -> u64) -> Vec<Vec<u8>> {
+    pub fn build(&self, root: &[u8], mut records: Owned, mut new_oid: impl FnMut() -> u64) -> Result<Vec<Vec<u8>>> {
         let mut footer = root[root.len() - FOOTER..].to_vec();
         put_le64(&mut footer, KEYS, records.len() as u64);
         let (mut out, mut level) = (Vec::new(), 0);
@@ -162,9 +166,9 @@ impl Shape {
             // Other nodes have a bit more room than the root, but one alone would not make sense.
             let parts = records.len().div_ceil(self.capacity(level, false)).max(2);
             for part in records.chunks(records.len().div_ceil(parts)) {
-                let (oid, mut b) = (new_oid(), self.node(level, part, None));
+                let (oid, mut b) = (new_oid(), self.node(level, part, None)?);
                 b[TYPES..HEADER].copy_from_slice(&root[TYPES..HEADER]);
-                put_le32(&mut b, TYPES, le32(root, TYPES) & STORAGE | u32::from(kind::TREE_NODE));
+                put_le32(&mut b, TYPES, le32(root, TYPES) & !KIND | u32::from(kind::TREE_NODE));
                 put_le64(&mut b, 8, oid);
                 above.push((part[0].0.clone(), oid.to_le_bytes().to_vec()));
                 out.push(b);
@@ -173,10 +177,10 @@ impl Shape {
             level += 1;
         }
         put_le64(&mut footer, NODES, out.len() as u64 + 1);
-        let mut b = self.node(level, &records, Some(&footer));
+        let mut b = self.node(level, &records, Some(&footer))?;
         b[8..HEADER].copy_from_slice(&root[8..HEADER]);
         out.insert(0, b);
-        out
+        Ok(out)
     }
 }
 
@@ -244,8 +248,8 @@ impl Tree {
         let is_root = old.is_some_and(|b| b.kind() == kind::TREE);
         data[TYPES..HEADER].copy_from_slice(&self.root.block[TYPES..HEADER]);
         if !is_root {
-            let storage = le32(&data, TYPES) & STORAGE;
-            put_le32(&mut data, TYPES, storage | u32::from(kind::TREE_NODE));
+            let rest = le32(&data, TYPES) & !KIND;
+            put_le32(&mut data, TYPES, rest | u32::from(kind::TREE_NODE));
         }
         match &self.map {
             Some((map, _)) => w.put_object(map, old.map(|b| b.oid()), data),
@@ -264,7 +268,7 @@ impl Tree {
     fn splice(&mut self, w: &mut Writer, mut path: Vec<(Node, usize)>, remove: usize, insert: Owned) -> Result<()> {
         let (shape, sizes) = (self.shape(), self.sizes);
         let mut footer = self.root.block[self.root.block.len() - FOOTER..].to_vec();
-        let keys = (le64(&footer, KEYS) + insert.len() as u64).checked_sub(remove as u64);
+        let keys = le64(&footer, KEYS).checked_add_signed(insert.len() as i64 - remove as i64);
         put_le64(&mut footer, KEYS, keys.ok_or_else(|| damaged("wrong number of records"))?);
         for (k, v) in &insert {
             let longest = (le32(&footer, LONGEST_KEY).max(k.len() as u32), le32(&footer, LONGEST_VALUE).max(v.len() as u32));
@@ -272,6 +276,10 @@ impl Tree {
             put_le32(&mut footer, LONGEST_VALUE, longest.1);
         }
         let mut nodes = le64(&footer, NODES);
+        let count = |nodes: &mut u64, by: i64| -> Result<()> {
+            *nodes = nodes.checked_add_signed(by).ok_or_else(|| damaged("wrong number of nodes"))?;
+            Ok(())
+        };
         let (mut remove, mut insert, mut finished) = (remove, insert, false);
 
         while path.len() > 1 {
@@ -301,13 +309,13 @@ impl Tree {
             let mut up = Owned::new();
             for part in &parts {
                 let old = up.is_empty().then_some(&node.block);
-                nodes += u64::from(old.is_none());
-                let b = self.store(w, old, shape.node(node.level, &records[part.clone()], None))?;
+                count(&mut nodes, i64::from(old.is_none()))?;
+                let b = self.store(w, old, shape.node(node.level, &records[part.clone()], None)?)?;
                 up.push((records[part.start].0.to_vec(), b.oid().to_le_bytes().to_vec()));
             }
             for gone in parts.is_empty().then_some(&node).into_iter().chain(joined) {
                 self.discard(w, gone)?;
-                nodes -= 1;
+                count(&mut nodes, -1)?;
             }
             // If the node is still found in the same way, nothing changes above it.
             if joined.is_none() && up.len() == 1 && up[0].0 == own[0].0 && le64(&up[0].1, 0) == node.block.oid() {
@@ -337,15 +345,15 @@ impl Tree {
                 let theirs = child.records(sizes)?;
                 if shape.fits(child.level, true, &theirs) {
                     self.discard(w, child)?;
-                    nodes -= 1;
+                    count(&mut nodes, -1)?;
                     (records, level) = (theirs, child.level);
                 } else if let Some(i) = shape.middle(child.level, &theirs) {
                     // The root has a bit less room. So there will be two nodes that are half full.
                     for (old, part) in [(Some(&child.block), &theirs[..i]), (None, &theirs[i..])] {
-                        let b = self.store(w, old, shape.node(child.level, part, None))?;
+                        let b = self.store(w, old, shape.node(child.level, part, None)?)?;
                         up.push((part[0].0.to_vec(), b.oid().to_le_bytes().to_vec()));
                     }
-                    nodes += 1;
+                    count(&mut nodes, 1)?;
                     records = up.iter().map(|(k, v)| (&k[..], &v[..])).collect();
                 }
             } else if records.is_empty() {
@@ -360,15 +368,15 @@ impl Tree {
                     parts = vec![0..i, i..records.len()];
                 }
                 for part in parts {
-                    let b = self.store(w, None, shape.node(level, &records[part.clone()], None))?;
+                    let b = self.store(w, None, shape.node(level, &records[part.clone()], None)?)?;
                     up.push((records[part.start].0.to_vec(), b.oid().to_le_bytes().to_vec()));
-                    nodes += 1;
+                    count(&mut nodes, 1)?;
                 }
                 put_le64(&mut footer, NODES, nodes);
-                shape.node(level + 1, &up, Some(&footer))
+                shape.node(level + 1, &up, Some(&footer))?
             } else {
                 put_le64(&mut footer, NODES, nodes);
-                shape.node(level, &records, Some(&footer))
+                shape.node(level, &records, Some(&footer))?
             }
         };
         let root = self.store(w, Some(&self.root.block), data)?;

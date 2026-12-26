@@ -4,7 +4,7 @@
 # Made for the virtual Macs of GitHub, see .github/workflows/mac.yml. It only uses images in a folder of its
 # own, but these are tests: do not run it on a Mac with anything important on it.
 #
-# PARTS: some of "rounds", "interrupted", "control", "hfs" and "random", or nothing for all of them
+# PARTS: some of "rounds", "encrypted", "interrupted", "control", "hfs" and "random", or nothing for all of them
 # MINUTES: goes on with random work until so many minutes are over   SEED: a number for everything random
 cd "$(dirname "$0")/.." || exit 1
 export LC_ALL=en_US.UTF-8
@@ -13,6 +13,7 @@ rm -rf "${W:?}"
 mkdir -p "$W/lists" "$W/samples" "$W/report" "$W/tmp" || exit 1
 T="$W/tmp"; LOG="$W/report/log.txt"; : > "$LOG"
 BAD=0; GOOD=0; SAVED=0; DEV=""; VOLS=""; MP=""; KIND=apfs; EACH=1
+PASSWORD=geheim  # of all encrypted volumes, see PASSWORD in core/tests/support/blank.rs
 VERSION=2811160007000004; export SEED="${SEED:-1}"
 
 say() { echo "$(date +%H:%M:%S) $*"; echo "### $(date +%H:%M:%S) $*" >> "$LOG"; }
@@ -57,8 +58,13 @@ detach() {
   for try in 1 2 3 4 5 6; do hdiutil detach "$DEV" >> "$LOG" 2>&1 && return 0; sleep 1; done
   hdiutil detach -force "$DEV" >> "$LOG" 2>&1
 }
+unlocked() {  # opens an encrypted volume without mounting it
+  [ "$(info "$1" Locked)" = "<true/>" ] || return 0
+  diskutil apfs unlockVolume "$1" -nomount -passphrase "$PASSWORD" >> "$LOG" 2>&1 || { problem "$1 does not open with its password"; return 1; }
+}
 mounted() {  # mounts a volume and sets MP
   MP=""
+  unlocked "$1" || return 1
   diskutil mount nobrowse "$1" >> "$LOG" 2>&1 || diskutil mount "$1" >> "$LOG" 2>&1 || return 1
   MP=$(info "$1" MountPoint)
   case "$MP" in /Volumes/?*) [ -d "$MP" ] ;; *) MP=""; return 1 ;; esac
@@ -74,8 +80,10 @@ sums_of() { files_of -print0 | sort -z | xargs -0 shasum -a 256 2>> "$LOG"; }
 
 # Apple's checker. It changes nothing.
 judge() {
-  local r
+  local r v
   echo "--- checker: $1 $2" >> "$LOG"
+  # shellcheck disable=SC2086
+  for v in $VOLS; do unlocked "$v"; done
   if [ $KIND = hfs ]; then sudo fsck_hfs -n -f "$DEV"; else sudo fsck_apfs -n "$DEV"; fi > "$T/fsck.txt" 2>&1
   r=$?
   cat "$T/fsck.txt" >> "$LOG"; echo "--- result $r" >> "$LOG"
@@ -215,9 +223,9 @@ names_sample() {
   done
   sums_of > "$W/samples/$1.txt"; finish
 }
-files_sample() {
+# Three steps with everything macOS can do with files, in the current folder.
+fill_a() {
   local i
-  new files 80m APFS || { problem "sample files could not be made"; return; }
   dd if=/dev/urandom of=original bs=4096 count=100 2>/dev/null
   cp -c original clone1; cp -c original clone2; cp -c clone1 clone3; cp original copy
   mkdir folder; for i in 1 2 3; do cp original "folder/$i"; done; cp -cR folder folder-clone
@@ -231,16 +239,58 @@ files_sample() {
   cp /bin/ls compressed-source; ditto --hfsCompression compressed-source compressed 2>> "$LOG"
   : > empty; cp size100000 truncated; perl -e 'truncate($ARGV[0], 5000)' truncated
   cp size100000 emptied; : > emptied; cp size100 longer; perl -e 'truncate($ARGV[0], 90000)' longer
-  keep files a
+}
+fill_b() {
   echo changed | dd of=clone1 bs=1 seek=100000 conv=notrunc 2>/dev/null; echo changed >> clone2
   echo changed | dd of=original bs=1 seek=200000 conv=notrunc 2>/dev/null
   echo middle | dd of=sparse-end bs=1 seek=4000000 conv=notrunc 2>/dev/null; dd if=/dev/urandom of=mkfile bs=65536 count=3 seek=20 conv=notrunc 2>/dev/null
   mv link2 renamed-link; echo more >> folder/link3; mv folder/1 moved; chflags nouchg locked; echo y >> locked
-  keep files b
+}
+fill_c() {
   rm original clone3 folder/2 link1 sparse-middle renamed-link folder-clone/1
   : > clone2; perl -e 'truncate($ARGV[0], 6000000)' sparse-end; mv symlink folder/; chmod -N acl; rm acl
-  keep files c
+}
+files_sample() {
+  local step
+  new files 80m APFS || { problem "sample files could not be made"; return; }
+  for step in a b c; do "fill_$step"; keep files $step; done
   finish; rm "${W:?}/samples/files.dmg"
+}
+# Waits until macOS has encrypted or decrypted a volume.
+settled() {
+  local try
+  for try in $(seq 1 120); do
+    diskutil apfs list -plist "${1%s*}" > "$T/list.plist" 2>> "$LOG"
+    grep -A1 "<key>CryptoMigrationOn</key>" "$T/list.plist" | grep -q "<true/>" || return 0
+    sleep 1
+  done
+  problem "macOS is still encrypting or decrypting after two minutes"
+}
+# The same files on a volume that is encrypted from the beginning ("new"), after they were written ("later"),
+# or that is not encrypted any more ("open").
+secret_sample() {
+  local name="secret-$1" v c
+  new "$name" 120m APFS || { problem "sample $name could not be made"; return; }
+  # shellcheck disable=SC2086
+  set -- "$1" $VOLS
+  v=$2; c=${v%s*}
+  if [ "$1" = later ]; then fill_a; fill_b; else echo "not encrypted" > open.txt; fi
+  sums_of > "$W/samples/$name.$name.after.txt"
+  cd "$ROOT" || exit 1
+  if [ "$1" = later ]; then
+    diskutil apfs encryptVolume "$v" -user disk -passphrase "$PASSWORD" >> "$LOG" 2>&1 || problem "$name: macOS does not encrypt it"
+    settled "$v"
+  else
+    diskutil apfs addVolume "$c" APFS Secret -passphrase "$PASSWORD" >> "$LOG" 2>&1 || problem "$name: no encrypted volume"
+    settled "$v"; VOLS="$v ${c}s2"
+    mounted "${c}s2" && cd "$MP" && { fill_a; fill_b; [ "$1" = new ] || fill_c; sums_of > "$W/samples/$name.Secret.after.txt"; cd "$ROOT" || exit 1; }
+    if [ "$1" = open ]; then
+      diskutil apfs decryptVolume "${c}s2" -user disk -passphrase "$PASSWORD" >> "$LOG" 2>&1 || problem "$name: macOS does not decrypt it"
+      settled "$v"
+    fi
+  fi
+  diskutil apfs list "$c" >> "$LOG" 2>&1
+  finish
 }
 large_sample() {
   local f="$W/samples/large$1.sparseimage" size=$1 i
@@ -321,7 +371,7 @@ control() {
 }
 
 ROOT=$PWD; START=$SECONDS; NAME="${NAME:-Mac}"
-wanted() { case " ${PARTS:-rounds interrupted control hfs random} " in *" $1 "*) ;; *) return 1 ;; esac; }
+wanted() { case " ${PARTS:-rounds encrypted interrupted control hfs random} " in *" $1 "*) ;; *) return 1 ;; esac; }
 result() { say "$GOOD images are good, $BAD problems, $(((SECONDS - START) / 60)) minutes"; }
 
 rounds() {
@@ -355,6 +405,26 @@ rounds() {
   check "$W/r2" "$W/a2"
   rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/a2"
   rm -rf "${W:?}/a2" "${W:?}/r2" "${W:?}/samples"
+}
+
+encrypted() {
+  local how
+  say "Encrypted volumes"
+  progress "encrypted samples of macOS"
+  mkdir -p "$W/samples" "$W/e1" "$W/e2"
+  for how in new later open; do secret_sample $how; done
+  cd "$ROOT" || exit 1
+  rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/samples"
+  rust "--test apfs_for_mac" images_for_a_mac APFS_FOR_MAC="$W/e1" APFS_ENCRYPTED=1
+  rust "--lib" apfs::modify::crafted APFS_FOR_MAC="$W/e1" APFS_ENCRYPTED=1
+  rust "--test apfs_for_mac" going_on_for_a_mac APFS_FOR_MAC="$W/e1" APFS_IMAGES="$W/samples"
+  check "$W/e1" "$W/f1"
+  rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/f1"
+  rust "--test apfs_for_mac" going_on_for_a_mac APFS_FOR_MAC="$W/e2" APFS_IMAGES="$W/f1"
+  rm -rf "${W:?}/f1" "${W:?}/e1"
+  check "$W/e2" "$W/f2"
+  rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/f2"
+  rm -rf "${W:?}/f2" "${W:?}/e2" "${W:?}/samples"
 }
 
 pulled_out() {
@@ -406,6 +476,7 @@ VERSION=$(od -An -t u8 -j 1384 -N 8 "$W/samples/version.dmg" | tr -d ' '); rm -f
 say "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m), APFS $VERSION, $(df -h "$W" | tail -1 | awk '{ print $4 }') free"
 [ "$VERSION" -gt 0 ] || exit 1
 wanted rounds && rounds
+wanted encrypted && encrypted
 wanted interrupted && pulled_out
 wanted control && control
 wanted hfs && hfs

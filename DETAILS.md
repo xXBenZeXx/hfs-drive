@@ -32,13 +32,14 @@ HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it 
 
 ## Writing to APFS
 
-This is new since version 0.8.0 and still experimental. A mistake could destroy everything on the drive. Only allow it if there is a copy of all files somewhere else.
+This is new since version 0.8.0, for encrypted drives since version 0.9.0, and still experimental. A mistake could destroy everything on the drive. Only allow it if there is a copy of all files somewhere else.
 
 - It is off until you choose "Allow writing (experimental)" for a drive.
-- These APFS drives can only be read: encrypted ones, the startup disk of a Mac, drives that Time Machine uses, and drives with snapshots.
+- These APFS drives can only be read: the startup disk of a Mac, drives that Time Machine uses, drives with snapshots, and encrypted drives that have never had a file on them.
+- On an encrypted drive, everything new is encrypted as well, including the names of files and folders. It uses the key the drive already has, so the password stays the same.
 - If the drive is pulled out or the power fails while something is being written, the last few seconds are lost. Everything from before that is still there.
 - New names can only have characters that the newest Mac that has used the drive knows. If the drive was only used with older Macs, HFS Drive refuses names with a new emoji, for example.
-- It was tested with macOS 15 and 26. Apple's own checker found nothing wrong with the drives, macOS read all files correctly, and Windows and macOS could take turns. Older versions of macOS were not tested.
+- It was tested with macOS 15 and 26. Apple's own checker found nothing wrong with the drives, macOS read all files correctly, and Windows and macOS could take turns. Older versions of macOS were not tested, and encrypted drives were not checked on a Mac yet.
 
 ## Disk images and backups on a NAS
 

@@ -1,9 +1,10 @@
 //! Blocks with metadata. Most of them carry a checksum, which is verified on first use.
 //!
-//! A changed block waits here until the next checkpoint, and everybody already sees it.
+//! A changed block waits here until the next checkpoint, and everybody already sees it. If it belongs to an
+//! encrypted volume, it is only encrypted on its way to the disk.
 
 use crate::bytes::*;
-use crate::crypt::{Cipher, UNIT};
+use crate::crypt::{Cipher, Key, UNIT};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::recent::Recent;
@@ -36,6 +37,7 @@ pub mod kind {
     pub const CHECKPOINT_MAP: u16 = 0xC;
     pub const VOLUME: u16 = 0xD;
     pub const REAPER: u16 = 0x11;
+    pub const REAPER_LIST: u16 = 0x12;
 }
 
 /// Fletcher's checksum with 64 bits, over everything behind the checksum itself.
@@ -113,6 +115,64 @@ impl Block {
     }
 }
 
+/// Fills in the checksum of an object that is complete now.
+pub(super) fn sealed(mut b: Vec<u8>) -> Vec<u8> {
+    let sum = checksum(&b);
+    put_le64(&mut b, 0, sum);
+    b
+}
+
+/// Opens and closes everything on an encrypted volume. How it is encrypted depends on the block it was
+/// written to.
+pub(super) struct Vault {
+    cipher: Cipher,
+    /// Units in a block.
+    units: u64,
+    /// Nodes that were decrypted lately.
+    nodes: Mutex<Recent<Block>>,
+}
+
+impl Vault {
+    pub fn new(key: &Key, block_size: u32) -> Vault {
+        let units = u64::from(block_size) / UNIT as u64;
+        Vault { cipher: Cipher::new(key, UNIT), units, nodes: Mutex::new(Recent::new(MEMORY)) }
+    }
+
+    /// Number of the unit that begins `at` bytes behind the start of a block.
+    fn unit(&self, block: u64, at: u64) -> u64 {
+        debug_assert!(at.is_multiple_of(UNIT as u64), "only whole units can be encrypted");
+        block.wrapping_mul(self.units).wrapping_add(at / UNIT as u64)
+    }
+
+    pub fn decrypt(&self, block: u64, at: u64, data: &mut [u8]) {
+        self.cipher.decrypt(self.unit(block, at), data);
+    }
+
+    pub fn encrypt(&self, block: u64, at: u64, data: &mut [u8]) {
+        self.cipher.encrypt(self.unit(block, at), data);
+    }
+}
+
+/// A block that is not on the disk yet.
+#[derive(Clone)]
+pub(super) struct Waiting {
+    /// As everybody sees it.
+    block: Block,
+    /// Only for the nodes of an encrypted volume.
+    vault: Option<Arc<Vault>>,
+}
+
+impl Waiting {
+    /// The way it goes to the disk.
+    pub fn for_disk(&self, no: u64) -> Vec<u8> {
+        let mut b = sealed(self.block.to_vec());
+        if let Some(v) = &self.vault {
+            v.encrypt(no, 0, &mut b);
+        }
+        b
+    }
+}
+
 /// All blocks of a container.
 pub struct Blocks {
     dev: Arc<dyn BlockDevice>,
@@ -122,7 +182,7 @@ pub struct Blocks {
     /// Pieces with bad spots. Trying to read them again can take many seconds.
     bad: Mutex<HashSet<u64>>,
     /// Blocks that were changed and are not on the disk yet.
-    waiting: Mutex<HashMap<u64, Block>>,
+    waiting: Mutex<HashMap<u64, Waiting>>,
     /// Blocks were written, so there may be single ones that are newer than their pieces.
     written: AtomicBool,
 }
@@ -153,7 +213,7 @@ impl Blocks {
         &*self.dev
     }
 
-    /// A block as it is, for blocks without a checksum.
+    /// A block as it is on the disk, or as it is going to be.
     pub fn raw(&self, no: u64) -> Result<Block> {
         if no >= self.count {
             return Err(Error::Corrupt(format!("block {no} does not exist")));
@@ -162,8 +222,9 @@ impl Blocks {
         let per_piece = PIECE / bytes;
         let (piece, nth) = (no / per_piece, no % per_piece);
         if self.written.load(Ordering::Relaxed) {
-            if let Some(b) = lock(&self.waiting).get(&no) {
-                return Ok(b.clone());
+            if let Some(w) = lock(&self.waiting).get(&no) {
+                let is_open = w.vault.is_none();
+                return if is_open { Ok(w.block.clone()) } else { Err(Error::Corrupt(format!("block {no} is encrypted"))) };
             }
             if let Some(piece) = lock(&self.recent).get(SINGLE | no) {
                 return Ok(Block { piece, nth: 0, size });
@@ -194,25 +255,26 @@ impl Blocks {
         block
     }
 
-    /// Changes a block. It goes to the disk with the next checkpoint. Returns what was waiting before.
-    pub(super) fn put(&self, no: u64, block: Block) -> Option<Block> {
+    /// Changes a block. It goes to the disk with the next checkpoint, encrypted if there is a vault. Returns
+    /// what was waiting before.
+    pub(super) fn put(&self, no: u64, block: Block, vault: Option<Arc<Vault>>) -> Option<Waiting> {
         self.written.store(true, Ordering::Relaxed);
-        lock(&self.waiting).insert(no, block)
+        lock(&self.waiting).insert(no, Waiting { block, vault })
     }
 
     /// Takes back a change.
-    pub(super) fn take_back(&self, no: u64, before: Option<Block>) {
+    pub(super) fn take_back(&self, no: u64, before: Option<Waiting>) {
         let mut waiting = lock(&self.waiting);
         match before {
-            Some(b) => _ = waiting.insert(no, b),
+            Some(w) => _ = waiting.insert(no, w),
             None => _ = waiting.remove(&no),
         }
     }
 
     /// Everything that waits for the next checkpoint. It stays here until it is on the disk, because the
     /// checkpoint can fail.
-    pub(super) fn all_waiting(&self) -> Vec<(u64, Block)> {
-        lock(&self.waiting).iter().map(|(no, b)| (*no, b.clone())).collect()
+    pub(super) fn all_waiting(&self) -> Vec<(u64, Waiting)> {
+        lock(&self.waiting).iter().map(|(no, w)| (*no, w.clone())).collect()
     }
 
     /// How many blocks wait for the next checkpoint.
@@ -230,20 +292,38 @@ impl Blocks {
         }
     }
 
-    /// The block is on the disk now. What was read before is outdated.
-    pub(super) fn has_written(&self, no: u64, block: Block) {
+    /// This is what the block holds on the disk now. Whatever was known before is outdated.
+    pub(super) fn has_written(&self, no: u64, data: Vec<u8>) {
         self.written.store(true, Ordering::Relaxed);
-        lock(&self.waiting).remove(&no);
+        let vault = lock(&self.waiting).get(&no).and_then(|w| w.vault.clone());
+        let block = match &vault {
+            None => Block::own(data),
+            Some(v) => {
+                lock(&v.nodes).remove(no);
+                Block::new(data, 0, self.size)
+            }
+        };
         let mut recent = lock(&self.recent);
         recent.remove(no / (PIECE / u64::from(self.size)));
         recent.put(SINGLE | no, block.piece, self.size as usize);
+        drop(recent);
+        lock(&self.waiting).remove(&no);
     }
 
-    /// A block of an encrypted volume.
-    pub(super) fn decrypted(&self, no: u64, cipher: &Cipher) -> Result<Block> {
+    /// A node of an encrypted volume. Whether this is the right key only shows in the checksum.
+    pub(super) fn decrypted(&self, no: u64, vault: &Arc<Vault>) -> Result<Block> {
+        let is_ours = |w: &&Waiting| w.vault.as_ref().is_some_and(|v| Arc::ptr_eq(v, vault));
+        if let Some(w) = lock(&self.waiting).get(&no).filter(is_ours) {
+            return Ok(w.block.clone());
+        }
+        if let Some(b) = lock(&vault.nodes).get(no) {
+            return Ok(b);
+        }
         let mut data = self.raw(no)?.to_vec();
-        cipher.decrypt(no * (data.len() / UNIT) as u64, &mut data);
-        Ok(Block::new(data, 0, self.size))
+        vault.decrypt(no, 0, &mut data);
+        let b = Block::new(data, 0, self.size);
+        lock(&vault.nodes).put(no, b.clone(), b.len());
+        Ok(b)
     }
 
     /// The object with a certain number, which should be in this block.

@@ -177,8 +177,8 @@ pub fn explanation(e: &Entry) -> String {
                 "Dateien lassen sich von diesem Laufwerk kopieren. Geändert werden kann darauf nichts, solange Schreiben nicht erlaubt ist. Bei APFS, dem Format neuerer Macs, ist das noch experimentell.",
             ),
             ReadOnly::ApfsSpecial => t!(
-                "Files can be copied from this drive. HFS Drive cannot change anything on it. It is encrypted, belongs to a Mac or to Time Machine, or has something on it that HFS Drive does not know well enough.",
-                "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts. Es ist verschlüsselt, gehört zu einem Mac oder zu Time Machine, oder es enthält etwas, das HFS Drive nicht gut genug kennt.",
+                "Files can be copied from this drive. HFS Drive cannot change anything on it. It belongs to a Mac or to Time Machine, or has something on it that HFS Drive does not know well enough.",
+                "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts. Es gehört zu einem Mac oder zu Time Machine, oder es enthält etwas, das HFS Drive nicht gut genug kennt.",
             ),
         },
         State::Opening => t!("This can take a moment.", "Das kann einen Moment dauern."),

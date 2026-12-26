@@ -1,8 +1,10 @@
 //! Makes empty APFS containers of any size, with the same structures `newfs_apfs` creates on a Mac.
 //! Only the date and the name of the program differ.
 
+use super::crypt::{self, Encryption};
 use hfsplus::apfs::blocks::checksum;
 use hfsplus::device::BlockDevice;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -235,8 +237,17 @@ fn p64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+/// Completes a block and encrypts it for its place.
+fn closed(mut b: Vec<u8>, no: u64, key: &[u8; 32]) -> Vec<u8> {
+    let sum = checksum(&b);
+    p64(&mut b, 0, sum);
+    crypt::encrypt(key, no * SIZE as u64 / 512, 512, &mut b);
+    b
+}
+
 const PHYSICAL: u32 = 0x4000_0000;
 const EPHEMERAL: u32 = 0x8000_0000;
+const ENCRYPTED_NODE: u32 = 0x1000_0000;
 /// 2 January 2024 in nanoseconds since 1970.
 const DATE: u64 = 1_704_200_000_000_000_000;
 
@@ -297,10 +308,25 @@ pub struct Wanted {
     pub case_sensitive: bool,
     /// The most it may take up, in blocks.
     pub quota: u64,
+    /// For an encrypted volume.
+    pub password: Option<&'static str>,
+}
+
+/// Opens all encrypted volumes that tests make.
+pub const PASSWORD: &str = "geheim";
+
+thread_local! {
+    /// Whether [`volume`] makes encrypted ones. Some tests run a second time like that, in a program of their
+    /// own or one by one. `mac/run.sh` asks for it with a variable.
+    pub static ENCRYPTED: Cell<bool> = Cell::new(env!("CARGO_CRATE_NAME").ends_with("encrypted") || only_encrypted());
+}
+
+pub fn only_encrypted() -> bool {
+    std::env::var_os("APFS_ENCRYPTED").is_some()
 }
 
 pub fn volume(name: &'static str) -> Wanted {
-    Wanted { name, case_sensitive: false, quota: 0 }
+    Wanted { name, case_sensitive: false, quota: 0, password: ENCRYPTED.get().then_some(PASSWORD) }
 }
 
 /// The most nodes that the queues for the pool and for the whole container may have on a Mac. There have
@@ -343,11 +369,29 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
         next - 1
     };
 
+    // A keybag is only hidden with the number of its owner.
+    let keybag = |no: u64, kind: u32, id: &crypt::Id, entries: &[(crypt::Id, u16, Vec<u8>)]| {
+        let mut b = [object(no, kind, 0)[..32].to_vec(), crypt::keybag(entries)].concat();
+        b.resize(SIZE, 0);
+        closed(b, no, &[*id, *id].concat().try_into().unwrap())
+    };
+    let mut keys = Vec::new();
+
     let (map, map_tree) = (new(), new());
     let mut objects = Vec::new();
     for (i, v) in volumes.iter().enumerate() {
         let oid = 1026 + 10 * i as u64;
         let [superblock, vol_map, vol_tree, files, used, snapshots] = [(); 6].map(|()| new());
+        let id = [0x40 + i as u8; 16];
+        let key = v.password.map(|p| {
+            let encryption = Encryption::with(&[p]);
+            let (volume_key, users) = encryption.records(&id);
+            let place = new();
+            put(place, keybag(place, crypt::FOR_VOLUME, &id, &users), false);
+            keys.push((id, 3, [place, 1].map(u64::to_le_bytes).concat()));
+            keys.push((id, 2, volume_key));
+            encryption.key(&id)
+        });
         objects.push(([oid, 1].map(u64::to_le_bytes).concat(), [(SIZE as u64) << 32, superblock].map(u64::to_le_bytes).concat()));
 
         let name = |id: u64, n: &str, number: u32| {
@@ -371,11 +415,18 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
             v.resize(100 + used, 0);
             ((id | 3 << 60).to_le_bytes().to_vec(), v)
         };
-        let records = [name(1, "private-dir", 0x2B_29A3), name(1, "root", 0x2D_9C79), folder(2, "root"), folder(3, "private-dir")];
-        put(files, tree(oid + 2, 2, 14, 0x42, None, &records), true);
+        let mut records = vec![name(1, "private-dir", 0x2B_29A3), name(1, "root", 0x2D_9C79), folder(2, "root"), folder(3, "private-dir")];
+        if let Some(key) = &key {
+            // macOS adds this with the first file. All fields but the number of users are empty.
+            records.push(((4u64 | 7 << 60).to_le_bytes().to_vec(), [vec![1], vec![0; 23]].concat()));
+            put(files, closed(tree(oid + 2, ENCRYPTED_NODE | 2, 14, 0x42, None, &records), files, key), false);
+        } else {
+            put(files, tree(oid + 2, 2, 14, 0x42, None, &records), true);
+        }
         put(used, tree(used, PHYSICAL | 2, 15, 0x52, None, &[]), true);
         put(snapshots, tree(snapshots, PHYSICAL | 2, 16, 0x52, None, &[]), true);
-        let entry = ([oid + 2, 1].map(u64::to_le_bytes).concat(), [(SIZE as u64) << 32, files].map(u64::to_le_bytes).concat());
+        let marks = if key.is_some() { 4 } else { 0 };
+        let entry = ([oid + 2, 1].map(u64::to_le_bytes).concat(), [(SIZE as u64) << 32 | marks, files].map(u64::to_le_bytes).concat());
         put(vol_tree, tree(vol_tree, PHYSICAL | 2, 11, 0x12, Some((16, 16)), &[entry]), true);
         let mut b = object(vol_map, PHYSICAL | 11, 0);
         p32(&mut b, 40, PHYSICAL | 2);
@@ -387,7 +438,8 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
         b[32..36].copy_from_slice(b"APSB");
         p32(&mut b, 36, i as u32);
         p64(&mut b, 40, 2);
-        p64(&mut b, 56, if v.case_sensitive { 8 } else { 1 });
+        // macOS 26 first creates such a volume and then encrypts it, and notes that this has happened.
+        p64(&mut b, 56, if v.case_sensitive { 8 } else { 1 } | if key.is_some() { 4 } else { 0 });
         p64(&mut b, 64, DATE);
         p64(&mut b, 80, v.quota);
         p64(&mut b, 88, 5);
@@ -397,10 +449,10 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
         for (at, n) in [(116, 2), (120, PHYSICAL | 2), (124, PHYSICAL | 2)] {
             p32(&mut b, at, n);
         }
-        for (at, n) in [(128, vol_map), (136, oid + 2), (144, used), (152, snapshots), (176, 16), (256, DATE), (264, 1)] {
+        for (at, n) in [(128, vol_map), (136, oid + 2), (144, used), (152, snapshots), (176, 16), (256, DATE), (264, if key.is_some() { 8 } else { 1 })] {
             p64(&mut b, at, n);
         }
-        b[240..256].copy_from_slice(&[0x40 + i as u8; 16]);
+        b[240..256].copy_from_slice(&id);
         b[272..272 + 9].copy_from_slice(b"test 1.0\0");
         p64(&mut b, 304, DATE);
         p64(&mut b, 312, 1);
@@ -415,6 +467,12 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
     p32(&mut b, 44, PHYSICAL | 2);
     p64(&mut b, 48, map_tree);
     put(map, b, true);
+    let container_id = [0x31; 16];
+    let keys = (!keys.is_empty()).then(|| {
+        let place = new();
+        put(place, keybag(place, crypt::FOR_CONTAINER, &container_id, &keys), false);
+        place
+    });
 
     // Everything up to here is in use, and the first two parts of the pool and more are for telling so.
     let in_use = next;
@@ -490,11 +548,29 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
     p32(&mut reaper, 64, 1);
     p32(&mut reaper, 108, SIZE as u32 - 112);
     let queue = |oid| tree(oid, EPHEMERAL | 2, 9, 0xE, Some((16, 8)), &[]);
+    let mut temporary = vec![b, reaper, queue(1027), queue(1028)];
+    if keys.is_some() {
+        // What was needed for that is already deleted, but the list of what has to be deleted stays.
+        let reaper = &mut temporary[1];
+        for (at, n) in [(32, 2), (40, 1), (48, 1030), (56, 1030), (80, 1026), (96, 1)] {
+            p64(reaper, at, n);
+        }
+        for (at, n) in [(68, 1), (72, PHYSICAL | 0x19), (76, SIZE as u32), (104, 3)] {
+            p32(reaper, at, n);
+        }
+        let mut b = object(1030, EPHEMERAL | 18, 0);
+        for (at, n) in [(44, 100), (52, u32::MAX), (56, u32::MAX)] {
+            p32(&mut b, at, n);
+        }
+        (0..100).for_each(|i| p32(&mut b, 64 + 40 * i, if i == 99 { u32::MAX } else { i as u32 + 1 }));
+        temporary.push(b);
+    }
     let mut list = object(1, PHYSICAL | 12, 0);
     p32(&mut list, 32, 1);
-    p32(&mut list, 36, 4);
+    p32(&mut list, 36, temporary.len() as u32);
+    let used_data = (temporary.len() - 1 + manager_blocks) as u32;
     let mut place = 1 + area;
-    for (i, b) in [b, reaper, queue(1027), queue(1028)].into_iter().enumerate() {
+    for (i, b) in temporary.into_iter().enumerate() {
         let at = 40 + 40 * i;
         list[at..at + 8].copy_from_slice(&b[24..32]);
         p32(&mut list, at + 8, b.len() as u32);
@@ -503,12 +579,15 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
         place += (b.len() / SIZE) as u64;
         put(place - (b.len() / SIZE) as u64, b, true);
     }
-    let used_data = (3 + manager_blocks) as u32;
     put(1, list, true);
 
     let mut b = object(1, EPHEMERAL | 1, 0);
     b[32..36].copy_from_slice(b"NXSB");
-    b[72..88].copy_from_slice(&[0x31; 16]);
+    b[72..88].copy_from_slice(&container_id);
+    if let Some(place) = keys {
+        // Encrypted without the help of a chip, and where the keys are.
+        [(1264, 4), (1296, place), (1304, 1)].into_iter().for_each(|(at, n)| p64(&mut b, at, n));
+    }
     for (at, n) in [(36, SIZE as u32), (104, area as u32), (108, data as u32), (128, 2), (132, used_data), (140, 2), (148, used_data), (180, count.div_ceil(131_072).min(100) as u32)] {
         p32(&mut b, at, n);
     }
@@ -529,9 +608,14 @@ pub fn blank(count: u64, volumes: &[Wanted]) -> Arc<Disk> {
 
 /// Notes the version of APFS on the newest Mac that has opened a container.
 pub fn opened_by(disk: &Disk, version: u64) {
-    for b in disk.blocks.write().unwrap().values_mut().filter(|b| &b[32..36] == b"NXSB") {
-        let b = Arc::make_mut(b);
-        p64(b, 1384, version);
+    edit_blocks(disk, |b| &b[32..36] == b"NXSB", |b| p64(b, 1384, version));
+}
+
+/// Changes all blocks that are of a certain kind.
+pub fn edit_blocks(disk: &Disk, which: impl Fn(&[u8]) -> bool, edit: impl Fn(&mut [u8])) {
+    for b in disk.blocks.write().unwrap().values_mut().filter(|b| which(&b[..])) {
+        let b = &mut Arc::make_mut(b)[..];
+        edit(b);
         let sum = checksum(b);
         p64(b, 0, sum);
     }

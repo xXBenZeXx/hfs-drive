@@ -630,8 +630,12 @@ fn encrypted_volumes_that_cannot_be_opened() {
     }
     // So many rounds would keep the computer busy for a long time.
     let mut slow = record.clone();
-    let rounds = slow.windows(6).position(|w| w == [0x84, 4, 0, 0, 3, 0xE8]).unwrap();
-    slow[rounds + 2] = 0x40;
+    let rounds = slow.windows(4).position(|w| w == [0x84, 2, 3, 0xE8]).unwrap();
+    slow.splice(rounds..rounds + 4, [0x84, 4, 0x40, 0, 3, 0xE8]);
+    // Both lists around this number are two bytes longer now.
+    const INNER: usize = 50;
+    assert_eq!((slow[0], slow[1], slow[INNER]), (0x30, 0x81, 0xA3));
+    [2, INNER + 1].iter().for_each(|&at| slow[at] += 2);
     let start = Instant::now();
     assert!(matches!(open_with(&with_record(slow), 0, "a"), Err(Error::WrongPassword)));
     assert!(start.elapsed() < Duration::from_secs(2));

@@ -3,8 +3,8 @@
 mod support;
 use hfsplus::any::FileSystem;
 use std::sync::{Arc, Mutex};
-use support::blank::{Contents, Disk, Wanted, blank, store, volume};
-use support::check::check;
+use support::blank::{Contents, Disk, PASSWORD, Wanted, blank, store, volume};
+use support::check::{check, everything};
 use support::work::{Run, compare, open_apfs};
 use support::*;
 
@@ -88,15 +88,18 @@ fn random_work_in_trouble() {
 
 #[test]
 fn random_work_on_apfs_matches_the_model() {
-    // The last one needs two lists for its free space.
-    let sizes = [(1500, false), (4000, true), (20_000, false), (140_000, false), (300_000, true), (6_000_000, false)];
+    // The largest one needs two lists for its free space.
+    let sizes = [
+        (1500, false, false), (4000, true, false), (20_000, false, false), (140_000, false, false), (300_000, true, false),
+        (6_000_000, false, false), (1500, false, true), (20_000, true, true), (140_000, false, true),
+    ];
     let jobs: Vec<_> = sizes
         .into_iter()
         .enumerate()
-        .map(|(i, (count, case_sensitive))| {
+        .map(|(i, (count, case_sensitive, encrypted))| {
             std::thread::spawn(move || {
                 let mut run = Run::new(seed(2000 + i as u64));
-                let disk = blank(count, &[Wanted { case_sensitive, ..volume("Zufall") }]);
+                let disk = blank(count, &[Wanted { case_sensitive, password: encrypted.then_some(PASSWORD), ..volume("Zufall") }]);
                 let mut images = Vec::new();
                 for round in 0..5 {
                     let fs = open_apfs(&disk, 0);
@@ -112,6 +115,8 @@ fn random_work_on_apfs_matches_the_model() {
                     fs.unmount().unwrap();
                     let r = check(count, &disk.contents()).unwrap_or_else(|e| panic!("{count}, after round {round}: {e}"));
                     println!("{count} blocks, round {round}: {} items, {r:?}", run.model.len());
+                    // Without the program, everything looks the same.
+                    assert!(everything(count, &disk.contents())[0] == run.model, "{count}, after round {round}");
                     images.push((format!("{count}-{round}"), count, disk.contents()));
                 }
                 images

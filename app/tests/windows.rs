@@ -17,10 +17,11 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
-use support::blank::{Contents, SIZE, blank, store, volume};
+use std::time::{Duration, Instant, SystemTime};
+use support::blank::{Contents, PASSWORD, SIZE, Wanted, blank, store, volume};
 use support::corestorage::{Partition, Plan};
 use support::crypt::Encryption;
+use support::work::volume_in;
 use support::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -50,12 +51,18 @@ impl Test {
     }
     /// An empty APFS volume with this many blocks.
     fn new_apfs(count: usize) -> Test {
+        Test::with_volume(count, volume("Test Mac"))
+    }
+    fn new_encrypted_apfs(count: usize) -> Test {
+        Test::with_volume(count, Wanted { password: Some(PASSWORD), ..volume("Test Mac") })
+    }
+    fn with_volume(count: usize, wanted: Wanted) -> Test {
         let mut data = vec![0; count * SIZE];
-        let blocks = blank(count as u64, &[volume("Test Mac")]).contents();
+        let blocks = blank(count as u64, &[wanted]).contents();
         blocks.iter().for_each(|(no, b)| data[*no as usize * SIZE..][..SIZE].copy_from_slice(&b[..]));
         let dev = MemDevice::new(data);
         let c = hfsplus::any::Container::open(dev.clone(), &scan(&*dev).unwrap()[0]).unwrap();
-        Test::with(dev, c.open_volume(0, None, true).unwrap())
+        Test::with(dev, volume_in(&c, 0, true))
     }
     fn apfs(data: Vec<u8>, number: usize, password: Option<&str>) -> Test {
         let dev = MemDevice::new(data);
@@ -64,15 +71,21 @@ impl Test {
     }
     fn with(dev: Arc<MemDevice>, fs: FileSystem) -> Test {
         let mut drive = Drive::new(fs, 512).expect("WinFsp has to be installed");
-        // Two tests must not choose the same free letter at the same moment.
+        // Two tests must not choose the same free letter at the same moment. If there is none, one of the others
+        // will be done soon.
         static CHOOSING: Mutex<()> = Mutex::new(());
-        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = unsafe { GetLogicalDrives() };
-        let letter = ('D'..='Z')
-            .rev()
-            .filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0)
-            .find(|&c| drive.assign(c, false).is_ok())
-            .expect("a free drive letter");
+        let start = Instant::now();
+        let letter = loop {
+            let turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = unsafe { GetLogicalDrives() };
+            let mut free = ('D'..='Z').rev().filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0);
+            if let Some(letter) = free.find(|&c| drive.assign(c, false).is_ok()) {
+                break letter;
+            }
+            drop(turn);
+            assert!(start.elapsed() < Duration::from_secs(60), "there is no free drive letter");
+            std::thread::sleep(Duration::from_millis(100));
+        };
         Test { dev, drive: Some(drive), root: format!("{letter}:\\").into(), layer: None }
     }
     fn p(&self, name: &str) -> PathBuf {
@@ -109,7 +122,10 @@ fn judge(data: &[u8]) {
 /// Opens a volume again without write access.
 fn reopen(data: Vec<u8>) -> FileSystem {
     let dev = MemDevice::new(data);
-    if dev.snapshot()[32..36] == *b"NXSB" { FileSystem::open_apfs(dev, 0, None) } else { FileSystem::open_volume(dev, false) }.unwrap()
+    if dev.snapshot()[32..36] != *b"NXSB" {
+        return FileSystem::open_volume(dev, false).unwrap();
+    }
+    volume_in(&hfsplus::any::Container::open(dev.clone(), &scan(&*dev).unwrap()[0]).unwrap(), 0, false)
 }
 
 fn list(p: &Path) -> Vec<String> {
@@ -140,6 +156,7 @@ fn it_looks_like_any_other_drive() {
 #[test]
 fn apfs_looks_like_any_other_drive() {
     any_other_drive(Test::new_apfs((64 << 20) / SIZE), "APFS");
+    any_other_drive(Test::new_encrypted_apfs((64 << 20) / SIZE), "APFS");
 }
 
 fn any_other_drive(t: Test, format: &str) {
@@ -206,6 +223,7 @@ fn renaming_and_deleting() {
     std::thread::scope(|s| {
         s.spawn(|| rename_and_delete(Test::new(image("growing"), true)));
         s.spawn(|| rename_and_delete(Test::new_apfs(3000)));
+        s.spawn(|| rename_and_delete(Test::new_encrypted_apfs(3000)));
     });
 }
 
@@ -297,7 +315,7 @@ struct Aligned([u8; 65536]);
 /// Every way to change a file, in random order. A copy in memory says what must come out.
 #[test]
 fn random_access_through_all_channels() {
-    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k", "encrypted", "apfs"]
+    let jobs: Vec<_> = ["journaled", "sensitive", "small512", "big8k", "encrypted", "apfs", "encrypted apfs"]
         .into_iter()
         .enumerate()
         .map(|(n, name)| {
@@ -305,6 +323,7 @@ fn random_access_through_all_channels() {
                 let t = match name {
                     "encrypted" => Test::encrypted(&image("journaled")),
                     "apfs" => Test::new_apfs(6000),
+                    "encrypted apfs" => Test::new_encrypted_apfs(6000),
                     _ => Test::new(image(name), true),
                 };
                 let mut rng = Rng(99 + n as u64);
@@ -401,6 +420,11 @@ fn many_programs_at_once_on_apfs() {
     many_programs(Test::new_apfs(16_000));
 }
 
+#[test]
+fn many_programs_at_once_on_encrypted_apfs() {
+    many_programs(Test::new_encrypted_apfs(16_000));
+}
+
 fn many_programs(t: Test) {
     std::thread::scope(|s| {
         for n in 0..8u64 {
@@ -433,6 +457,7 @@ fn large_folders_and_patterns() {
     std::thread::scope(|s| {
         s.spawn(|| large_folders(Test::new(image("growing"), true)));
         s.spawn(|| large_folders(Test::new_apfs(6000)));
+        s.spawn(|| large_folders(Test::new_encrypted_apfs(6000)));
     });
 }
 
@@ -467,6 +492,7 @@ fn large_folders(t: Test) {
 fn a_full_drive_reports_it() {
     fill(Test::new(image("tiny"), true));
     fill(Test::new_apfs(1500));
+    fill(Test::new_encrypted_apfs(1500));
 }
 
 fn fill(t: Test) {
@@ -653,6 +679,7 @@ fn ejecting_while_a_file_is_open() {
     let (_, fs) = mount(data, false);
     assert!(fs.read_only() == Some(ReadOnly::Requested), "marked as properly ejected");
     eject_with_open_file(Test::new_apfs(3000));
+    eject_with_open_file(Test::new_encrypted_apfs(3000));
 }
 
 fn eject_with_open_file(mut t: Test) -> Vec<u8> {
@@ -675,6 +702,7 @@ fn eject_with_open_file(mut t: Test) -> Vec<u8> {
 fn a_drive_that_is_pulled_out_reports_errors() {
     pull_out(Test::new(image("journaled"), true));
     pull_out(Test::new_apfs(16_000));
+    pull_out(Test::new_encrypted_apfs(16_000));
 }
 
 fn pull_out(t: Test) {

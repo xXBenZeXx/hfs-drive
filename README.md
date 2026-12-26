@@ -13,7 +13,7 @@ An open source alternative to MacDrive. Plug a Mac drive into your Windows PC an
 | Mac OS Extended (HFS+) | ✅ | ✅ | ✅ |
 | Mac OS Extended, encrypted | ✅ | ✅ | ✅ |
 | APFS | ✅ | ✅ [experimental](DETAILS.md#writing-to-apfs) | ✅ |
-| APFS, encrypted | ✅ | ❌ | ✅ |
+| APFS, encrypted | ✅ | ✅ [experimental](DETAILS.md#writing-to-apfs) | ✅ |
 | Disk image (`.dmg`, `.sparseimage`), also encrypted | ✅ | ❌ | ✅ |
 | Time Machine backup on a NAS, also encrypted | ✅ | ❌ | ✅ |
 | Old HFS, Fusion Drive, RAID | ❌ | ❌ | ❌ |

@@ -7,11 +7,11 @@ use hfsplus::fs::Basics;
 use hfsplus::partition::scan;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use support::blank::{Disk, Wanted, blank, volume};
+use support::blank::{Disk, PASSWORD, Wanted, blank, volume};
 use support::check::check;
 use support::corestorage::{Partition, Plan};
 use support::crypt::Encryption;
-use support::work::apply;
+use support::work::{apply, volume_in};
 use support::*;
 
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
@@ -244,7 +244,7 @@ fn change_apfs(fs: &FileSystem, model: &mut Tree, rng: &mut Rng, no: usize) {
 }
 
 fn open_apfs(disk: &Arc<Disk>, write: bool) -> FileSystem {
-    let fs = Container::open(disk.clone(), &scan(&**disk).unwrap()[0]).unwrap().open_volume(0, None, write).unwrap();
+    let fs = volume_in(&Container::open(disk.clone(), &scan(&**disk).unwrap()[0]).unwrap(), 0, write);
     assert_eq!(fs.read_only().is_none(), write, "{:?}", fs.warning());
     fs
 }
@@ -253,13 +253,13 @@ fn open_apfs(disk: &Arc<Disk>, write: bool) -> FileSystem {
 /// Nothing has to be repaired for that.
 #[test]
 fn power_loss_on_apfs_at_any_moment() {
-    let jobs: Vec<_> = [(1500, false), (4000, true), (20_000, false), (140_000, false)]
+    let jobs: Vec<_> = [(1500, false, false), (4000, true, false), (20_000, false, false), (140_000, false, false), (2000, true, true), (20_000, false, true)]
         .into_iter()
         .enumerate()
-        .map(|(seed, (count, case_sensitive))| {
+        .map(|(seed, (count, case_sensitive, encrypted))| {
             std::thread::spawn(move || {
                 let mut rng = Rng(support::seed(177 + seed as u64));
-                let disk = blank(count, &[Wanted { case_sensitive, ..volume("Kabel") }]);
+                let disk = blank(count, &[Wanted { case_sensitive, password: encrypted.then_some(PASSWORD), ..volume("Kabel") }]);
                 let mut base = disk.contents();
                 let fs = open_apfs(&disk, true);
                 disk.start_log();

@@ -249,10 +249,21 @@ pub fn sums(fs: &FileSystem) -> String {
     paths.map(|p| format!("{}  .{}\n", sum(fs, &p).unwrap(), p.replace('\\', "/"))).collect()
 }
 
+/// Opens a volume, with one of the usual passwords if it needs one.
+pub fn volume_in(container: &Container, number: usize, write: bool) -> FileSystem {
+    match container.open_volume(number, None, write) {
+        Err(Error::Encrypted) => {
+            let key = check::PASSWORDS.iter().find_map(|p| container.unlock(number, p).ok()).expect("one of the usual passwords");
+            container.open_volume(number, Some(&key), write).unwrap()
+        }
+        fs => fs.unwrap(),
+    }
+}
+
 /// Opens a volume of a container without a partition table for writing.
 pub fn open_apfs(disk: &Arc<Disk>, number: usize) -> FileSystem {
     let part = &scan(&**disk).unwrap()[0];
-    let fs = Container::open(disk.clone(), part).unwrap().open_volume(number, None, true).unwrap();
+    let fs = volume_in(&Container::open(disk.clone(), part).unwrap(), number, true);
     assert_eq!(fs.read_only(), None, "{:?}", fs.warning());
     fs
 }
@@ -297,7 +308,7 @@ pub fn save_in(folder: &Path, name: &str, count: u64, contents: &blank::Contents
     let disk = Disk::new(count, contents.clone());
     let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
     for (n, label) in container.volumes() {
-        let fs = container.open_volume(n, None, false).unwrap();
+        let fs = volume_in(&container, n, false);
         std::fs::write(folder.join(format!("{name}.{n}.txt")), format!("{}\n{}", label.unwrap(), sums(&fs))).unwrap();
     }
     println!("{name}: {count} blocks");

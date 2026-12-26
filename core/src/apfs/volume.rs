@@ -1,10 +1,10 @@
 //! One volume of a container: folders, files and where their contents are.
 
-use super::blocks::{Blocks, kind};
+use super::blocks::{Blocks, Vault, kind};
 use super::container::{Container, Header, date};
 use super::tree::{ObjectMap, Tree};
 use crate::bytes::*;
-use crate::crypt::{Cipher, Key, UNIT};
+use crate::crypt::{Key, UNIT};
 use crate::decmpfs::{self, Compressed, Fork};
 use crate::error::{Error, Result};
 use std::sync::Arc;
@@ -16,6 +16,9 @@ const SYSTEM_NUMBERS: u64 = 0x0800_0000_0000_0000;
 
 // Properties of a volume that change how it has to be read.
 pub(super) const CASE_INSENSITIVE: u64 = 0x1;
+/// It was encrypted or decrypted at some time. Newer Macs also do that with an encrypted volume that was just
+/// created.
+pub(super) const ENCRYPTION_HAS_CHANGED: u64 = 0x4;
 pub(super) const NORMALIZATION_INSENSITIVE: u64 = 0x8;
 const SEALED: u64 = 0x20;
 const KNOWN: u64 = 0x7F;
@@ -185,72 +188,87 @@ impl Inode {
     }
 }
 
-struct Extent {
+/// Property of a part: it is encrypted, and says for which block.
+pub(super) const CLOSED: u8 = 1;
+
+/// A part of some contents, as it is in the tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Part {
     /// Position in the file.
-    at: u64,
-    len: u64,
+    pub at: u64,
+    pub len: u64,
     /// First block on the disk, 0 for a part that was never written.
-    block: u64,
+    pub block: u64,
     /// The block it was encrypted for. It can have been moved since.
-    encrypted_at: u64,
+    pub encrypted_at: u64,
+    pub properties: u8,
+}
+
+impl Part {
+    /// What is left of it behind a position.
+    pub fn rest(&self, at: u64, block_size: u64) -> Part {
+        let skipped = (at - self.at) / block_size;
+        let mut p = Part { at, len: self.len - (at - self.at), ..*self };
+        if self.block != 0 {
+            p.block += skipped;
+            p.encrypted_at = self.encrypted_at.wrapping_add(if self.properties & CLOSED != 0 { skipped } else { 0 });
+        }
+        p
+    }
 }
 
 /// Where the contents of a file or a large attribute are.
 pub struct Stream {
     blocks: Arc<Blocks>,
     pub size: u64,
-    extents: Vec<Extent>,
-    cipher: Option<Arc<Cipher>>,
+    parts: Vec<Part>,
+    vault: Option<Arc<Vault>>,
 }
 
 impl Stream {
-    /// Takes over how the parts around a range look now: position, length and first block of each.
-    pub(super) fn replace(&mut self, parts: &[(u64, u64, u64)], size: u64) {
+    /// Takes over how the parts around a range look now.
+    pub(super) fn replace(&mut self, parts: &[Part], size: u64) {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
-            (self.extents, self.size) = (Vec::new(), size);
+            (self.parts, self.size) = (Vec::new(), size);
             return;
         };
-        let from = self.extents.partition_point(|e| e.at + e.len <= first.0);
-        let to = self.extents.partition_point(|e| e.at < last.0 + last.1);
-        self.extents.splice(from..to, parts.iter().map(|&(at, len, block)| Extent { at, len, block, encrypted_at: block }));
+        let from = self.parts.partition_point(|p| p.at + p.len <= first.at);
+        let to = self.parts.partition_point(|p| p.at < last.at + last.len);
+        self.parts.splice(from..to, parts.iter().copied());
         self.size = size;
     }
 
     /// Forgets everything behind a position between two parts.
     pub(super) fn cut(&mut self, end: u64) {
-        self.extents.truncate(self.extents.partition_point(|e| e.at < end));
+        self.parts.truncate(self.parts.partition_point(|p| p.at < end));
     }
 
     /// Where the contents end, including the unused rest of the last block.
     pub(super) fn end(&self) -> u64 {
-        self.extents.last().map_or(0, |e| e.at + e.len)
+        self.parts.last().map_or(0, |p| p.at + p.len)
     }
 
-    /// The stretch of blocks at a position: the first one, and how many follow in the same part. The
-    /// first one is 0 for a hole.
-    pub(super) fn blocks_at(&self, at: u64) -> Option<(u64, u64)> {
-        let size = u64::from(self.blocks.size());
-        let e = self.extents.get(self.extents.partition_point(|e| e.at + e.len <= at)).filter(|e| e.at <= at)?;
-        let skipped = (at - e.at) / size;
-        Some((if e.block == 0 { 0 } else { e.block + skipped }, e.len / size - skipped))
+    /// The part at a position, from there on.
+    pub(super) fn part_at(&self, at: u64) -> Option<Part> {
+        let p = self.parts.get(self.parts.partition_point(|p| p.at + p.len <= at)).filter(|p| p.at <= at)?;
+        Some(p.rest(at, self.blocks.size().into()))
     }
 
-    #[cfg(debug_assertions)]
-    pub(super) fn parts(&self) -> Vec<(u64, u64, u64)> {
-        self.extents.iter().map(|e| (e.at, e.len, e.block)).collect()
+    pub(super) fn parts(&self) -> &[Part] {
+        &self.parts
     }
 
     /// Reads a range that lies inside the stream.
     pub fn read(&self, mut off: u64, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
-            let i = self.extents.partition_point(|e| e.at + e.len <= off);
-            let e = self.extents.get(i).filter(|e| e.at <= off).ok_or_else(|| damaged("parts of a file are missing"))?;
-            let n = (e.at + e.len - off).min(buf.len() as u64) as usize;
-            let (part, rest) = std::mem::take(&mut buf).split_at_mut(n);
-            if e.block == 0 {
-                part.fill(0);
+            let i = self.parts.partition_point(|p| p.at + p.len <= off);
+            let p = self.parts.get(i).filter(|p| p.at <= off).ok_or_else(|| damaged("parts of a file are missing"))?;
+            let n = (p.at + p.len - off).min(buf.len() as u64) as usize;
+            let (piece, rest) = std::mem::take(&mut buf).split_at_mut(n);
+            if p.block == 0 {
+                piece.fill(0);
             } else {
-                self.read_extent(e, off - e.at, part)?;
+                self.read_part(p, off - p.at, piece)?;
             }
             off += n as u64;
             buf = rest;
@@ -258,21 +276,19 @@ impl Stream {
         Ok(())
     }
 
-    fn read_extent(&self, e: &Extent, at: u64, part: &mut [u8]) -> Result<()> {
-        let (size, unit) = (u64::from(self.blocks.size()), UNIT as u64);
-        let place = e.block * size;
-        let Some(cipher) = &self.cipher else { return Ok(self.blocks.device().read_at(place + at, part)?) };
+    fn read_part(&self, p: &Part, at: u64, buf: &mut [u8]) -> Result<()> {
+        let (place, unit) = (p.block * u64::from(self.blocks.size()), UNIT as u64);
+        let Some(vault) = &self.vault else { return Ok(self.blocks.device().read_at(place + at, buf)?) };
         // Only whole units can be decrypted.
-        let (from, to) = (at / unit * unit, (at + part.len() as u64).next_multiple_of(unit));
-        let first = e.encrypted_at.wrapping_mul(size / unit).wrapping_add(from / unit);
-        if to - from == part.len() as u64 {
-            self.blocks.device().read_at(place + at, part)?;
-            cipher.decrypt(first, part);
+        let (from, to) = (at / unit * unit, (at + buf.len() as u64).next_multiple_of(unit));
+        if to - from == buf.len() as u64 {
+            self.blocks.device().read_at(place + at, buf)?;
+            vault.decrypt(p.encrypted_at, from, buf);
         } else {
             let mut whole = vec![0; (to - from) as usize];
             self.blocks.device().read_at(place + from, &mut whole)?;
-            cipher.decrypt(first, &mut whole);
-            part.copy_from_slice(&whole[(at - from) as usize..][..part.len()]);
+            vault.decrypt(p.encrypted_at, from, &mut whole);
+            buf.copy_from_slice(&whole[(at - from) as usize..][..buf.len()]);
         }
         Ok(())
     }
@@ -328,7 +344,8 @@ pub struct Volume {
     pub(super) changed: bool,
     /// Sealed volumes keep the places of all contents in a separate tree.
     extents: Option<Tree>,
-    cipher: Option<Arc<Cipher>>,
+    /// Only if the volume is encrypted.
+    pub(super) vault: Option<Arc<Vault>>,
     pub root: u64,
 }
 
@@ -348,13 +365,18 @@ impl Volume {
             return Err(Error::Unsupported("unknown kind of encryption".into()));
         }
         let key = key.filter(|k| head.is_encrypted() && k.is_for(&head.uuid()));
-        let cipher = key.map(|k| Arc::new(Cipher::new(k, UNIT)));
-        let map = ObjectMap::open(blocks, le64(&head.0, 128), xid, cipher.clone())?;
-        if head.is_encrypted() && cipher.is_none() {
+        let vault = key.map(|k| Arc::new(Vault::new(k, blocks.size())));
+        let map = ObjectMap::open(blocks, le64(&head.0, 128), xid, vault.clone())?;
+        if head.is_encrypted() && vault.is_none() {
             // Up to here, everything can be checked without a key.
             return Err(Error::Encrypted);
         }
-        Volume::with(blocks, head, map, cipher)
+        Volume::with(blocks, head, map, vault)
+    }
+
+    /// Whether somebody with this key may see what is in the volume.
+    pub(super) fn is_open_for(&self, key: Option<&Key>) -> bool {
+        self.vault.is_none() || key.is_some_and(|k| k.is_for(&self.head.uuid()))
     }
 
     fn check(head: &Header) -> Result<()> {
@@ -366,14 +388,14 @@ impl Volume {
     }
 
     /// `map` has the objects in the versions that belong to the superblock.
-    fn with(blocks: &Arc<Blocks>, head: Header, map: ObjectMap, cipher: Option<Arc<Cipher>>) -> Result<Volume> {
+    fn with(blocks: &Arc<Blocks>, head: Header, map: ObjectMap, vault: Option<Arc<Vault>>) -> Result<Volume> {
         let map = Arc::new(map);
         let extents = match le64(&head.0, 56) & SEALED {
             0 => None,
             _ => Some(Volume::tree(blocks, &map, le64(&head.0, 1032), le32(&head.0, 1040))?),
         };
         let tree = Volume::tree(blocks, &map, le64(&head.0, 136), le32(&head.0, 116))?;
-        let mut v = Volume { blocks: blocks.clone(), head, map, tree, used: None, changed: false, extents, cipher, root: ROOT };
+        let mut v = Volume { blocks: blocks.clone(), head, map, tree, used: None, changed: false, extents, vault, root: ROOT };
         if let Err(Error::NotFound) = v.inode(ROOT) {
             v.root |= SYSTEM_NUMBERS;
             v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
@@ -418,7 +440,7 @@ impl Volume {
     pub fn at(&self, snapshot: &Snapshot) -> Result<Volume> {
         let head = Header::new(self.blocks.at(snapshot.superblock, kind::VOLUME)?)?;
         Volume::check(&head)?;
-        Volume::with(&self.blocks, head, self.map.as_of(snapshot.xid), self.cipher.clone())
+        Volume::with(&self.blocks, head, self.map.as_of(snapshot.xid), self.vault.clone())
     }
 
     pub fn header(&self) -> &Header {
@@ -491,23 +513,31 @@ impl Volume {
         })
     }
 
+    /// Reads where a part of some contents is.
+    pub(super) fn part(&self, at: u64, v: &[u8]) -> Result<Part> {
+        if v.len() < 16 {
+            return Err(damaged("impossible place of contents"));
+        }
+        let bytes = u64::from(self.blocks.size());
+        let (len, block) = (le64(v, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(v, 8));
+        let exists = block == 0 || block.checked_add(len / bytes).is_some_and(|end| end <= self.blocks.count());
+        if at.checked_add(len).is_none() || at % bytes != 0 || len % bytes != 0 || !exists {
+            return Err(damaged("impossible place of contents"));
+        }
+        // Without encryption, this does not matter.
+        let encrypted_at = if v.len() < 24 { block } else { le64(v, 16) };
+        Ok(Part { at, len, block, encrypted_at, properties: v[7] })
+    }
+
     /// Looks up where contents are.
     fn stream(&self, id: u64, size: u64) -> Result<Stream> {
-        let bytes = u64::from(self.blocks.size());
-        let mut extents: Vec<Extent> = Vec::new();
+        let mut parts: Vec<Part> = Vec::new();
         let mut add = |at: u64, v: &[u8]| {
-            if v.len() < 16 {
+            let p = self.part(at, v)?;
+            if at < parts.last().map_or(0, |p| p.at + p.len) {
                 return Err(damaged("impossible place of contents"));
             }
-            let (len, block) = (le64(v, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(v, 8));
-            let before = extents.last().map_or(0, |e| e.at + e.len);
-            let exists = block == 0 || block.checked_add(len / bytes).is_some_and(|end| end <= self.blocks.count());
-            if at < before || at.checked_add(len).is_none() || len % bytes != 0 || !exists {
-                return Err(damaged("impossible place of contents"));
-            }
-            // Without encryption, this does not matter.
-            let encrypted_at = if v.len() < 24 { block } else { le64(v, 16) };
-            extents.push(Extent { at, len, block, encrypted_at });
+            parts.push(p);
             Ok(())
         };
         if size == 0 {
@@ -522,7 +552,7 @@ impl Volume {
                 if k.len() < 16 { Err(damaged("impossible place of contents")) } else { add(le64(k, 8), v) }
             })?;
         }
-        Ok(Stream { blocks: self.blocks.clone(), size, extents, cipher: self.cipher.clone() })
+        Ok(Stream { blocks: self.blocks.clone(), size, parts, vault: self.vault.clone() })
     }
 
     pub fn contents(&self, inode: &Inode) -> Result<Stream> {

@@ -12,19 +12,24 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
-use support::blank::{blank, volume};
+use support::blank::{PASSWORD, Wanted, blank, volume};
+use support::work::volume_in;
 use support::*;
 
 fn open(kind: &str, dev: Arc<dyn BlockDevice>) -> FileSystem {
-    if kind != "apfs" {
+    if !["apfs", "encrypted"].contains(&kind) {
         return FileSystem::open_volume(dev, true).unwrap();
     }
     let part = &scan(&*dev).unwrap()[0];
-    Container::open(dev.clone(), part).unwrap().open_volume(0, None, true).unwrap()
+    volume_in(&Container::open(dev.clone(), part).unwrap(), 0, true)
 }
 
 fn disk(kind: &str) -> Arc<dyn BlockDevice> {
-    if kind == "apfs" { blank(6000, &[volume("Mac")]) } else { MemDevice::new(image(kind)) }
+    match kind {
+        "apfs" => blank(6000, &[volume("Mac")]),
+        "encrypted" => blank(6000, &[Wanted { password: Some(PASSWORD), ..volume("Mac") }]),
+        _ => MemDevice::new(image(kind)),
+    }
 }
 
 /// Writes for a while, and then only a part of the data arrives, and nothing can be read either.
@@ -57,7 +62,7 @@ impl BlockDevice for Hiccup {
 /// must not appear when it gets longer.
 #[test]
 fn what_failed_writes_leave_behind() {
-    for kind in ["apfs", "journaled", "small512"] {
+    for kind in ["apfs", "encrypted", "journaled", "small512"] {
         for fine in 0..12 {
             let dev = Arc::new(Hiccup { dev: disk(kind), fine: AtomicI64::new(i64::MAX) });
             let fs = open(kind, dev.clone());
@@ -92,7 +97,7 @@ fn what_failed_writes_leave_behind() {
 /// A file that was deleted while it was still open has no contents any more.
 #[test]
 fn reading_behind_the_end() {
-    for kind in ["apfs", "journaled"] {
+    for kind in ["apfs", "encrypted", "journaled"] {
         let fs = open(kind, disk(kind));
         fs.put("\\a", &[1; 10_000]);
         let h = fs.at("\\a");

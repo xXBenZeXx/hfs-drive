@@ -168,6 +168,20 @@ struct Known {
     compared: AtomicU64,
     /// Somebody else has used the disk. There is no way back.
     changed: AtomicBool,
+    /// How many read an older state of the disk, and how many write.
+    claims: Mutex<[usize; 2]>,
+}
+
+/// Says that somebody writes, or reads an older state, for as long as it exists. See [`SameDisk::claim`].
+pub struct Claim {
+    known: Arc<Known>,
+    writes: bool,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.known.claims.lock().unwrap_or_else(|e| e.into_inner())[usize::from(self.writes)] -= 1;
+    }
 }
 
 /// The disk below a file system. While the computer sleeps, somebody may use the disk on a Mac, and nothing
@@ -195,13 +209,25 @@ impl SameDisk {
         };
         let all = places.iter().flat_map(|&(at, len)| (at..at + len).step_by(PIECE as usize).map(move |i| (i, at + len)));
         let marks = all.map(|(at, end)| read(at, end)).collect::<io::Result<Vec<Mark>>>().unwrap_or_default();
-        let known = Known { marks: Mutex::new(marks), compared, changed: AtomicBool::new(false) };
+        let known = Known { marks: Mutex::new(marks), compared, changed: AtomicBool::new(false), claims: Mutex::default() };
         SameDisk { inner, known: Arc::new(known), closed: AtomicBool::new(false) }
     }
 
     /// The same disk, opened once more. Each of them knows what the other one has written.
     pub fn again(&self, inner: Arc<dyn BlockDevice>) -> SameDisk {
         SameDisk { inner, known: self.known.clone(), closed: AtomicBool::new(false) }
+    }
+
+    /// As soon as somebody writes, the space of older states is used again. So nobody can write while somebody
+    /// else still reads such a state, and nobody can begin to read one while somebody writes. Then this
+    /// returns nothing.
+    pub fn claim(&self, writes: bool) -> Option<Claim> {
+        let mut claims = self.known.claims.lock().unwrap_or_else(|e| e.into_inner());
+        if claims[usize::from(!writes)] > 0 {
+            return None;
+        }
+        claims[usize::from(writes)] += 1;
+        Some(Claim { known: self.known.clone(), writes })
     }
 
     /// The disk without any of this, for looking at what somebody else has done with it.

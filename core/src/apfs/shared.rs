@@ -9,7 +9,7 @@ use super::space::For;
 use super::volume::Volume;
 use super::writer::Writer;
 use crate::crypt::Key;
-use crate::device::{BlockDevice, SameDisk};
+use crate::device::{BlockDevice, Claim, SameDisk};
 use crate::error::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +58,7 @@ pub struct Shared {
     contents: RwLock<()>,
     /// Contents of files were written since the last checkpoint.
     pub(super) data_written: AtomicBool,
+    _claim: Claim,
 }
 
 impl State {
@@ -277,10 +278,11 @@ impl State {
 }
 
 impl Shared {
-    /// Fails if this program must not write to the container.
-    pub fn open(dev: Arc<SameDisk>) -> Result<Arc<Shared>> {
-        let container = Arc::new(Container::open(dev.clone())?);
+    /// Fails if this program must not write to the container. For `known` see [`Container::open_for`].
+    pub fn open(dev: Arc<SameDisk>, known: Option<(usize, &Key)>) -> Result<Arc<Shared>> {
+        let container = Arc::new(Container::open_for(dev.clone(), known)?);
         let writer = Writer::open(&container)?;
+        let claim = dev.claim(true).ok_or_else(|| Error::corrupt("the latest state of another volume is not complete"))?;
         let state = State {
             writer,
             volumes: BTreeMap::new(),
@@ -298,6 +300,7 @@ impl Shared {
             awake: Condvar::new(),
             contents: RwLock::new(()),
             data_written: AtomicBool::new(false),
+            _claim: claim,
         }))
     }
 
@@ -310,7 +313,7 @@ impl Shared {
         })
     }
 
-    fn lock_even_asleep(&self) -> MutexGuard<'_, State> {
+    pub(super) fn lock_even_asleep(&self) -> MutexGuard<'_, State> {
         Self::usable(self.state.lock())
     }
 
@@ -338,11 +341,11 @@ impl Shared {
     pub(super) fn open_volume(&self, number: usize, key: Option<&Key>) -> Result<(Volume, Option<String>)> {
         let mut s = self.lock_even_asleep();
         if let Some(m) = s.volumes.get(&number).filter(|m| m.vol.is_changed()) {
-            // These changes still wait for a checkpoint.
-            return Ok((m.vol.clone(), None));
+            // These changes still wait for a checkpoint. That is no reason to show them to everybody.
+            return if m.vol.is_open_for(key) { Ok((m.vol.clone(), None)) } else { Err(Error::Encrypted) };
         }
-        let oid = self.container.volume(number)?.0.oid();
-        let head = Header::new(s.writer.map().load(oid)?)?;
+        // Everything else that was known when the container was opened may have moved.
+        let head = Header::new(s.writer.map().load(self.container.volume_oid(number)?)?)?;
         let mut vol = Volume::new(&self.container.blocks, s.writer.xid - 1, head, key)?;
         let refused = match vol.make_writable(&s.writer) {
             Ok(()) => None,
@@ -426,6 +429,12 @@ impl Shared {
 
     pub fn has_failed(&self) -> bool {
         self.lock_even_asleep().broken
+    }
+
+    /// No volume is open, and everything is on the disk. Then it makes no difference to begin again.
+    pub fn is_unused(&self) -> bool {
+        let s = self.lock_even_asleep();
+        s.volumes.is_empty() && !s.broken && !s.writer.is_changed()
     }
 
     /// Something went badly wrong, or the drive is gone. Nothing more is written from here on.

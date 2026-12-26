@@ -7,14 +7,14 @@
 //! On a drive of Time Machine, the volume itself only holds the latest backup. The older ones are
 //! snapshots, and each of them appears here as a folder with its date, like in the Finder.
 
-use super::blocks::lock;
+use super::blocks::{Vault, lock};
 use super::container::Container;
 use super::names::{folded, shown};
 use super::shared::{Shared, State};
 use super::volume::{Child, Inode, Snapshot, Stream, Volume};
 use crate::crypt::Key;
 use crate::decmpfs::Compressed;
-use crate::device::SameDisk;
+use crate::device::{Claim, SameDisk};
 use crate::error::{Error, Result};
 use crate::fs::{BACKSLASH, Entry, Info, MAX_LINK_DEPTH, VolumeInfo, split};
 use crate::names;
@@ -150,6 +150,8 @@ pub struct FileSystem {
     /// Folders by the time and their number.
     folders: Mutex<Recent<Arc<Folder>, (u64, u64)>>,
     warning: Option<String>,
+    /// This is not the latest state of the volume, because that one is not complete.
+    older: Option<Claim>,
 }
 
 /// The backups on a volume, with their dates as names. On other volumes, snapshots are only kept
@@ -191,15 +193,22 @@ impl FileSystem {
     /// Opens the volume with this number, see [`Container::volumes`]. The key is only needed if
     /// it is encrypted.
     pub fn open_volume(dev: Arc<SameDisk>, index: usize, key: Option<&Key>) -> Result<FileSystem> {
-        let container = Arc::new(Container::open(dev.clone())?);
+        let container = Arc::new(Container::open_for(dev.clone(), key.map(|k| (index, k)))?);
         let vol = Volume::open(&container, index, key)?;
-        FileSystem::new(dev, container, vol, index, None, None)
+        let is_older = container.xid() != container.newest;
+        let older = is_older.then(|| dev.claim(false).ok_or_else(|| Error::corrupt("the latest state is not complete")));
+        let older = older.transpose()?;
+        let mut fs = FileSystem::new(dev, container, vol, index, None, None)?;
+        fs.older = older;
+        Ok(fs)
     }
 
     /// The same for a volume that can change. If something about it is too special for that, it can
     /// still be read, see [`refused`](Self::refused).
     pub fn open_shared(shared: &Arc<Shared>, index: usize, key: Option<&Key>) -> Result<FileSystem> {
         let (vol, refused) = shared.open_volume(index, key)?;
+        // There is something left to read, and meanwhile nobody may write to the same places.
+        let _nobody = shared.lock_even_asleep();
         FileSystem::new(shared.dev.clone(), shared.container.clone(), vol, index, Some(shared.clone()), refused)
     }
 
@@ -231,6 +240,7 @@ impl FileSystem {
             free,
             folders: Mutex::new(Recent::new(NAMES)),
             warning,
+            older: None,
         })
     }
 
@@ -260,7 +270,7 @@ impl FileSystem {
 
     /// Whether it would make sense to open the volume for writing.
     pub fn could_change(&self) -> bool {
-        self.first.vol.check_for_changes().is_ok()
+        self.older.is_none() && self.first.vol.check_for_changes().is_ok()
     }
 
     pub fn is_case_sensitive(&self) -> bool {
@@ -269,6 +279,11 @@ impl FileSystem {
 
     pub fn block_size(&self) -> u32 {
         self.container.blocks.size()
+    }
+
+    /// Encrypts and decrypts the contents, if they are encrypted.
+    pub(super) fn vault(&self) -> Option<&Vault> {
+        self.first.vol.vault.as_deref()
     }
 
     /// Date of formatting.
@@ -294,7 +309,7 @@ impl FileSystem {
     /// Whether the disk still is in the same state as when it was opened.
     fn is_unchanged(&self) -> Result<bool> {
         let now = Container::open(self.dev.below().clone())?;
-        Ok(now.id() == self.container.id() && now.xid() == self.container.xid())
+        Ok(now.id() == self.container.id() && now.newest == self.container.newest)
     }
 
     /// Whether the disk still holds this volume. Somebody may have formatted it.
@@ -568,7 +583,8 @@ impl FileSystem {
 
     /// The volume a file belongs to.
     fn moment(&self, f: &File) -> Now<'_> {
-        if f.moment.nth == 0 { self.now() } else { Now { moment: f.moment.clone(), _lock: None } }
+        let now = self.now();
+        if f.moment.nth == 0 { now } else { Now { moment: f.moment.clone(), ..now } }
     }
 
     /// One entry of a folder. Something unreadable must not hide the rest of the folder.

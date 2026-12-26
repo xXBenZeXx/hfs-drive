@@ -4,9 +4,9 @@
 //! fails, everything since the beginning of the change has to be taken back.
 
 use super::blocks::{Block, kind};
-use super::container::Header;
+use super::container::{Header, ONE_KEY, UNENCRYPTED};
 use super::names;
-use super::tree::Tree;
+use super::tree::{GENERATION, Tree};
 use super::volume::*;
 use super::writer::{Writer, check_map};
 use crate::bytes::*;
@@ -53,7 +53,15 @@ const COPIES_KNOWN: usize = 992;
 const USED_BLOCKS: u8 = 2;
 const LINK: u8 = 5;
 const STREAM: u8 = 6;
+const KEY: u8 = 7;
 const LINK_OWNER: u8 = 12;
+
+/// Stands for the key of an encrypted volume. All contents refer to it.
+const VOLUME_KEY: u64 = 4;
+/// Stands for the key of the file a copy was made from.
+const KEY_OF_ORIGINAL: u64 = u64::MAX;
+/// How macOS protects files on an encrypted volume. Folders do not have this.
+const PROTECTED: u32 = 3;
 
 /// Properties of a file that need more care than this program can give: it belongs to macOS itself, to
 /// a folder that counts what is in it, to iCloud, or to a Fusion Drive. Or a Mac is not done with it.
@@ -87,6 +95,12 @@ pub(super) fn now() -> u64 {
 
 fn damaged(what: &str) -> Error {
     Error::Corrupt(what.into())
+}
+
+/// In a damaged tree, a record can be found in one way and not in another. Without noticing that, some loops
+/// would never end.
+fn wrong_order() -> Error {
+    damaged("the parts of a file are in the wrong order")
 }
 
 fn key(id: u64, kind: u8) -> Vec<u8> {
@@ -192,10 +206,15 @@ impl Description {
 
     fn parse(id: u64, v: &[u8]) -> Result<Description> {
         let raw = v.get(..Self::SIZE).ok_or_else(|| damaged("impossible description of a file"))?.to_vec();
-        Ok(Description { id, raw, fields: Fields::parse(&v[Self::SIZE..])? })
+        let d = Description { id, raw, fields: Fields::parse(&v[Self::SIZE..])? };
+        // Otherwise the file would have contents here, but none for somebody who only reads it, or vice versa.
+        if d.fields.get(CONTENTS).is_some_and(|f| f.len() < 40) {
+            return Err(damaged("impossible size of a file"));
+        }
+        Ok(d)
     }
 
-    fn new(id: u64, parent: u64, name: &str, folder: bool, now: u64) -> Description {
+    fn new(id: u64, parent: u64, name: &str, folder: bool, protection: u32, now: u64) -> Description {
         let mut raw = vec![0; Self::SIZE];
         put_le64(&mut raw, 0, parent);
         put_le64(&mut raw, 8, id);
@@ -204,6 +223,7 @@ impl Description {
         }
         put_le64(&mut raw, 48, NO_RESOURCE_FORK);
         put_le32(&mut raw, 56, if folder { 0 } else { 1 });
+        put_le32(&mut raw, 60, if folder { 0 } else { protection });
         put_le32(&mut raw, 72, UNKNOWN_OWNER);
         put_le32(&mut raw, 76, UNKNOWN_OWNER);
         put_le16(&mut raw, 80, if folder { 0o040_755 } else { 0o100_644 });
@@ -278,18 +298,29 @@ impl Description {
 
     /// Size of the contents, and of all blocks that belong to them.
     fn sizes(&self) -> Option<(u64, u64)> {
-        self.fields.get(CONTENTS).filter(|f| f.len() >= 40).map(|f| (le64(f, 0), le64(f, 8)))
+        self.fields.get(CONTENTS).map(|f| (le64(f, 0), le64(f, 8)))
     }
 
     /// `written` more bytes came from a program.
     fn set_sizes(&mut self, size: u64, allocated: u64, written: u64) {
-        let mut f = self.fields.get(CONTENTS).filter(|f| f.len() >= 40).map_or_else(|| vec![0; 40], <[u8]>::to_vec);
+        let mut f = self.fields.get(CONTENTS).map_or_else(|| vec![0; 40], <[u8]>::to_vec);
         let before = le64(&f, 24);
         put_le64(&mut f, 0, size);
         put_le64(&mut f, 8, allocated);
         put_le64(&mut f, 24, before.wrapping_add(written));
         self.fields.set(CONTENTS, BY_SYSTEM, f);
         self.fields.forget_contents();
+    }
+
+    /// Notes that new contents are encrypted with the key of the volume.
+    fn set_volume_key(&mut self) -> Result<()> {
+        let mut f = self.fields.get(CONTENTS).map_or_else(|| vec![0; 40], <[u8]>::to_vec);
+        if self.sizes().is_some() && ![VOLUME_KEY, KEY_OF_ORIGINAL].contains(&le64(&f, 16)) {
+            return Err(Error::Denied("the contents are encrypted in an unknown way"));
+        }
+        put_le64(&mut f, 16, VOLUME_KEY);
+        self.fields.set(CONTENTS, BY_SYSTEM, f);
+        Ok(())
     }
 
     /// Nothing is left of what a Mac could not finish.
@@ -338,27 +369,21 @@ pub(super) struct Piece {
     pub count: u64,
 }
 
-/// A part of some contents, as it is in the tree.
-#[derive(Clone, Copy)]
-struct Part {
-    at: u64,
-    len: u64,
-    block: u64,
-}
-
 impl Volume {
     /// Fails if there is anything this program does not know well enough for changing the volume.
     pub(super) fn check_for_changes(&self) -> Result<()> {
         let h = &self.head.0;
         let unsupported = |what: &str| Err(Error::Unsupported(what.into()));
         let features = le64(h, FEATURES);
-        if self.head.is_encrypted() || le64(h, FLAGS) != 1 || self.head.is_half_encrypted() {
-            return unsupported("the volume is encrypted");
+        let flags = if self.vault.is_some() { ONE_KEY } else { UNENCRYPTED };
+        if le64(h, FLAGS) != flags || self.head.is_half_encrypted() {
+            return unsupported("the volume is encrypted in an unknown way");
         }
         if le16(h, ROLE) != 0 || le64(h, 1008) != 0 || le64(h, 1016) != 0 {
             return unsupported("the volume belongs to a Mac or to Time Machine");
         }
-        if le64(h, RO_FEATURES) != 0 || features & !(CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE) != 0 || features == 0 {
+        let (names, known) = (CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE, ENCRYPTION_HAS_CHANGED);
+        if le64(h, RO_FEATURES) != 0 || features & !(names | known) != 0 || features & names == 0 {
             return unsupported("the volume has unknown features");
         }
         // Going back to a snapshot, restoring a volume, and hashes over everything.
@@ -375,7 +400,11 @@ impl Volume {
         if self.root != ROOT {
             return unsupported("the volume belongs to a Mac or to Time Machine");
         }
-        check_map(&self.blocks.at(le64(h, MAP), kind::OBJECT_MAP)?)
+        // A Mac adds this together with the first file.
+        if self.vault.is_some() && self.value(&key(VOLUME_KEY, KEY))?.is_none() {
+            return unsupported("nothing was ever written to the encrypted volume");
+        }
+        check_map(&self.blocks.at(le64(h, MAP), kind::OBJECT_MAP)?, GENERATION)
     }
 
     /// Prepares a volume for changes.
@@ -564,7 +593,7 @@ impl Volume {
         let mut value = [id.to_le_bytes(), now.to_le_bytes()].concat();
         value.extend((if folder { 4u16 } else { 8 }).to_le_bytes());
         self.put(w, &key, &value)?;
-        let d = Description::new(id, parent, name, folder, now);
+        let d = Description::new(id, parent, name, folder, if self.vault.is_some() { PROTECTED } else { 0 }, now);
         self.save_description(w, &d)?;
         self.count(d.mode(), 1);
         Ok(id)
@@ -770,30 +799,51 @@ impl Volume {
         let wanted = key_at(stream, EXTENT, end);
         let r = self.tree.last(|k| compare(k, &wanted).is_lt())?;
         let Some(r) = r.filter(|r| owner(r.key()) == (stream, EXTENT)) else { return Ok(None) };
-        if r.key().len() < 16 || r.value().len() < 16 {
+        let (k, v) = (r.key(), r.value());
+        if k.len() < 16 || v.len() < 24 {
             return Err(damaged("impossible place of contents"));
         }
-        let (len, flags) = (le64(r.value(), 0) & 0x00FF_FFFF_FFFF_FFFF, r.value()[7]);
-        let key = r.value().get(16..24).map_or(0, |k| le64(k, 0));
-        if flags != 0 || key != 0 || len == 0 || len % self.block_size() != 0 {
+        let p = self.part(le64(k, 8), v)?;
+        let usual = if self.vault.is_some() { CLOSED } else { 0 };
+        let is_known = match p.block {
+            // Nothing is encrypted in a hole.
+            0 => p.properties & !usual == 0 && p.encrypted_at == 0,
+            _ => p.properties == usual && (usual != 0 || p.encrypted_at == 0),
+        };
+        if !is_known || p.len == 0 {
             return Err(Error::Denied("the contents are stored in an unknown way"));
         }
-        Ok(Some(Part { at: le64(r.key(), 8), len, block: le64(r.value(), 8) }))
+        Ok(Some(p))
     }
 
     fn put_part(&mut self, w: &mut Writer, stream: u64, p: Part) -> Result<()> {
-        let value = [p.len, p.block, 0].map(u64::to_le_bytes).concat();
+        let value = [p.len | u64::from(p.properties) << 56, p.block, p.encrypted_at].map(u64::to_le_bytes).concat();
         self.put(w, &key_at(stream, EXTENT, p.at), &value)
+    }
+
+    /// Says in another way where contents are.
+    #[cfg(test)]
+    fn clear_part_for_test(&mut self, w: &mut Writer, stream: u64, parts: &[Part]) -> Result<()> {
+        self.remove_record(w, &key_at(stream, EXTENT, 0))?;
+        parts.iter().try_for_each(|&p| self.put_part(w, stream, p))
+    }
+
+    /// New contents. If they are encrypted, then always for the blocks they are in.
+    fn new_part(&self, at: u64, len: u64, block: u64) -> Part {
+        let (encrypted_at, properties) = if self.vault.is_some() { (block, CLOSED) } else { (0, 0) };
+        Part { at, len, block, encrypted_at, properties }
     }
 
     /// Removes what is stored for a range of a file. Returns how many bytes of it were a hole.
     fn clear(&mut self, w: &mut Writer, stream: u64, from: u64, end: u64) -> Result<u64> {
-        let mut holes = 0;
+        let (mut holes, mut before) = (0, u64::MAX);
         while let Some(p) = self.part_before(stream, end)?.filter(|p| p.at + p.len > from) {
+            if p.at >= before {
+                return Err(wrong_order());
+            }
+            before = p.at;
             let (first, last) = (p.at.max(from), (p.at + p.len).min(end));
-            let block = |at: u64| if p.block == 0 { 0 } else { p.block + (at - p.at) / self.block_size() };
-            let behind = Part { at: last, len: p.at + p.len - last, block: block(last) };
-            let gone = (block(first), (last - first) / self.block_size());
+            let (gone, behind) = (p.rest(first, self.block_size()), p.rest(last, self.block_size()));
             if p.at < first {
                 self.put_part(w, stream, Part { len: first - p.at, ..p })?;
             } else {
@@ -802,10 +852,10 @@ impl Volume {
             if behind.len > 0 {
                 self.put_part(w, stream, behind)?;
             }
-            if gone.0 == 0 {
+            if gone.block == 0 {
                 holes += last - first;
             } else {
-                self.change_users(w, gone.0, gone.1, -1)?;
+                self.change_users(w, gone.block, (last - first) / self.block_size(), -1)?;
             }
         }
         Ok(holes)
@@ -818,8 +868,9 @@ impl Volume {
         w.take(p.block, p.block + p.count)?;
         self.add_to_head(TAKEN, p.count as i64);
         // Together with the part in front of it, it can be a single one.
+        let new = self.new_part(p.at, len, p.block);
         let before = self.part_before(stream, p.at)?.filter(|b| b.at + b.len == p.at && b.block != 0);
-        if let Some(b) = before.filter(|b| b.block + b.len / self.block_size() == p.block) {
+        if let Some(b) = before.filter(|b| Part { len, ..b.rest(p.at, self.block_size()) } == new) {
             let (first, n, owner, users) = self.stretch(p.block - 1)?;
             if first + n == p.block && owner == stream && users == 1 {
                 self.set_owner(w, first, n + p.count, owner, 1)?;
@@ -828,7 +879,7 @@ impl Volume {
             }
         }
         self.set_owner(w, p.block, p.count, stream, 1)?;
-        self.put_part(w, stream, Part { at: p.at, len, block: p.block })?;
+        self.put_part(w, stream, new)?;
         Ok(holes)
     }
 
@@ -847,6 +898,9 @@ impl Volume {
         let (old, mut allocated) = d.sizes().unwrap_or((0, 0));
         if self.value(&key(d.stream(), STREAM))?.is_none() {
             self.put(w, &key(d.stream(), STREAM), &1u32.to_le_bytes())?;
+        }
+        if self.vault.is_some() {
+            d.set_volume_key()?;
         }
         let mut holes = 0;
         for &p in pieces {
@@ -890,11 +944,16 @@ impl Volume {
 
     /// Removes at most a certain number of parts from the end. Returns where the contents end now.
     fn shorten_stream(&mut self, w: &mut Writer, stream: u64, size: u64, most: usize, holes: &mut dyn FnMut(u64)) -> Result<u64> {
+        let mut last = self.part_before(stream, u64::MAX)?;
         for _ in 0..most {
-            let Some(p) = self.part_before(stream, u64::MAX)?.filter(|p| p.at + p.len > size) else { return Ok(size) };
+            let Some(p) = last.filter(|p| p.at + p.len > size) else { return Ok(size) };
             holes(self.clear(w, stream, p.at.max(size), p.at + p.len)?);
+            last = self.part_before(stream, u64::MAX)?;
+            if last.is_some_and(|l| l.at + l.len >= p.at + p.len) {
+                return Err(wrong_order());
+            }
         }
-        Ok(self.part_before(stream, u64::MAX)?.map_or(size, |p| (p.at + p.len).max(size)))
+        Ok(last.map_or(size, |p| (p.at + p.len).max(size)))
     }
 
     /// How many parts the contents of a file have, up to a certain number.
@@ -906,12 +965,12 @@ impl Volume {
         Ok(n)
     }
 
-    /// The parts that touch a range, with their position, length and first block.
-    pub(super) fn parts_at(&self, inode: &Inode, from: u64, end: u64) -> Result<Vec<(u64, u64, u64)>> {
+    /// The parts that touch a range.
+    pub(super) fn parts_at(&self, inode: &Inode, from: u64, end: u64) -> Result<Vec<Part>> {
         let mut out = Vec::new();
         let mut before = end.saturating_add(1);
         while let Some(p) = self.part_before(inode.stream, before)?.filter(|p| p.at + p.len >= from) {
-            out.push((p.at, p.len, p.block));
+            out.push(p);
             before = p.at;
         }
         out.reverse();
@@ -952,6 +1011,9 @@ impl Volume {
         self.put(w, &key(new, STREAM), &1u32.to_le_bytes())?;
         put_le64(&mut d.raw, 8, new);
         d.set_flags(WAS_CLONED, 0);
+        if self.vault.is_some() {
+            d.set_volume_key()?;
+        }
         self.save_description(w, &d)
     }
 

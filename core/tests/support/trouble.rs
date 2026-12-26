@@ -193,9 +193,8 @@ fn work(seed: u64, (blocks, start): &(u64, Contents), trouble: Trouble, open: Op
 
 /// Runs that differ in what goes wrong. The first disk has enough space, the second one gets full.
 pub fn many(disks: &[(u64, Contents); 2], open: Open, in_order: InOrder) {
-    // More of them can be asked for, or a single one that has failed.
-    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
-    let (first, seeds) = number("HFS_SEED").map_or((0, number("HFS_SEEDS").unwrap_or(6)), |n| (n, 1));
+    let runs = runs(6);
+    let (first, seeds) = (runs.start, runs.end - runs.start);
     let kinds = [
         Trouble { reads: true, sleep: true, ..Trouble::default() },
         Trouble { reads: true, writes: true, sleep: true, ..Trouble::default() },

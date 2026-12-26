@@ -1,7 +1,8 @@
 //! Changing files and folders by their paths, the way Windows does it.
 //!
 //! New contents always go to blocks that nobody else needs. First they are written there, without
-//! holding up anybody who only looks around on the volume. Then the file gets to know about them.
+//! holding up anybody who only looks around on the volume. Then the file gets to know about them. On an
+//! encrypted volume, this is where they are encrypted.
 
 use super::blocks::lock;
 use super::files::{Body, Contents, File, FileSystem, Handle, Located, Moment};
@@ -9,6 +10,7 @@ use super::modify::{Description, Piece};
 use super::names::{folded, for_new_item, for_renamed_item, shown};
 use super::shared::{Purpose, Shared, State};
 use super::volume::{Child, Inode, ROOT, USER_IMMUTABLE};
+use crate::crypt::UNIT;
 use crate::error::{Error, Result};
 use crate::format::windows_now;
 use crate::fs::{BACKSLASH, Basics, Info, split};
@@ -18,6 +20,22 @@ use std::sync::{Arc, MutexGuard, OnceLock};
 const ADVANCE: u64 = 16 * 1024 * 1024;
 /// How much is copied at once.
 const PIECE: u64 = 1024 * 1024;
+/// So many parts of a file can be looked up again at any time.
+const FEW: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// The volume of this test is damaged on purpose.
+    pub(super) static DAMAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether something can be wrong that otherwise would be a mistake in this program.
+fn is_damaged() -> bool {
+    #[cfg(test)]
+    return DAMAGED.get();
+    #[cfg(not(test))]
+    false
+}
 
 /// Nanoseconds since 1970, from a date as Windows counts it. APFS cannot store later ones than the
 /// year 2262.
@@ -143,7 +161,7 @@ impl FileSystem {
                         None => pieces.push(Piece { at: at + done * self.bytes(), block: start, count: end - start }),
                     }
                     let part = (done * self.bytes()) as usize..((done + end - start) * self.bytes()) as usize;
-                    self.write_bytes(start * self.bytes(), &buf[part])?;
+                    self.write_bytes(start, 0, &buf[part])?;
                     done += end - start;
                 }
                 at += n;
@@ -180,15 +198,17 @@ impl FileSystem {
         let mut out: Vec<Target> = Vec::new();
         let mut at = first;
         while at < last {
-            let known = stream.blocks_at(at * size);
-            let count = known.map_or(last - at, |(_, n)| n.min(last - at));
-            if let Some((block, _)) = known.filter(|&(block, _)| block != 0 && s.is_fresh(block, block + count)) {
-                out.push(Target { at: at * size, block, count, is_new: false });
+            let known = stream.part_at(at * size);
+            let count = known.map_or(last - at, |p| (p.len / size).min(last - at));
+            if let Some(p) = known.filter(|p| p.block != 0 && s.is_fresh(p.block, p.block + count)) {
+                // They are from this program, so they are encrypted for the place where they are.
+                debug_assert!(self.vault().is_none() || p.encrypted_at == p.block);
+                out.push(Target { at: at * size, block: p.block, count, is_new: false });
                 at += count;
                 continue;
             }
             // Best is the place behind what comes before.
-            let before = || at.checked_sub(1).and_then(|p| stream.blocks_at(p * size)).filter(|p| p.0 != 0).map(|p| p.0 + 1);
+            let before = || at.checked_sub(1).and_then(|n| stream.part_at(n * size)).filter(|p| p.block != 0).map(|p| p.block + 1);
             let goal = out.last().map(|t| t.block + t.count).or_else(before);
             let growing = at * size >= stream.end();
             let rest = b.size.div_ceil(size).saturating_sub(last);
@@ -261,35 +281,39 @@ impl FileSystem {
         let Some(Contents::Plain(stream)) = b.contents.get() else { return Err(Error::ReadOnly) };
         let (size, end) = (self.bytes(), off + data.len() as u64);
         for t in targets {
-            let until = t.at + t.count * size;
-            let (from, to) = (off.max(t.at), end.min(until));
+            let (from, to) = (off.max(t.at), end.min(t.at + t.count * size));
             let part = &data[(from - off) as usize..(to - off) as usize];
-            if !t.is_new && from > t.at {
-                // The blocks already hold the rest.
-                let skipped = from - t.at;
-                self.write_bytes(t.block * size + skipped, part)?;
-            } else if from == t.at && (to == until || !t.is_new) {
-                self.write_bytes(t.block * size, part)?;
-            } else {
-                // New blocks also need what was there before and is not written now.
-                let mut whole = vec![0; (until - t.at) as usize];
-                let before = from.min(b.valid);
-                if before > t.at {
-                    stream.read(t.at, &mut whole[..(before - t.at) as usize])?;
-                }
-                let behind = until.min(b.valid);
-                if behind > to {
-                    stream.read(to, &mut whole[(to - t.at) as usize..(behind - t.at) as usize])?;
-                }
-                whole[(from - t.at) as usize..(to - t.at) as usize].copy_from_slice(part);
-                self.write_bytes(t.block * size, &whole)?;
+            // New blocks also need what was there before and is not written now. The others already hold it, but
+            // only whole units can be encrypted.
+            let unit = if t.is_new { size } else if self.vault().is_some() { UNIT as u64 } else { 1 };
+            let (first, last) = (from / unit * unit, to.next_multiple_of(unit));
+            if (first, last) == (from, to) {
+                self.write_bytes(t.block, first - t.at, part)?;
+                continue;
             }
+            let mut whole = vec![0; (last - first) as usize];
+            let before = from.min(b.valid);
+            if before > first {
+                stream.read(first, &mut whole[..(before - first) as usize])?;
+            }
+            let behind = last.min(b.valid);
+            if behind > to {
+                stream.read(to, &mut whole[(to - first) as usize..(behind - first) as usize])?;
+            }
+            whole[(from - first) as usize..(to - first) as usize].copy_from_slice(part);
+            self.write_bytes(t.block, first - t.at, &whole)?;
         }
         Ok(())
     }
 
-    fn write_bytes(&self, place: u64, data: &[u8]) -> Result<()> {
-        self.shared.as_ref().ok_or(Error::ReadOnly)?.write_contents(place, data)
+    /// Writes contents to blocks that were reserved for them, `at` bytes behind the start of the first one.
+    fn write_bytes(&self, block: u64, at: u64, data: &[u8]) -> Result<()> {
+        let shared = self.shared.as_ref().ok_or(Error::ReadOnly)?;
+        let place = block * self.bytes() + at;
+        let Some(vault) = self.vault() else { return shared.write_contents(place, data) };
+        let mut closed = data.to_vec();
+        vault.encrypt(block, at, &mut closed);
+        shared.write_contents(place, &closed)
     }
 
     /// Takes over where the contents are after a change.
@@ -298,10 +322,14 @@ impl FileSystem {
         let size = self.bytes();
         let parts = vol.parts_at(&b.inode, from / size * size, end.next_multiple_of(size))?;
         let inode = b.inode.clone();
-        if let Some(Contents::Plain(stream)) = b.contents.get_mut() {
-            stream.replace(&parts, inode.size);
-            #[cfg(debug_assertions)]
-            assert_eq!(stream.parts(), vol.contents(&inode)?.parts());
+        let Some(Contents::Plain(stream)) = b.contents.get_mut() else { return Ok(()) };
+        stream.replace(&parts, inode.size);
+        // If the tree is damaged, this can be wrong, and then a write would go to blocks that belong to somebody
+        // else by now. For most files it costs nothing to make sure.
+        let is_checked = cfg!(debug_assertions) || stream.parts().len() <= FEW;
+        if is_checked && stream.parts() != vol.contents(&inode)?.parts() {
+            debug_assert!(is_damaged(), "the parts of file {} are not {:?}", inode.id, stream.parts());
+            return Err(Error::corrupt("nobody knows where the contents of a file are"));
         }
         Ok(())
     }

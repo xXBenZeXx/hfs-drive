@@ -1,16 +1,21 @@
 //! Tests with things only a Mac creates: hard links, copies that share their contents, compressed
 //! files, files with holes, links and large attributes. They are put together by hand here.
+//!
+//! Most of them run a second time with an encrypted volume, see the end.
 
+use super::super::tree::{FIXED as FIXED_SIZES, Node, ROOT as ROOT_NODE};
 use super::*;
 use crate::any;
 use crate::apfs::container::Container;
 use crate::apfs::files::FileSystem;
 use crate::apfs::shared::{Purpose, Shared};
 use crate::crafted::support::blank::*;
-use crate::crafted::support::check::{Report, check};
+use crate::crafted::support::check::{Report, check, check_from_mac};
+use crate::crypt::Key;
 use crate::crafted::support::*;
 use crate::device::BlockDevice;
 use crate::fs::Basics;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering as Atomic;
 
@@ -20,12 +25,19 @@ fn for_mac() -> Option<std::ffi::OsString> {
 }
 
 fn share(disk: &Arc<Disk>) -> Arc<Shared> {
-    Shared::open(Container::watch(disk.clone()).unwrap()).unwrap()
+    Shared::open(Container::watch(disk.clone()).unwrap(), None).unwrap()
+}
+
+fn key_of(shared: &Shared, number: usize) -> Option<Key> {
+    let is_encrypted = shared.container.volume(number).unwrap().is_encrypted();
+    is_encrypted.then(|| shared.container.unlock(number, PASSWORD).unwrap())
 }
 
 /// One of the volumes, the way everybody else gets it.
 fn volume_of(shared: &Arc<Shared>, number: usize) -> any::FileSystem {
-    any::FileSystem::Apfs(FileSystem::open_shared(shared, number, None).unwrap(), None)
+    let fs = FileSystem::open_shared(shared, number, key_of(shared, number).as_ref()).unwrap();
+    assert_eq!(fs.refused(), None);
+    any::FileSystem::Apfs(fs, None)
 }
 
 struct Crafted {
@@ -34,6 +46,8 @@ struct Crafted {
     fs: any::FileSystem,
     /// Every state that was checked, for another program that knows the format.
     states: Mutex<Vec<(String, u64, Contents)>>,
+    /// Something is as only a Mac does it.
+    like_a_mac: bool,
 }
 
 impl Crafted {
@@ -48,7 +62,7 @@ impl Crafted {
 
     fn open(disk: Arc<Disk>, states: Mutex<Vec<(String, u64, Contents)>>) -> Crafted {
         let shared = share(&disk);
-        Crafted { fs: volume_of(&shared, 0), disk, shared, states }
+        Crafted { fs: volume_of(&shared, 0), disk, shared, states, like_a_mac: false }
     }
 
     fn change<T>(&self, f: impl FnMut(&mut Volume, &mut Writer) -> Result<T>) -> T {
@@ -62,6 +76,7 @@ impl Crafted {
         let mut states = self.states.lock().unwrap();
         let no = states.len();
         states.push((format!("state-{no}"), self.disk.count(), self.disk.contents()));
+        let check = if self.like_a_mac { check_from_mac } else { check };
         check(self.disk.count(), &self.disk.contents()).unwrap_or_else(|e| panic!("state {no}: {e}"))
     }
 
@@ -69,7 +84,9 @@ impl Crafted {
     #[track_caller]
     fn judge(self, skip: usize) {
         let states = self.states.lock().unwrap();
-        if let Some(folder) = for_mac() {
+        if for_mac().is_some() && ENCRYPTED.get() != only_encrypted() {
+            // It has its turn with the others of its kind.
+        } else if let Some(folder) = for_mac() {
             let test = std::thread::current().name().unwrap().rsplit("::").next().unwrap().replace('_', "-");
             for (i, (_, count, contents)) in states.iter().enumerate().filter(|(i, _)| i % 4 == 3 || i + 1 == states.len() || *i == 0) {
                 work::save_for_mac(folder.as_ref(), &format!("special-{test}-{i}"), *count, contents);
@@ -82,18 +99,28 @@ impl Crafted {
     /// The names of folders are not known yet if something was changed behind their back.
     fn again(self) -> Crafted {
         self.check();
-        Crafted::open(self.disk, self.states)
+        Crafted { like_a_mac: self.like_a_mac, ..Crafted::open(self.disk, self.states) }
     }
 
     fn id(&self, path: &str) -> u64 {
         self.fs.lookup(&w(path)).unwrap().id
     }
 
+    /// Brings contents to the disk the way they have to be there.
+    fn store(&self, v: &Volume, block: u64, data: &[u8]) -> Result<()> {
+        let mut data = data.to_vec();
+        data.resize(data.len().next_multiple_of(SIZE), 0);
+        if let Some(vault) = &v.vault {
+            vault.encrypt(block, 0, &mut data);
+        }
+        Ok(self.disk.write_at(block * SIZE as u64, &data)?)
+    }
+
     /// Writes contents that belong to an attribute or a file.
     fn fill(&self, v: &mut Volume, w: &mut Writer, stream: u64, at: u64, data: &[u8]) -> Result<()> {
         let (start, end) = w.space.reserve(None, data.len().div_ceil(SIZE) as u64, crate::apfs::space::For::Contents)?;
         assert!((end - start) as usize * SIZE >= data.len());
-        self.disk.write_at(start * SIZE as u64, data)?;
+        self.store(v, start, data)?;
         v.put_piece(w, stream, Piece { at, block: start, count: end - start }).map(|_| ())
     }
 
@@ -105,7 +132,8 @@ impl Crafted {
                 let stream = v.new_id();
                 self.fill(v, w, stream, 0, data)?;
                 let blocks = data.len().next_multiple_of(SIZE) as u64;
-                [stream, data.len() as u64, blocks, 0, data.len() as u64, 0].map(u64::to_le_bytes).concat()
+                let key = if v.vault.is_some() { VOLUME_KEY } else { 0 };
+                [stream, data.len() as u64, blocks, key, data.len() as u64, 0].map(u64::to_le_bytes).concat()
             } else {
                 data.to_vec()
             };
@@ -159,6 +187,9 @@ impl Crafted {
             put_le64(&mut c.raw, 8, stream);
             c.set_flags(0, 0x400 | WAS_CLONED);
             c.set_sizes(size, blocks, 0);
+            if v.vault.is_some() {
+                put_le64(&mut c.fields.0.iter_mut().find(|f| f.0 == CONTENTS).unwrap().2, 16, KEY_OF_ORIGINAL);
+            }
             v.save_description(w, &c)?;
             let key = key(stream, STREAM);
             let users = le32(&v.value(&key)?.unwrap(), 0) + 1;
@@ -339,7 +370,7 @@ fn files_with_holes() {
         c.fs.put(name, &[1; SIZE]);
         let id = c.id(name);
         c.change(|v, w| {
-            v.put_part(w, id, Part { at: size, len: 20 * size, block: 0 })?;
+            v.put_part(w, id, Part { at: size, len: 20 * size, ..Part::default() })?;
             c.fill(v, w, id, 21 * size, &[2; SIZE])?;
             let mut d = v.describe(id)?;
             d.set_sizes(22 * size, 22 * size, 0);
@@ -514,7 +545,7 @@ fn files_all_over_a_large_disk() {
                 c.change(|v, w| {
                     let goal = i as u64 * CHUNK + 7000 + round * 50;
                     let (block, end) = w.space.reserve(Some(goal), 3, crate::apfs::space::For::Contents)?;
-                    c.disk.write_at(block * SIZE as u64, &vec![i as u8; 3 * SIZE])?;
+                    c.store(v, block, &vec![i as u8; 3 * SIZE])?;
                     let at = round * 3 * SIZE as u64;
                     assert_eq!((block, end), (goal, goal + 3));
                     v.put_contents(w, id, &[Piece { at, block, count: 3 }], at + 3 * SIZE as u64, 0).map(|_| ())
@@ -555,7 +586,7 @@ fn in_many_parts(c: &Crafted, names: [&str; 2], letter: u8) -> usize {
         let at = (i / 2 * SIZE) as u64;
         c.change(|v, w| {
             let (block, end) = w.space.reserve(None, 1, crate::apfs::space::For::Contents)?;
-            c.disk.write_at(block * SIZE as u64, &[letter; SIZE])?;
+            c.store(v, block, &[letter; SIZE])?;
             v.put_contents(w, ids[i % 2], &[Piece { at, block, count: end - block }], at + SIZE as u64, 0).map(|_| ())
         });
     }
@@ -857,7 +888,7 @@ fn remains_of_a_snapshot() {
         c.shared.flush().unwrap();
         let before = c.disk.contents();
         let shared = share(&c.disk);
-        let refused = shared.open_volume(0, None).unwrap().1;
+        let refused = shared.open_volume(0, key_of(&shared, 0).as_ref()).unwrap().1;
         assert_eq!(refused.is_some(), had_snapshots, "{refused:?}");
         if !had_snapshots {
             let fs = volume_of(&shared, 0);
@@ -950,8 +981,11 @@ fn a_mac_was_interrupted() {
     let id = c.id("\\Loch");
     c.change(|v, w| {
         v.put(w, &key(id, STREAM), &1u32.to_le_bytes())?;
-        v.put_part(w, id, Part { at: 0, len: 16 * size, block: 0 })?;
+        v.put_part(w, id, Part { at: 0, len: 16 * size, ..Part::default() })?;
         let mut d = v.describe(id)?;
+        if v.vault.is_some() {
+            d.set_volume_key()?;
+        }
         d.set_sizes(16 * size, 16 * size, 0);
         d.set_flags(0, SPARSE);
         d.fields.set(SPARSE_BYTES, BY_SYSTEM | TO_CHILDREN, (16 * size).to_le_bytes().to_vec());
@@ -1036,7 +1070,7 @@ fn with_everything(blocks: u64) -> Contents {
         c.fs.put(name, &[1; SIZE]);
         let id = c.id(name);
         c.change(|v, w| {
-            v.put_part(w, id, Part { at: size, len: 20 * size, block: 0 })?;
+            v.put_part(w, id, Part { at: size, len: 20 * size, ..Part::default() })?;
             c.fill(v, w, id, 21 * size, &[2; SIZE])?;
             let mut d = v.describe(id)?;
             d.set_sizes(22 * size, 22 * size, 0);
@@ -1075,4 +1109,650 @@ fn random_work_in_trouble() {
     let in_order = |what: &str, disk: &Disk| _ = check(disk.count(), &disk.contents()).unwrap_or_else(|e| panic!("{what}: {e}"));
     let sizes = [4000, 2500].map(|blocks| (blocks, with_everything(blocks)));
     trouble::many(&sizes, &open, &in_order);
+}
+
+/// macOS can move contents without encrypting them again, for example when it makes an APFS volume out of an
+/// encrypted one with HFS+. They still have to be decrypted for the place where they were before.
+#[test]
+fn contents_that_were_encrypted_somewhere_else() {
+    ENCRYPTED.set(true);
+    let size = SIZE as u64;
+    let c = Crafted { like_a_mac: true, ..Crafted::with(20_000) };
+    let data = Rng(21).bytes(40 * SIZE);
+    for name in ["\\a", "\\b", "\\c", "\\d", "\\letzte"] {
+        c.fs.put(name, b"");
+        let id = c.id(name);
+        c.change(|v, w| {
+            // Two parts that are next to each other, but were not when they were encrypted.
+            let count = if name == "\\letzte" { 42 } else { 40 };
+            let (start, end) = w.space.reserve(None, count, crate::apfs::space::For::Contents)?;
+            assert_eq!(end - start, count);
+            let mut parts = Vec::new();
+            for (from, count, before) in [(0, 25, 70_000), (25, 15, 90_000)] {
+                let mut part = data[from * SIZE..(from + count) * SIZE].to_vec();
+                v.vault.as_ref().unwrap().encrypt(before, 0, &mut part);
+                c.disk.write_at((start + from as u64) * size, &part)?;
+                parts.push(Part { at: from as u64 * size, len: count as u64 * size, block: start + from as u64, encrypted_at: before, properties: CLOSED });
+            }
+            v.put_contents(w, id, &[Piece { at: 0, block: start, count: 40 }], 40 * size, 0)?;
+            v.clear_part_for_test(w, id, &parts)?;
+            if count > 40 {
+                // New contents directly behind them must not become one with them.
+                c.store(v, start + 40, &[7; 2 * SIZE])?;
+                v.put_contents(w, id, &[Piece { at: 40 * size, block: start + 40, count: 2 }], 42 * size, 0)?;
+                let parts = v.parts_at(&v.inode(id)?, 0, 42 * size)?;
+                assert_eq!(parts.iter().map(|p| (p.len / size, p.encrypted_at)).collect::<Vec<_>>(), [(25, 70_000), (15, 90_000), (2, start + 40)]);
+            }
+            Ok(())
+        });
+    }
+    c.copy("\\d", "Kopie");
+    let c = c.again();
+    assert!(["\\a", "\\b", "\\c", "\\d", "\\Kopie"].iter().all(|n| c.fs.get(n) == data));
+    let mut a = data.clone();
+    for (off, len) in [(3 * SIZE + 100, 50), (24 * SIZE + 10, 2 * SIZE), (39 * SIZE, 3 * SIZE), (0, 1)] {
+        let new = Rng(off as u64 + 5).bytes(len);
+        c.write_at("\\a", off as u64, &new);
+        a.resize(a.len().max(off + len), 0);
+        a[off..off + len].copy_from_slice(&new);
+        assert!(c.fs.get("\\a") == a);
+        c.check();
+        assert!(c.fs.get("\\a") == a);
+    }
+    c.set_size("\\b", 30 * size + 77);
+    c.check();
+    c.set_size("\\b", 31 * size);
+    c.check();
+    assert!(c.fs.get("\\b") == [&data[..30 * SIZE + 77], &vec![0; SIZE - 77]].concat());
+    assert!(c.fs.get("\\letzte") == [&data[..], &[7; 2 * SIZE]].concat());
+    c.write_at("\\c", 40 * size, &[8; 3 * SIZE]);
+    c.write_at("\\Kopie", 10 * size, &[9; 2 * SIZE]);
+    c.check();
+    let c = c.again();
+    assert!(c.fs.get("\\a") == a && c.fs.get("\\d") == data);
+    assert!(c.fs.get("\\c") == [&data[..], &[8; 3 * SIZE]].concat());
+    assert!(c.fs.get("\\Kopie") == [&data[..10 * SIZE], &[9; 2 * SIZE], &data[12 * SIZE..]].concat());
+    // Everybody who only knows the format finds the same.
+    let found = &crate::crafted::support::check::everything(c.disk.count(), &c.disk.contents())[0];
+    assert!(["\\a", "\\b", "\\c", "\\d", "\\Kopie"].iter().all(|n| found[*n].as_ref() == Some(&c.fs.get(n))));
+    ["\\d", "\\a", "\\letzte", "\\b", "\\Kopie", "\\c"].iter().for_each(|n| c.fs.rm(n));
+    assert_eq!(c.check().nodes, 1);
+    c.judge(0);
+}
+
+/// If a volume is encrypted or decrypted when there is already something on it, everything gets a new mark. It
+/// tells a Mac what it still has to do, so new nodes need the same one.
+#[test]
+fn volumes_that_were_encrypted_later() {
+    for is_encrypted in [true, false] {
+        ENCRYPTED.set(is_encrypted);
+        let c = Crafted { like_a_mac: true, ..Crafted::with(20_000) };
+        (0..300).for_each(|i| c.fs.put(&format!("\\{i}"), &[i as u8; 700]));
+        c.change(|v, w| {
+            let no = le64(&v.head.0, MAP);
+            let mut head = v.blocks.at(no, kind::OBJECT_MAP)?.to_vec();
+            put_le32(&mut head, 32, GENERATION);
+            let no = w.put_at(Some(no), head)?.oid();
+            v.edit_head(|h| put_le64(h, MAP, no));
+            // From here on, this is what everything gets. Every node has to move once.
+            v.map = Arc::new(v.map.with_properties_for_test(GENERATION));
+            v.tree.map.as_mut().unwrap().0 = v.map.clone();
+            (0..300).try_for_each(|i| v.edit(w, 16 + i, |d| d.set_date(0, 1)).map(|_| ()))
+        });
+        let c = c.again();
+        for i in (0..300).step_by(3) {
+            c.fs.rm(&format!("\\{i}"));
+        }
+        c.write_at("\\100", 100, b"neu");
+        (0..400).for_each(|i| c.fs.put(&format!("\\neu {i}"), b"neu"));
+        assert!(c.check().nodes > 10);
+        let c = c.again();
+        assert_eq!(c.fs.names("\\").len(), 600);
+        assert_eq!(c.fs.get("\\100")[99..104], [100, b'n', b'e', b'u', 100]);
+
+        // If only some of them have the mark, a Mac is not done yet, and nobody else may change anything.
+        c.change(|v, _| {
+            v.map = Arc::new(v.map.with_properties_for_test(0));
+            v.tree.map.as_mut().unwrap().0 = v.map.clone();
+            Ok(())
+        });
+        assert!(matches!(c.fs.delete(&w("\\100")), Err(Error::Corrupt(_))));
+        assert_eq!(c.fs.names("\\").len(), 600);
+    }
+}
+
+/// Without the record for the key, nothing was ever written to an encrypted volume, not even by a Mac.
+#[test]
+fn an_encrypted_volume_nobody_has_used() {
+    ENCRYPTED.set(true);
+    let c = Crafted::with(20_000);
+    c.change(|v, w| v.remove_record(w, &key(VOLUME_KEY, KEY)));
+    c.fs.flush(None).unwrap();
+    let shared = share(&c.disk);
+    let (vol, refused) = shared.open_volume(0, key_of(&shared, 0).as_ref()).unwrap();
+    assert!(refused.is_some() && vol.children(ROOT).unwrap().is_empty());
+}
+
+/// Damage can look like anything. It must not lead to a crash or an endless loop.
+#[test]
+fn descriptions_that_cannot_be_right() {
+    let c = Crafted::with(20_000);
+    c.fs.put("\\kurz", &[1; 10_000]);
+    c.fs.put("\\neu", b"neu");
+    let id = c.id("\\kurz");
+    c.change(|v, w| {
+        let mut d = v.describe(id)?;
+        d.fields.0.iter_mut().find(|f| f.0 == CONTENTS).unwrap().2.truncate(32);
+        v.save_description(w, &d)
+    });
+    // This one does not begin where a block of the file begins.
+    c.fs.put("\\schief", &[1; 3 * SIZE]);
+    let id = c.id("\\schief");
+    c.change(|v, w| {
+        let p = v.part_before(id, u64::MAX)?.unwrap();
+        v.remove_record(w, &key_at(id, EXTENT, 0))?;
+        v.put_part(w, id, Part { at: 5, ..p })
+    });
+    let far = [c.disk.count(), c.disk.count() - 1, 1 << 40, u64::MAX - 1, u64::MAX];
+    for (i, block) in far.into_iter().enumerate() {
+        c.fs.put(&format!("\\weit {i}"), &[1; 3 * SIZE]);
+        let id = c.id(&format!("\\weit {i}"));
+        c.change(|v, w| {
+            let p = v.part_before(id, u64::MAX)?.unwrap();
+            v.put_part(w, id, Part { block, ..p })
+        });
+    }
+    c.fs.flush(None).unwrap();
+    let c = Crafted::open(Disk::new(c.disk.count(), c.disk.contents()), Mutex::default());
+    let mut names = vec!["\\kurz".to_string(), "\\schief".to_string()];
+    names.extend((0..far.len()).map(|i| format!("\\weit {i}")));
+    in_time("this", move || {
+        for name in names {
+            let h = c.fs.at(&name);
+            let results = [
+                c.fs.set_size(&h, 100).map(|_| ()),
+                c.fs.write(&h, Some(5000), b"x", false).map(|_| ()),
+                c.fs.rename(&w("\\neu"), &w(&name), true),
+                c.fs.delete(&w(&name)),
+            ];
+            let _ = c.fs.close(h);
+            assert!(results.iter().all(|r| matches!(r, Err(Error::Corrupt(_)))), "{name}: {results:?}");
+        }
+        assert_eq!(c.fs.get("\\neu"), b"neu");
+    });
+}
+
+/// Fails if something takes forever.
+fn in_time(what: &str, work: impl FnOnce() + Send + 'static) {
+    let is_encrypted = ENCRYPTED.get();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let _done = done;
+        ENCRYPTED.set(is_encrypted);
+        work();
+    });
+    let result = wait.recv_timeout(std::time::Duration::from_secs(60));
+    assert_ne!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout), "{what} never ends");
+    if let Err(e) = thread.join() {
+        eprintln!("{what} has failed");
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    /// Everything about files and folders.
+    Files,
+    /// Which blocks are in use.
+    Used,
+    /// Where the nodes of the first one are.
+    Places,
+}
+
+/// All nodes of a tree with the places they are in. The first one is the root.
+fn nodes(tree: &Tree, node: &Node, place: &dyn Fn(u64) -> u64, out: &mut Vec<(u64, Vec<u8>)>) {
+    out.push((place(node.block.oid()), node.block.to_vec()));
+    for i in (0..node.count).filter(|_| node.level > 0) {
+        nodes(tree, &tree.child(node, i).unwrap(), place, out);
+    }
+}
+
+/// Changes nodes of the first volume behind everybody's back. They get a correct checksum, so that nobody
+/// notices it before the numbers are used.
+fn change_nodes(disk: &Arc<Disk>, which: Which, change: impl FnOnce(&mut Vec<(u64, Vec<u8>)>)) {
+    let shared = share(disk);
+    let (vol, _) = shared.open_volume(0, key_of(&shared, 0).as_ref()).unwrap();
+    let mut all = Vec::new();
+    let vault = match which {
+        Which::Files => {
+            nodes(&vol.tree, &vol.tree.root, &|oid| vol.map.place(oid).unwrap(), &mut all);
+            vol.vault.as_ref()
+        }
+        Which::Used | Which::Places => {
+            let map = vol.blocks.at(le64(&vol.head.0, MAP), kind::OBJECT_MAP).unwrap();
+            let is_map = matches!(which, Which::Places);
+            let tree = if is_map { Tree::at(&vol.blocks, le64(&map, 48)).unwrap() } else { vol.used.clone().unwrap() };
+            nodes(&tree, &tree.root, &|no| no, &mut all);
+            None
+        }
+    };
+    let before = all.clone();
+    change(&mut all);
+    for ((place, new), _) in all.into_iter().zip(before).filter(|(new, old)| new != old) {
+        let mut new = crate::apfs::blocks::sealed(new);
+        if let Some(v) = vault {
+            v.encrypt(place, 0, &mut new);
+        }
+        disk.write_at(place * SIZE as u64, &new).unwrap();
+    }
+}
+
+/// Where the keys and values of a node are, unless that makes no sense any more.
+fn records(node: &[u8]) -> Vec<(Range<usize>, Range<usize>)> {
+    let node = Node::new(Block::own(node.to_vec()), le16(node, 32) & ROOT_NODE != 0);
+    // Only in the map of objects, all records have the same size.
+    node.map_or(Vec::new(), |n| (0..n.count).filter_map(|i| n.place(i, (16, 16)).ok()).collect())
+}
+
+fn is_part(node: &[u8], key: &Range<usize>) -> bool {
+    key.len() == 16 && node[key.start + 7] >> 4 == EXTENT
+}
+
+/// One search finds a part, and another one does not. Without noticing that, nobody would ever be done with it.
+#[test]
+fn parts_that_cannot_be_found() {
+    const BLOCK: u64 = SIZE as u64;
+    let c = Crafted::with(20_000);
+    let ids = ["\\Loch", "\\Teile"].map(|name| {
+        c.fs.put(name, b"x");
+        c.id(name)
+    });
+    c.change(|v, w| {
+        for at in [1, 21] {
+            v.put_part(w, ids[0], Part { at: at * BLOCK, len: 20 * BLOCK, ..Part::default() })?;
+        }
+        (1..40).try_for_each(|i| c.fill(v, w, ids[1], 2 * i * BLOCK, &[i as u8; SIZE]))
+    });
+    c.fs.unmount().unwrap();
+    change_nodes(&c.disk, Which::Files, |all| {
+        for b in all.iter_mut().map(|n| &mut n.1) {
+            for key in parts(b, &ids) {
+                let at = le64(b, key.start + 8) / BLOCK;
+                let new = match ids.iter().position(|&id| id == le64(b, key.start) << 4 >> 4) {
+                    // The same place twice.
+                    Some(0) if at == 21 => 1,
+                    // Almost all of them are behind the last one.
+                    Some(1) if at > 0 && at < 78 => at + 1000,
+                    _ => at,
+                };
+                put_le64(b, key.start + 8, new * BLOCK);
+            }
+        }
+    });
+    let c = Crafted::open(Disk::new(c.disk.count(), c.disk.contents()), Mutex::default());
+    in_time("this", move || {
+        let mut s = c.shared.lock();
+        let r = s.change(0, Purpose::Keep, |v, w| v.clear(w, ids[0], 5 * BLOCK, 21 * BLOCK));
+        assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+        let r = s.change(0, Purpose::Keep, |v, w| v.shorten(w, ids[1], 100, 1000)).map(|i| i.size);
+        assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+    });
+}
+
+/// Files in many parts, because somebody else always gets the blocks behind them.
+struct Neighbours {
+    contents: Contents,
+    /// What is in the healthy ones.
+    good: Vec<Vec<u8>>,
+    /// The other ones.
+    bad: Vec<u64>,
+}
+
+impl Neighbours {
+    const BLOCKS: u64 = 5000;
+
+    fn new() -> Neighbours {
+        let (c, mut rng) = (Crafted::with(Self::BLOCKS), Rng(11));
+        let (mut good, names) = (vec![Vec::new(); 3], (0..8).map(|i| if i < 3 { Self::good(i) } else { Self::bad(i - 3) }));
+        let names: Vec<String> = names.collect();
+        names.iter().for_each(|n| c.fs.put(n, b""));
+        for _ in 0..100 {
+            for (i, name) in names.iter().enumerate() {
+                let len = SIZE * (1 + rng.below(2));
+                let (data, h) = (rng.bytes(len), c.fs.at(name));
+                c.fs.write(&h, None, &data, false).unwrap();
+                c.fs.close(h).unwrap();
+                good.get_mut(i).into_iter().for_each(|g| g.extend(&data));
+            }
+        }
+        let bad = names[3..].iter().map(|n| c.id(n)).collect();
+        c.fs.unmount().unwrap();
+        Neighbours { contents: c.disk.contents(), good, bad }
+    }
+
+    fn good(i: usize) -> String {
+        format!("\\gut {i}")
+    }
+
+    fn bad(i: usize) -> String {
+        format!("\\schlecht {i}")
+    }
+
+    /// Changes places in the tree, so that parts of the other files are not found, or found where they are not.
+    fn damaged(&self, rng: &mut Rng) -> Arc<Disk> {
+        let disk = Disk::new(Self::BLOCKS, self.contents.clone());
+        change_nodes(&disk, Which::Files, |all| {
+            for b in all.iter_mut().map(|n| &mut n.1) {
+                // In a leaf, this is noticed as soon as somebody opens the file.
+                let one_in = if le16(b, 34) == 0 { 300 } else { 2 };
+                for key in parts(b, &self.bad) {
+                    if rng.below(one_in) == 0 {
+                        let at = le64(b, key.start + 8);
+                        let far = [0, 5, 1 << 40, u64::MAX << 13 >> 1][rng.below(4)];
+                        let near = (rng.below(12) * SIZE) as u64;
+                        put_le64(b, key.start + 8, [at + near, at.saturating_sub(near), 10 * near, far][rng.below(4)]);
+                    }
+                }
+            }
+        });
+        disk
+    }
+}
+
+/// Where the keys of all parts are that belong to one of these files.
+fn parts(node: &[u8], ids: &[u64]) -> Vec<Range<usize>> {
+    let keys = records(node).into_iter().map(|r| r.0);
+    keys.filter(|k| is_part(node, k) && ids.contains(&(le64(node, k.start) << 4 >> 4))).collect()
+}
+
+/// Whatever somebody does with a damaged file, it has to come to an end, and all files next to it stay as they
+/// are.
+#[test]
+fn neighbours_of_damaged_files() {
+    let files = Arc::new(Neighbours::new());
+    for seed in runs(8) {
+        let files = files.clone();
+        in_time(&format!("seed {seed}"), move || work_next_to_others(&files, &mut Rng(seed * 7919 + 5)));
+    }
+}
+
+fn work_next_to_others(files: &Neighbours, rng: &mut Rng) {
+    crate::apfs::write::DAMAGED.set(true);
+    let disk = files.damaged(rng);
+    let open = || volume_of(&share(&disk), 0);
+    let (mut fs, mut good, mut saved) = (open(), files.good.clone(), files.good.clone());
+    let compare = |fs: &any::FileSystem, good: &[Vec<u8>], what: &str| {
+        good.iter().enumerate().for_each(|(i, g)| assert!(fs.get(&Neighbours::good(i)) == *g, "{what}: file {i}"));
+    };
+    for step in 0..100 {
+        let path = w(&Neighbours::bad(rng.below(files.bad.len())));
+        if let Ok((h, info)) = fs.open(&path) {
+            let size = info.size.min(1 << 20) as usize;
+            for _ in 0..1 + rng.below(4) {
+                let len = 1 + rng.below(9000);
+                let _ = match rng.below(5) {
+                    0 | 1 => fs.write(&h, Some(rng.below(size + 1) as u64), &vec![7; len], false).map(|_| ()),
+                    2 => fs.write(&h, None, &vec![8; len], false).map(|_| ()),
+                    3 => fs.set_size(&h, (size - rng.below(size + 1) / 4) as u64).map(|_| ()),
+                    _ => fs.read(&h, 0, &mut vec![0; size]).map(|_| ()),
+                };
+                // A healthy file gets the blocks that are free now.
+                let i = rng.below(good.len());
+                let (at, len) = (rng.below(good[i].len()), 1 + rng.below(12_000));
+                let (data, healthy) = (rng.bytes(len), fs.at(&Neighbours::good(i)));
+                if fs.write(&healthy, Some(at as u64), &data, false).is_ok() {
+                    let end = good[i].len().max(at + len);
+                    good[i].resize(end, 0);
+                    good[i][at..at + len].copy_from_slice(&data);
+                }
+                let _ = fs.close(healthy);
+            }
+            let _ = fs.close(h);
+        }
+        if fs.read_only().is_none() {
+            compare(&fs, &good, &format!("step {step}"));
+        }
+        let is_saved = step % 40 == 39 && fs.unmount().is_ok();
+        if is_saved || step % 8 == 7 && fs.flush(None).is_ok() {
+            saved.clone_from(&good);
+        }
+        if is_saved || fs.read_only().is_some() {
+            // It goes on with what is on the disk.
+            drop(fs);
+            fs = open();
+            good.clone_from(&saved);
+            compare(&fs, &good, &format!("step {step}, on the disk"));
+        }
+    }
+}
+
+#[test]
+fn nodes_that_cannot_be_right() {
+    // The root knows about fewer nodes than there are, and at some point it runs out of them.
+    let c = Crafted::with(20_000);
+    let names: Vec<String> = (0..600).map(|i| format!("\\Datei {i}")).collect();
+    names.iter().for_each(|n| c.fs.put(n, b"x"));
+    c.fs.unmount().unwrap();
+    change_nodes(&c.disk, Which::Files, |all| {
+        let (count, root) = (all.len() as u64, &mut all[0].1);
+        assert_eq!(le64(root, SIZE - 8), count);
+        put_le64(root, SIZE - 8, 1);
+    });
+    let c = Crafted::open(Disk::new(c.disk.count(), c.disk.contents()), Mutex::default());
+    let results: Vec<_> = names.iter().map(|n| c.fs.delete(&w(n))).collect();
+    assert!(results.iter().all(|r| matches!(r, Ok(()) | Err(Error::Corrupt(_)))), "{results:?}");
+    assert!(results.iter().any(|r| r.is_err()));
+
+    // All records of this one have the same size, and that is zero.
+    let disk = blank(20_000, &[volume("Mac")]);
+    change_nodes(&disk, Which::Used, |all| {
+        let flags = le16(&all[0].1, 32);
+        assert_eq!((flags & FIXED_SIZES, le64(&all[0].1, SIZE - 32)), (0, 0));
+        put_le16(&mut all[0].1, 32, flags | FIXED_SIZES);
+    });
+    let shared = share(&disk);
+    let r = FileSystem::open_shared(&shared, 0, key_of(&shared, 0).as_ref()).map(|fs| fs.refused().is_some());
+    assert!(matches!(r, Err(Error::Corrupt(_)) | Ok(true)), "{r:?}");
+
+    // A single record that is larger than a node, because its key and its value overlap.
+    let c = Crafted::with(20_000);
+    c.fs.put("\\a", b"a");
+    c.fs.unmount().unwrap();
+    change_nodes(&c.disk, Which::Files, |all| {
+        let b = &mut all[0].1;
+        let last = 56 + 8 * (le32(b, 36) as usize - 1);
+        [3000; 3].into_iter().enumerate().for_each(|(i, n)| put_le16(b, last + 2 + 2 * i, n));
+    });
+    let c = Crafted::open(Disk::new(c.disk.count(), c.disk.contents()), Mutex::default());
+    let r = c.fs.create(&w("\\b"), false, &Basics::default()).map(|_| ());
+    assert!(matches!(r, Err(Error::Corrupt(_))), "{r:?}");
+    assert_eq!(c.fs.names("\\"), ["a"]);
+}
+
+/// Whatever is wrong with a tree, no change goes on until there is no memory left.
+#[test]
+fn a_change_without_an_end() {
+    let c = Crafted::new();
+    c.fs.put("\\a", &[1; 10_000]);
+    for is_new in [false, true] {
+        let r: Result<()> = c.shared.lock().change(0, Purpose::Add, |v, w| {
+            // The same record again and again, or always another one.
+            (0..).try_for_each(|i| v.put(w, &key_at(1000, EXTENT, if is_new { i } else { 0 }), &[0; 24]))
+        });
+        assert!(matches!(&r, Err(Error::Corrupt(why)) if why.contains("an end")), "{r:?}");
+        // Nothing of it is left.
+        c.check();
+    }
+    assert_eq!(c.fs.get("\\a"), [1; 10_000]);
+    c.fs.put("\\b", b"b");
+    c.judge(0);
+}
+
+/// Puts strange numbers into a node, mostly where they mean something.
+fn strange_numbers(b: &mut [u8], rng: &mut Rng) {
+    const STRANGE: [u64; 14] =
+        [0, 1, 2, 3999, 4000, 4095, 4096, 1 << 32, 1 << 55, 1 << 56, 1 << 60, u64::MAX, u64::MAX - 1, u64::MAX >> 1];
+    for _ in 0..1 + rng.below(3) {
+        let strange = if rng.below(4) == 0 { rng.below(4096) as u64 } else { STRANGE[rng.below(STRANGE.len())] };
+        let mut known = records(b);
+        if rng.below(2) == 0 && known.iter().any(|r| is_part(b, &r.0)) {
+            known.retain(|r| is_part(b, &r.0));
+        }
+        let kind = if known.is_empty() { rng.below(4) } else { rng.below(7) };
+        let at = [56 + rng.below(400), 2000 + rng.below(2088), 32 + rng.below(4056)][rng.below(3)];
+        match kind {
+            0 => b[at] ^= 1 << rng.below(8),
+            1 => put_le64(b, at, strange),
+            2 => put_le16(b, at, strange as u16),
+            // How long the keys and values are, and where.
+            3 => (0..1 + rng.below(4)).for_each(|i| put_le16(b, 56 + (at / 2 * 2) % 400 + 2 * i, rng.below(4000) as u16)),
+            _ => {
+                let (key, value) = known.swap_remove(rng.below(known.len()));
+                let spots: Vec<usize> = key.clone().skip(8).chain(value.clone()).step_by(8).filter(|s| s + 8 <= b.len()).collect();
+                if !spots.is_empty() {
+                    put_le64(b, spots[rng.below(spots.len())], strange);
+                }
+            }
+        }
+    }
+}
+
+/// Uses every file of a damaged volume in many ways. Errors are fine, but nothing else.
+fn use_everything(disk: &Arc<Disk>, rng: &mut Rng) -> Result<()> {
+    let open = || -> Result<any::FileSystem> {
+        let shared = Shared::open(Container::watch(disk.clone())?, None)?;
+        let key = if ENCRYPTED.get() { Some(shared.container.unlock(0, PASSWORD)?) } else { None };
+        Ok(any::FileSystem::Apfs(FileSystem::open_shared(&shared, 0, key.as_ref())?, None))
+    };
+    let mut fs = open()?;
+    let names: Vec<String> = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h))?.iter().map(|e| s(&e.name)).collect();
+    for name in names {
+        let path = w(&format!("\\{name}"));
+        let is_renamed = rng.below(3) == 0;
+        for step in 0..5 {
+            let done = match step {
+                4 if is_renamed => fs.rename(&path, &w("\\Datei 1"), true),
+                4 => fs.delete(&path),
+                _ => fs.open(&path).and_then(|(h, info)| {
+                    let size = info.size.min(1 << 22);
+                    let r = match step {
+                        0 => fs.read(&h, 0, &mut vec![0; size.min(1 << 20) as usize]).map(|_| ()),
+                        1 => fs.write(&h, Some(size / 2), &[7; 5000], false).map(|_| ()),
+                        2 => fs.set_size(&h, size / 3).map(|_| ()),
+                        _ => fs.write(&h, None, &[8; 700], false).map(|_| ()),
+                    };
+                    fs.close(h).and(r)
+                }),
+            };
+            if done.is_err() && fs.read_only().is_some() {
+                fs = open()?;
+            }
+        }
+        if rng.below(10) == 0 {
+            let _ = fs.flush(None);
+        }
+    }
+    fs.flush(None)
+}
+
+/// Damage can look like anything. No matter which numbers are in a node, nothing may crash or go on forever.
+#[test]
+fn strange_numbers_in_nodes() {
+    const BLOCKS: u64 = 4000;
+    let contents = with_everything(BLOCKS);
+    for seed in runs(40) {
+        let contents = contents.clone();
+        in_time(&format!("seed {seed}"), move || {
+            crate::apfs::write::DAMAGED.set(true);
+            let (mut rng, disk) = (Rng(seed * 104_729 + 7), Disk::new(BLOCKS, contents));
+            let which = [Which::Files, Which::Files, Which::Used, Which::Places][rng.below(4)];
+            change_nodes(&disk, which, |all| {
+                let n = rng.below(all.len());
+                strange_numbers(&mut all[n].1, &mut rng);
+            });
+            let _ = use_everything(&disk, &mut rng);
+        });
+    }
+}
+
+/// Nobody knows what it means if parts of a file say something else about their encryption than usual. Such a
+/// file can still be read, but it stays as it is.
+#[test]
+fn parts_with_unknown_properties() {
+    let c = Crafted::with(20_000);
+    let is_encrypted = ENCRYPTED.get();
+    let unusual: &[fn(&mut Part)] = if is_encrypted {
+        &[|p| p.properties = 0, |p| p.properties = 3, |p| (p.block, p.encrypted_at) = (0, 7), |p| (p.block, p.properties) = (0, 2)]
+    } else {
+        &[|p| p.properties = CLOSED, |p| p.encrypted_at = 7, |p| (p.block, p.properties) = (0, CLOSED), |p| (p.block, p.encrypted_at) = (0, 7)]
+    };
+    for (i, change) in unusual.iter().enumerate() {
+        c.fs.put(&format!("\\{i}"), &[1; 3 * SIZE]);
+        let id = c.id(&format!("\\{i}"));
+        c.change(|v, w| {
+            let mut p = v.part_before(id, u64::MAX)?.unwrap();
+            change(&mut p);
+            v.put_part(w, id, p)
+        });
+    }
+    c.fs.flush(None).unwrap();
+    let c = Crafted::open(Disk::new(c.disk.count(), c.disk.contents()), Mutex::default());
+    let newest = || Container::open(c.disk.clone()).unwrap().xid();
+    let before = newest();
+    for i in 0..unusual.len() {
+        let h = c.fs.at(&format!("\\{i}"));
+        let denied = [
+            c.fs.write(&h, Some(5), b"x", false).map(|_| ()),
+            c.fs.write(&h, None, b"x", false).map(|_| ()),
+            c.fs.set_size(&h, 5).map(|_| ()),
+            c.fs.delete(&w(&format!("\\{i}"))),
+        ];
+        assert!(denied.iter().all(|r| matches!(r, Err(Error::Denied(_)))), "{i}: {denied:?}");
+        c.fs.close(h).unwrap();
+    }
+    c.fs.unmount().unwrap();
+    assert_eq!(newest(), before, "there was nothing to save");
+}
+
+/// Everything above, with an encrypted volume.
+macro_rules! encrypted {
+    ($($name:ident)*) => {
+        mod encrypted {
+            $(#[test]
+            fn $name() {
+                if !super::only_encrypted() {
+                    super::ENCRYPTED.set(true);
+                    super::$name();
+                }
+            })*
+        }
+    };
+}
+encrypted! {
+    a_file_with_several_names
+    copies_that_share_their_contents
+    compressed_files
+    files_with_holes
+    links_and_large_attributes
+    what_needs_more_care_is_left_alone
+    a_change_happens_completely_or_not_at_all
+    files_all_over_a_large_disk
+    a_file_in_many_parts_is_replaced
+    a_checkpoint_while_a_file_is_replaced
+    a_file_with_something_unknown_stays
+    a_failed_write_does_not_make_a_file_longer
+    a_change_that_was_never_finished
+    properties_that_depend_on_the_contents
+    power_failures_with_links_and_copies
+    remains_of_a_snapshot
+    parts_with_unknown_properties
+    descriptions_that_cannot_be_right
+    parts_that_cannot_be_found
+    neighbours_of_damaged_files
+    nodes_that_cannot_be_right
+    a_change_without_an_end
+    strange_numbers_in_nodes
+    special_files_get_no_contents
+    a_mac_was_interrupted
+    random_work_in_trouble
 }
