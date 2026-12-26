@@ -4,7 +4,7 @@
 # Made for the virtual Macs of GitHub, see .github/workflows/mac.yml. It only uses images in a folder of its
 # own, but these are tests: do not run it on a Mac with anything important on it.
 #
-# PARTS: some of "rounds", "encrypted", "interrupted", "control", "hfs" and "random", or nothing for all of them
+# PARTS: some of "rounds", "encrypted", "halfway", "interrupted", "control", "hfs" and "random", or nothing for all
 # MINUTES: goes on with random work until so many minutes are over   SEED: a number for everything random
 cd "$(dirname "$0")/.." || exit 1
 export LC_ALL=en_US.UTF-8
@@ -46,12 +46,15 @@ attach() {
     [ -n "$VOLS" ] && return 0
     sleep 0.5
     # The volumes can appear a moment later.
-    diskutil list 2>/dev/null | awk -v store="$(basename "$DEV")" '
-      /^\/dev\/disk/ { disk = $1; sub(/:$/, "", disk) }
-      /Physical Store/ { mine = index($0, store) > 0 }
-      /APFS Volume/ && mine { print "/dev/" $NF }' > "$T/attach.txt"
+    volumes_now > "$T/attach.txt"
   done
   return 0
+}
+volumes_now() {  # all APFS volumes on DEV
+  diskutil list 2>/dev/null | awk -v store="$(basename "$DEV")" '
+    /^\/dev\/disk/ { disk = $1; sub(/:$/, "", disk) }
+    /Physical Store/ { mine = index($0, store) > 0 }
+    /APFS Volume/ && mine { print "/dev/" $NF }'
 }
 detach() {
   local try
@@ -203,6 +206,7 @@ one() {
   judge "$name" "after macOS has worked with it"
   detach
   judge_open "$image" "$name" "after macOS has worked with it"
+  case "$name" in secret-*) gzip -1 -c "$image" > "$W/report/after-$name.dmg.gz" ;; esac
   if [ $BAD = "$before" ]; then
     GOOD=$((GOOD + 1)); [ $EACH = 1 ] && say "$name: good"
   else
@@ -323,6 +327,50 @@ secret_sample() {
   finish
   gzip -1 -c "$W/samples/$name.dmg" > "$W/report/sample-$name.dmg.gz"
 }
+# The only volume of an image that was just made becomes an encrypted one, either an empty one that is converted,
+# or a new one.
+make_secret() {
+  local v=${VOLS# }
+  cd "$ROOT" || exit 1
+  if [ $((SEED % 2)) = 0 ]; then
+    diskutil apfs encryptVolume "$v" -user disk -passphrase "$PASSWORD" >> "$LOG" 2>&1 || problem "macOS does not encrypt an empty volume"
+    settled "$v"
+  else
+    { diskutil apfs deleteVolume "$v" && diskutil apfs addVolume "${v%s*}" APFS Secret -passphrase "$PASSWORD"; } >> "$LOG" 2>&1 || problem "macOS does not make an encrypted volume"
+    VOLS=" $(volumes_now)"
+  fi
+  # shellcheck disable=SC2086
+  set -- $VOLS
+  is_secret "$1" || problem "the volume is not encrypted"
+  mounted "$1" && cd "$MP"
+}
+# Copies of a volume while macOS is encrypting or decrypting it, and from before and after that.
+halfway() {
+  local v k way
+  say "In the middle of encrypting and decrypting"; progress "halfway"
+  mkdir -p "$W/samples" "$W/m0" "$W/m1"
+  new half 700m APFS || { problem "sample half could not be made"; return; }
+  # shellcheck disable=SC2086
+  set -- $VOLS
+  v=$1
+  mkdir many; for k in $(seq 1 3000); do echo "$k" > "many/$k"; done
+  dd if=/dev/urandom of=large bs=1048576 count=300 2>/dev/null
+  sums_of > "$W/m0/list.txt"; cd "$ROOT" || exit 1
+  for way in encrypt decrypt; do
+    sync; sleep 1; cp -c "$W/samples/half.dmg" "$W/m0/$way-0-before.dmg"
+    diskutil apfs "${way}Volume" "$v" -user disk -passphrase "$PASSWORD" >> "$LOG" 2>&1 &
+    for k in $(seq 1 25); do sleep 0.2; cp -c "$W/samples/half.dmg" "$W/m0/$way-$k.dmg"; done
+    wait; settled "$v"
+    sync; sleep 1; cp -c "$W/samples/half.dmg" "$W/m0/$way-99-after.dmg"
+  done
+  finish; rm -f "${W:?}/samples/half.dmg"
+  rust "--test apfs_for_mac" volumes_halfway_to_encryption APFS_HALFWAY="$W/m0" APFS_FOR_MAC="$W/m1"
+  SECRET=1
+  check "$W/m1" "$W/m2"
+  SECRET=0
+  rust "--test apfs_for_mac" images_from_a_mac APFS_FROM_MAC="$W/m2"
+  rm -rf "${W:?}/m0" "${W:?}/m1" "${W:?}/m2"
+}
 # What Apple's checker says about an encrypted volume HFS Drive has nothing to do with.
 secret_control() {
   local v how r
@@ -380,8 +428,9 @@ volumes_sample() {
 }
 # Somebody pulls the stick out of the Mac while it is working. Every copy is what was on it at one moment.
 interrupted() {
-  local i k g
+  local i k g name=cut
   new cut 200m APFS || { problem "sample cut could not be made"; return; }
+  [ $SECRET = 0 ] || { name=cut-secret; make_secret; }
   : > "$T/go"
   (
     i=0
@@ -401,7 +450,7 @@ interrupted() {
       esac
     done
   ) 2>/dev/null &
-  for k in $(seq 1 "$2"); do sleep "0.$((RANDOM % 9 + 1))"; cp -c "$W/samples/cut.dmg" "$1/cut-$SEED-$k.dmg" || problem "no copy"; done
+  for k in $(seq 1 "$2"); do sleep "0.$((RANDOM % 9 + 1))"; cp -c "$W/samples/cut.dmg" "$1/$name-$SEED-$k.dmg" || problem "no copy"; done
   rm -f "${T:?}/go"; wait; finish; rm -f "${W:?}/samples/cut.dmg"
 }
 
@@ -432,7 +481,7 @@ control() {
 }
 
 ROOT=$PWD; START=$SECONDS; NAME="${NAME:-Mac}"
-wanted() { case " ${PARTS:-rounds encrypted interrupted control hfs random} " in *" $1 "*) ;; *) return 1 ;; esac; }
+wanted() { case " ${PARTS:-rounds encrypted halfway interrupted control hfs random} " in *" $1 "*) ;; *) return 1 ;; esac; }
 result() { say "$GOOD images are good, $BAD problems, $(((SECONDS - START) / 60)) minutes"; }
 
 rounds() {
@@ -492,7 +541,7 @@ encrypted() {
 }
 
 pulled_out() {
-  say "Pulled out of the Mac in the middle of its work"
+  say "Pulled out of the Mac in the middle of its work$([ $SECRET = 0 ] || echo ", encrypted")"
   mkdir "$W/c0" "$W/c1"
   interrupted "$W/c0" 25
   rust "--test apfs_for_mac" going_on_for_a_mac APFS_FOR_MAC="$W/c1" APFS_IMAGES="$W/c0" APFS_INTERRUPTED=1
@@ -519,11 +568,15 @@ hfs() {
 }
 
 random() {
+  local all
   EACH=0
   while [ $((SECONDS - START)) -lt $((${MINUTES:-0} * 60)) ] && [ $BAD -lt 20 ]; do
-    SEED=$((SEED + 1)); say "Random work $SEED"; progress "random work $SEED"
+    SEED=$((SEED + 1)); SECRET=$((SEED / 2 % 2)); all=""
+    [ $SECRET = 0 ] || all="APFS_ENCRYPTED=1"
+    say "Random work $SEED $all"; progress "random work $SEED"
     mkdir "$W/c0" "$W/r1" "$W/r2"
-    rust "--test apfs_for_mac" random_images_for_a_mac APFS_FOR_MAC="$W/r1"
+    # shellcheck disable=SC2086
+    rust "--test apfs_for_mac" random_images_for_a_mac APFS_FOR_MAC="$W/r1" $all
     interrupted "$W/c0" 8
     rust "--test apfs_for_mac" going_on_for_a_mac APFS_FOR_MAC="$W/r1" APFS_IMAGES="$W/c0" APFS_INTERRUPTED=1
     check "$W/r1" "$W/a1"
@@ -541,7 +594,8 @@ say "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m), A
 [ "$VERSION" -gt 0 ] || exit 1
 wanted rounds && rounds
 wanted encrypted && encrypted
-wanted interrupted && pulled_out
+wanted halfway && halfway
+wanted interrupted && { pulled_out; SECRET=1; pulled_out; SECRET=0; }
 wanted control && control
 wanted hfs && hfs
 result

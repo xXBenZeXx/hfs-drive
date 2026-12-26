@@ -58,8 +58,6 @@ const LINK_OWNER: u8 = 12;
 
 /// Stands for the key of an encrypted volume. All contents refer to it.
 const VOLUME_KEY: u64 = 4;
-/// Stands for the key of the file a copy was made from.
-const KEY_OF_ORIGINAL: u64 = u64::MAX;
 /// How macOS protects files on an encrypted volume. Folders do not have this.
 const PROTECTED: u32 = 3;
 
@@ -315,7 +313,7 @@ impl Description {
     /// Notes that new contents are encrypted with the key of the volume.
     fn set_volume_key(&mut self) -> Result<()> {
         let mut f = self.fields.get(CONTENTS).map_or_else(|| vec![0; 40], <[u8]>::to_vec);
-        if self.sizes().is_some() && ![VOLUME_KEY, KEY_OF_ORIGINAL].contains(&le64(&f, 16)) {
+        if self.sizes().is_some() && le64(&f, 16) != VOLUME_KEY {
             return Err(Error::Denied("the contents are encrypted in an unknown way"));
         }
         put_le64(&mut f, 16, VOLUME_KEY);

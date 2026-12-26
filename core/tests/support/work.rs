@@ -251,12 +251,17 @@ pub fn sums(fs: &FileSystem) -> String {
 
 /// Opens a volume, with one of the usual passwords if it needs one.
 pub fn volume_in(container: &Container, number: usize, write: bool) -> FileSystem {
+    try_volume_in(container, number, write).unwrap()
+}
+
+pub fn try_volume_in(container: &Container, number: usize, write: bool) -> Result<FileSystem, Error> {
     match container.open_volume(number, None, write) {
         Err(Error::Encrypted) => {
-            let key = check::PASSWORDS.iter().find_map(|p| container.unlock(number, p).ok()).expect("one of the usual passwords");
-            container.open_volume(number, Some(&key), write).unwrap()
+            let mut keys = check::PASSWORDS.iter().map(|p| container.unlock(number, p));
+            let key = keys.find(|k| !matches!(k, Err(Error::WrongPassword))).expect("one of the usual passwords")?;
+            container.open_volume(number, Some(&key), write)
         }
-        fs => fs.unwrap(),
+        fs => fs,
     }
 }
 

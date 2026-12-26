@@ -233,7 +233,8 @@ impl Check<'_> {
         let (level, is_root) = (g16(b, 34), g16(b, 32) & 1 != 0);
         let records = self.node(b, sizes, what);
         expect!(self, is_root || !records.is_empty(), "{what}: empty node");
-        expect!(self, level == 0 || records.len() > 1 || !is_root, "{what}: a root with a single node below it");
+        // A Mac leaves it like that sometimes.
+        expect!(self, level == 0 || records.len() > 1 || !is_root || self.from_mac, "{what}: a root with a single node below it");
         if level == 0 {
             out.extend(records);
             return;
@@ -516,14 +517,14 @@ impl Check<'_> {
 
     /// Whether contents say with which key they are encrypted, and in the right way.
     fn key_of_contents(&mut self, id: u64, closed: bool, key: u64) {
-        // A copy can refer to the key of the original.
-        let ok = if closed { key == 4 || key == u64::MAX } else { key == 0 };
-        expect!(self, ok, "contents of {id}: key {key}");
+        expect!(self, key == if closed { 4 } else { 0 }, "contents of {id}: key {key}");
     }
 
     fn files(&mut self, v: &[u8], records: &Records, users: &mut HashMap<u64, (u32, u32)>) {
         let ignore_case = g64(v, 56) & 1 != 0;
         let closed = g64(v, 264) & 1 == 0;
+        // A Mac has encrypted or decrypted it when there was already something on it.
+        let has_changed = g64(v, 56) & 4 != 0;
         let mut has_key = false;
         let mut order = None;
         let mut inodes: BTreeMap<u64, &[u8]> = BTreeMap::new();
@@ -643,8 +644,8 @@ impl Check<'_> {
             let protection = g32(d, 60);
             let ok = match protection {
                 // A Mac leaves it out for the very first file, and for everything that came from HFS+.
-                0 => !closed || mode >> 12 != 8 || self.from_mac,
-                3 => closed && mode >> 12 != 4,
+                0 => !closed || mode >> 12 != 8 || has_changed || self.from_mac,
+                3 => (closed || has_changed) && mode >> 12 != 4,
                 4 => ![4, 8].contains(&(mode >> 12)),
                 _ => false,
             };

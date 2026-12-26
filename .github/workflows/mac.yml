@@ -8,7 +8,7 @@ on:
         description: Which Macs
         default: '["macos-26"]'
       parts:
-        description: Some of rounds, encrypted, interrupted, hfs and random, or nothing for all of them
+        description: Some of rounds, encrypted, halfway, interrupted, hfs and random, or nothing for all of them
         default: ""
       minutes:
         description: Go on with random work until so many minutes are over

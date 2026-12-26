@@ -186,10 +186,10 @@ impl Crafted {
             let mut c = v.describe(new)?;
             put_le64(&mut c.raw, 8, stream);
             c.set_flags(0, 0x400 | WAS_CLONED);
-            c.set_sizes(size, blocks, 0);
             if v.vault.is_some() {
-                put_le64(&mut c.fields.0.iter_mut().find(|f| f.0 == CONTENTS).unwrap().2, 16, KEY_OF_ORIGINAL);
+                c.set_volume_key()?;
             }
+            c.set_sizes(size, blocks, 0);
             v.save_description(w, &c)?;
             let key = key(stream, STREAM);
             let users = le32(&v.value(&key)?.unwrap(), 0) + 1;
@@ -1221,6 +1221,31 @@ fn volumes_that_were_encrypted_later() {
     }
 }
 
+/// If a Mac has decrypted a volume, the files still say how they were protected.
+#[test]
+fn volumes_that_were_decrypted_again() {
+    ENCRYPTED.set(false);
+    let c = Crafted::with(20_000);
+    (0..60).for_each(|i| c.fs.put(&format!("\\{i}"), &[i as u8; 5000]));
+    c.change(|v, w| {
+        v.edit_head(|h| put_le64(h, FEATURES, le64(h, FEATURES) | ENCRYPTION_HAS_CHANGED));
+        (0..60).try_for_each(|i| v.edit(w, 16 + i, |d| put_le32(&mut d.raw, 60, PROTECTED)).map(|_| ()))
+    });
+    let c = c.again();
+    for i in 0..60 {
+        let name = format!("\\{i}");
+        match i % 4 {
+            0 => c.fs.rm(&name),
+            1 => c.write_at(&name, 4000, &[9; 3000]),
+            2 => c.fs.mv(&name, &format!("\\neu {i}")),
+            _ => c.fs.put(&format!("\\dazu {i}"), &[8; 9000]),
+        }
+    }
+    c.check();
+    assert_eq!(c.fs.get("\\1"), [&[1; 4000][..], &[9; 3000]].concat());
+    assert_eq!(c.fs.get("\\neu 2"), [2; 5000]);
+}
+
 /// Without the record for the key, nothing was ever written to an encrypted volume, not even by a Mac.
 #[test]
 fn an_encrypted_volume_nobody_has_used() {
@@ -1695,11 +1720,28 @@ fn parts_with_unknown_properties() {
             v.put_part(w, id, p)
         });
     }
+    // And this one refers to a key that does not exist.
+    let last = unusual.len();
+    c.fs.put(&format!("\\{last}"), &[1; 3 * SIZE]);
+    let id = c.id(&format!("\\{last}"));
+    if is_encrypted {
+        c.change(|v, w| {
+            let mut d = v.describe(id)?;
+            put_le64(&mut d.fields.0.iter_mut().find(|f| f.0 == CONTENTS).unwrap().2, 16, u64::MAX);
+            v.save_description(w, &d)
+        });
+    }
     c.fs.flush(None).unwrap();
     let c = Crafted::open(Disk::new(c.disk.count(), c.disk.contents()), Mutex::default());
     let newest = || Container::open(c.disk.clone()).unwrap().xid();
     let before = newest();
-    for i in 0..unusual.len() {
+    if is_encrypted {
+        let h = c.fs.at(&format!("\\{last}"));
+        assert!(matches!(c.fs.write(&h, Some(5), b"x", false), Err(Error::Denied(_))));
+        c.fs.close(h).unwrap();
+        assert_eq!(c.fs.get(&format!("\\{last}")), [1; 3 * SIZE]);
+    }
+    for i in 0..last {
         let h = c.fs.at(&format!("\\{i}"));
         let denied = [
             c.fs.write(&h, Some(5), b"x", false).map(|_| ()),

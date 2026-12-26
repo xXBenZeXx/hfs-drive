@@ -883,7 +883,7 @@ fn changing_encrypted_apfs() {
     mac.unmount().unwrap();
     drop((mac, c));
     pc.manager.wake_up();
-    pc.wait("the new file", |_| diary.join("vom Mac").exists());
+    pc.wait("both volumes", |_| diary.join("vom Mac").exists() && shopping.join("Liste").exists());
     fs::write(diary.join("danach"), b"1").unwrap();
     fs::write(shopping.join("danach"), b"2").unwrap();
 

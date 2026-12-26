@@ -7,6 +7,7 @@
 //! * APFS_INTERRUPTED: the containers in APFS_IMAGES are from a Mac that was stopped in the middle of
 //!   something, so some of them may be refused
 //! * APFS_ENCRYPTED: all volumes that are made here are encrypted
+//! * APFS_HALFWAY: copies of a container from before, during and after a Mac has encrypted or decrypted a volume
 //! * SEED: a number for everything that is random
 mod support;
 use hfsplus::Error;
@@ -301,6 +302,51 @@ fn random_images_for_a_mac() {
 fn going_on_for_a_mac() {
     let (Some(out), Some(images)) = (folder("APFS_FOR_MAC"), folder("APFS_IMAGES")) else { return };
     all_at_once(images_in(&images), |path| go_on(&out, &path));
+}
+
+/// While a Mac is encrypting or decrypting a volume, nobody else may touch it. Before and after that, everything
+/// works as usual, and the Mac judges what was changed.
+#[test]
+fn volumes_halfway_to_encryption() {
+    let (Some(out), Some(images)) = (folder("APFS_FOR_MAC"), folder("APFS_HALFWAY")) else { return };
+    let list = std::fs::read_to_string(images.join("list.txt")).unwrap();
+    let mut refused = 0;
+    for path in images_in(&images) {
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let disk = load(&std::fs::read(&path).unwrap());
+        let before = disk.contents();
+        let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
+        let fs = match try_volume_in(&container, 0, true) {
+            Ok(fs) if fs.read_only().is_none() => fs,
+            other => {
+                let why = other.map_or_else(|e| e.to_string(), |fs| format!("read-only, {:?}", fs.warning()));
+                println!("{name}: refused, {why}");
+                assert!(!name.contains("before") && !name.contains("after"), "{name} is complete");
+                assert!(disk.contents() == before, "{name} has changed");
+                refused += 1;
+                continue;
+            }
+        };
+        for (expected, file) in list.lines().map(|l| l.split_once("  .").unwrap()) {
+            assert_eq!(sum(&fs, &file.replace('/', "\\")).unwrap(), expected, "{name}: {file}");
+        }
+        check_from_mac(disk.count(), &disk.contents()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (i, file) in files(&fs, "").iter().enumerate().step_by(5) {
+            if i % 2 == 0 {
+                fs.rm(file);
+                continue;
+            }
+            let h = fs.at(file);
+            fs.write(&h, Some(1), b"halfway", false).unwrap();
+            fs.close(h).unwrap();
+        }
+        (0..50).for_each(|i| fs.put(&format!("\\neu {i}"), &vec![i as u8; i * 500]));
+        fs.unmount().unwrap();
+        println!("{name}: complete");
+        save_for_mac(&out, &name, disk.count(), &disk.contents());
+    }
+    println!("{refused} copies from the middle were refused");
+    assert!(refused > 0, "none of the copies is from the middle");
 }
 
 /// What a Mac has done to an image has to be the same here, and work has to go on. Returns what is wrong.

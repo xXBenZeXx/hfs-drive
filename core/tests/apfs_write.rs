@@ -630,78 +630,84 @@ fn containers_from_macs() {
             r
         };
         println!("{path:?}: {} oddities, {:?}", known.len(), in_order(&disk));
-        let fs = open(&disk, 0);
-        let (mut model, mut rng, mut images) = (BTreeMap::new(), Rng(3), Vec::new());
-        walk(&fs, "", &mut model);
-        if is_encrypted {
-            // What the program shows is right: somebody who does not use it finds the same contents.
-            let found = &everything(disk.count(), &disk.contents())[0];
-            let same = model.iter().filter(|(path, c)| c.as_ref().is_some_and(|c| !c.is_empty()) && found.get(*path) == Some(c)).count();
-            assert!(same > 3, "{path:?}: only {same} files are the same");
-        }
-        fs.set_label(&w("Neu")).unwrap();
-        fs.unmount().unwrap();
-        in_order(&disk);
-        let mut no = 0;
-        while !model.is_empty() {
-            let mut keys: Vec<String> = model.keys().cloned().collect();
-            // Folders last, so that they are empty by then.
-            keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
-            for path in keys {
-                no += 1;
-                match (&model[&path], rng.below(5)) {
-                    (None, _) if model.range(format!("{path}\\")..format!("{path}]")).next().is_some() => {}
-                    (Some(_), 0) => {
-                        let to = format!("\\neu {no}");
-                        fs.mv(&path, &to);
-                        let content = model.remove(&path).unwrap();
-                        model.insert(to, content);
-                    }
-                    (Some(old), 1) if old.len() < 10_000_000 => {
-                        let h = fs.at(&path);
-                        let data = rng.bytes(5000);
-                        let off = rng.below(old.len() + 1);
-                        match fs.write(&h, Some(off as u64), &data, false) {
-                            Ok(_) => {
-                                let mut new = old.clone();
-                                new.resize(new.len().max(off + data.len()), 0);
-                                new[off..off + data.len()].copy_from_slice(&data);
-                                // Through a link, the contents of another file can change.
-                                model.clear();
-                                walk(&fs, "", &mut model);
-                                assert!(model[&path].as_ref() == Some(&new), "{path}");
-                            }
-                            Err(hfsplus::Error::Denied(_)) => {}
-                            Err(e) => panic!("{path}: {e}"),
+        // The checker of Linux knows nothing about encryption, not even if it is long gone.
+        let is_for_linux = disk.count() >= 131_072 && apfsck_all(&[("untouched".into(), disk.count(), disk.contents())], true).is_ok();
+        let (mut images, volumes) = (Vec::new(), Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap().volumes().len());
+        for number in 0..volumes {
+            let fs = open(&disk, number);
+            let (mut model, mut rng) = (BTreeMap::new(), Rng(3));
+            walk(&fs, "", &mut model);
+            if is_encrypted {
+                // What the program shows is right: somebody who does not use it finds the same contents.
+                let found = &everything(disk.count(), &disk.contents())[number];
+                let full = model.values().flatten().filter(|c| !c.is_empty()).count();
+                let same = model.iter().filter(|(path, c)| c.as_ref().is_some_and(|c| !c.is_empty()) && found.get(*path) == Some(c)).count();
+                assert!(same > 3 || same == full, "{path:?}: only {same} of {full} files are the same");
+            }
+            fs.set_label(&w("Neu")).unwrap();
+            fs.unmount().unwrap();
+            in_order(&disk);
+            let mut no = 0;
+            while !model.is_empty() {
+                let mut keys: Vec<String> = model.keys().cloned().collect();
+                // Folders last, so that they are empty by then.
+                keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+                for path in keys {
+                    no += 1;
+                    match (&model[&path], rng.below(5)) {
+                        (None, _) if model.range(format!("{path}\\")..format!("{path}]")).next().is_some() => {}
+                        (Some(_), 0) => {
+                            let to = format!("\\neu {no}");
+                            fs.mv(&path, &to);
+                            let content = model.remove(&path).unwrap();
+                            model.insert(to, content);
                         }
-                        fs.close(h).unwrap();
-                        break;
+                        (Some(old), 1) if old.len() < 10_000_000 => {
+                            let h = fs.at(&path);
+                            let data = rng.bytes(5000);
+                            let off = rng.below(old.len() + 1);
+                            match fs.write(&h, Some(off as u64), &data, false) {
+                                Ok(_) => {
+                                    let mut new = old.clone();
+                                    new.resize(new.len().max(off + data.len()), 0);
+                                    new[off..off + data.len()].copy_from_slice(&data);
+                                    // Through a link, the contents of another file can change.
+                                    model.clear();
+                                    walk(&fs, "", &mut model);
+                                    assert!(model[&path].as_ref() == Some(&new), "{path}");
+                                }
+                                Err(hfsplus::Error::Denied(_)) => {}
+                                Err(e) => panic!("{path}: {e}"),
+                            }
+                            fs.close(h).unwrap();
+                            break;
+                        }
+                        _ => {
+                            fs.rm(&path);
+                            model.remove(&path);
+                        }
                     }
-                    _ => {
-                        fs.rm(&path);
-                        model.remove(&path);
+                    if no % 40 == 0 {
+                        fs.flush(None).unwrap();
+                        in_order(&disk);
                     }
                 }
-                if no % 40 == 0 {
-                    fs.flush(None).unwrap();
-                    in_order(&disk);
+                if no % 7 == 0 {
+                    let mut now = BTreeMap::new();
+                    walk(&fs, "", &mut now);
+                    // Without the file behind it, a link only shows where it leads to.
+                    let keys = |m: &BTreeMap<String, Option<Vec<u8>>>| m.keys().cloned().collect::<Vec<_>>();
+                    assert_eq!(keys(&now), keys(&model));
+                    model = now;
+                }
+                if images.len() < 3 && is_for_linux {
+                    fs.unmount().unwrap();
+                    images.push((format!("{} {no}", path.file_stem().unwrap().display()), disk.count(), disk.contents()));
                 }
             }
-            if no % 7 == 0 {
-                let mut now = BTreeMap::new();
-                walk(&fs, "", &mut now);
-                // Without the file behind it, a link only shows where it leads to.
-                let keys = |m: &BTreeMap<String, Option<Vec<u8>>>| m.keys().cloned().collect::<Vec<_>>();
-                assert_eq!(keys(&now), keys(&model));
-                model = now;
-            }
-            if images.len() < 3 && disk.count() >= 131_072 {
-                fs.unmount().unwrap();
-                images.push((format!("{} {no}", path.file_stem().unwrap().display()), disk.count(), disk.contents()));
-            }
+            fs.unmount().unwrap();
+            println!("{path:?}, volume {number}, after {no} steps: {:?}", in_order(&disk));
         }
-        fs.unmount().unwrap();
-        println!("{path:?} after {no} steps: {:?}", in_order(&disk));
         images
     })).collect();
     let images: Vec<_> = jobs.into_iter().flat_map(|j| j.join().unwrap()).collect();
