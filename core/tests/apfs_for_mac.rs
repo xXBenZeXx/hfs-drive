@@ -317,16 +317,16 @@ fn volumes_halfway_to_encryption() {
         let before = disk.contents();
         let container = Container::open(disk.clone(), &scan(&*disk).unwrap()[0]).unwrap();
         let fs = match try_volume_in(&container, 0, true) {
-            Ok(fs) if fs.read_only().is_none() => fs,
-            other => {
-                let why = other.map_or_else(|e| e.to_string(), |fs| format!("read-only, {:?}", fs.warning()));
-                println!("{name}: refused, {why}");
+            Err(Error::HalfEncrypted) => {
+                println!("{name}: refused");
                 assert!(!name.contains("before") && !name.contains("after"), "{name} is complete");
                 assert!(disk.contents() == before, "{name} has changed");
                 refused += 1;
                 continue;
             }
+            fs => fs.unwrap(),
         };
+        assert_eq!(fs.read_only(), None, "{name}: {:?}", fs.warning());
         for (expected, file) in list.lines().map(|l| l.split_once("  .").unwrap()) {
             assert_eq!(sum(&fs, &file.replace('/', "\\")).unwrap(), expected, "{name}: {file}");
         }

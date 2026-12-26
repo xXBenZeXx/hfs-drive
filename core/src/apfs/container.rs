@@ -237,7 +237,10 @@ impl Container {
             v.is_ok_and(|head| {
                 let key = known.filter(|k| k.0 == i).map(|k| k.1);
                 let has_snapshots = Volume::has_list_of_snapshots(&self.blocks, &head);
-                has_snapshots && matches!(Volume::new(&self.blocks, self.xid(), head, key), Ok(_) | Err(Error::Encrypted))
+                // Not being able to read a volume is no reason to go back to an older state. While a Mac encrypts a
+                // volume, the contents of its files change where they are, so an older state would be garbage.
+                let is_locked = |e: &Error| matches!(e, Error::Encrypted | Error::HalfEncrypted | Error::Unsupported(_));
+                has_snapshots && Volume::new(&self.blocks, self.xid(), head, key).map_or_else(|e| is_locked(&e), |_| true)
             })
         })
     }

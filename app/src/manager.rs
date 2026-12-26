@@ -379,20 +379,23 @@ impl Worker {
             }
             match message {
                 Ok(Message::Eject { key, force, reply }) => {
-                    let _ = reply.send(self.eject(&key, force));
+                    let r = self.eject(&key, force);
+                    self.answer(&reply, r);
                 }
                 Ok(Message::Open { key, reply }) => {
                     let r = self.slot(&key).map_or(Reply::Unknown, |i| {
                         self.mount(i);
                         Reply::Done
                     });
-                    let _ = reply.send(r);
+                    self.answer(&reply, r);
                 }
                 Ok(Message::Unlock { key, password, reply }) => {
-                    let _ = reply.send(self.unlock(&key, &password));
+                    let r = self.unlock(&key, &password);
+                    self.answer(&reply, r);
                 }
                 Ok(Message::Write { key, on, force, admin, reply }) => {
-                    let _ = reply.send(self.set_write(&key, on, force, admin));
+                    let r = self.set_write(&key, on, force, admin);
+                    self.answer(&reply, r);
                 }
                 Ok(Message::MayLeave(reply)) => {
                     let _ = reply.send(self.lend());
@@ -462,6 +465,12 @@ impl Worker {
             ));
         }
         out
+    }
+
+    /// Whoever gets an answer can already see what has changed.
+    fn answer(&mut self, to: &Sender<Reply>, r: Reply) {
+        self.publish();
+        let _ = to.send(r);
     }
 
     fn publish(&mut self) {

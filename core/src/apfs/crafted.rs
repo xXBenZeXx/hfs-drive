@@ -1246,6 +1246,36 @@ fn volumes_that_were_decrypted_again() {
     assert_eq!(c.fs.get("\\neu 2"), [2; 5000]);
 }
 
+/// A Mac has not finished to encrypt or decrypt one of the volumes, or it has something nobody here knows. That is
+/// no reason to show an older state, and until it is over, nothing in the container may change.
+#[test]
+fn a_volume_only_a_mac_can_open() {
+    for (at, value) in [(976, 5), (FEATURES, 1 << 40)] {
+        let c = Crafted::open(blank(20_000, &[volume("Eins"), volume("Zwei")]), Mutex::default());
+        let second = volume_of(&c.shared, 1);
+        c.fs.put("\\a", b"a");
+        second.put("\\alt", b"alt");
+        c.check();
+        second.put("\\neu", b"neu");
+        c.change(|v, _| {
+            v.edit_head(|h| put_le64(h, at, le64(h, at) | value));
+            Ok(())
+        });
+        c.fs.flush(None).unwrap();
+
+        let disk = Disk::new(c.disk.count(), c.disk.contents());
+        let open = any::Container::open(disk.clone(), &crate::partition::scan(&*disk).unwrap()[0]).unwrap();
+        let r = work::try_volume_in(&open, 0, true).map(|_| ());
+        let is_right = if at == 976 { matches!(r, Err(Error::HalfEncrypted)) } else { matches!(r, Err(Error::Unsupported(_))) };
+        assert!(is_right, "{r:?}");
+        let second = work::try_volume_in(&open, 1, true).unwrap();
+        assert!(second.read_only().is_some());
+        assert_eq!(second.names("\\"), ["alt", "neu"], "this is the latest state");
+        assert!(matches!(second.delete(&w("\\alt")), Err(Error::ReadOnly)));
+        assert!(disk.contents() == c.disk.contents());
+    }
+}
+
 /// Without the record for the key, nothing was ever written to an encrypted volume, not even by a Mac.
 #[test]
 fn an_encrypted_volume_nobody_has_used() {
@@ -1788,6 +1818,7 @@ encrypted! {
     power_failures_with_links_and_copies
     remains_of_a_snapshot
     parts_with_unknown_properties
+    a_volume_only_a_mac_can_open
     descriptions_that_cannot_be_right
     parts_that_cannot_be_found
     neighbours_of_damaged_files

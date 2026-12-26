@@ -116,6 +116,14 @@ impl Writer {
         if c.volumes().iter().any(|(_, v)| v.as_ref().map_or(true, |h| h.has_role())) {
             return unsupported("the container belongs to a Mac or to Time Machine");
         }
+        // Nobody knows what such a volume needs from everything that belongs to the whole container.
+        for (_, v) in c.volumes() {
+            match Volume::check(&v?) {
+                Ok(()) => {}
+                Err(Error::HalfEncrypted) => return unsupported("a Mac has not finished to encrypt or decrypt a volume"),
+                Err(e) => return Err(e),
+            }
+        }
         let (lists, data) = (le32(head, LIST_BLOCKS), le32(head, DATA_BLOCKS));
         if lists >> 31 != 0 || data >> 31 != 0 {
             return unsupported("the area for checkpoints is in pieces");

@@ -358,12 +358,6 @@ impl Volume {
     /// `xid` is the number of the last change of the container.
     pub(super) fn new(blocks: &Arc<Blocks>, xid: u64, head: Header, key: Option<&Key>) -> Result<Volume> {
         Volume::check(&head)?;
-        if head.is_half_encrypted() {
-            return Err(Error::HalfEncrypted);
-        }
-        if head.is_encrypted() && (!head.has_one_key() || le64(&head.0, 56) & SEALED != 0) {
-            return Err(Error::Unsupported("unknown kind of encryption".into()));
-        }
         let key = key.filter(|k| head.is_encrypted() && k.is_for(&head.uuid()));
         let vault = key.map(|k| Arc::new(Vault::new(k, blocks.size())));
         let map = ObjectMap::open(blocks, le64(&head.0, 128), xid, vault.clone())?;
@@ -379,10 +373,17 @@ impl Volume {
         self.vault.is_none() || key.is_some_and(|k| k.is_for(&self.head.uuid()))
     }
 
-    fn check(head: &Header) -> Result<()> {
+    /// Fails if nobody here could read the volume, not even with a key.
+    pub(super) fn check(head: &Header) -> Result<()> {
         let features = le64(&head.0, 56);
         if features & !KNOWN != 0 {
             return Err(Error::Unsupported(format!("volume with unknown features ({features:#x})")));
+        }
+        if head.is_half_encrypted() {
+            return Err(Error::HalfEncrypted);
+        }
+        if head.is_encrypted() && (!head.has_one_key() || features & SEALED != 0) {
+            return Err(Error::Unsupported("unknown kind of encryption".into()));
         }
         Ok(())
     }
