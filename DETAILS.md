@@ -39,7 +39,7 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - On an encrypted drive, everything new is encrypted as well, including the names of files and folders. It uses the key the drive already has, so the password stays the same.
 - If the drive is pulled out or the power fails while something is being written, the last few seconds are lost. Everything from before that is still there.
 - New names can only have characters that the newest Mac that has used the drive knows. If the drive was only used with older Macs, HFS Drive refuses names with a new emoji, for example.
-- It was tested with macOS 15 and 26, with and without encryption. Apple's own checker found nothing wrong with the drives, macOS read all files correctly, and Windows and macOS could take turns. Older versions of macOS were not tested, and encrypted drives were only tested as disk images so far.
+- It was tested with macOS 15 and 26, with and without encryption. Apple's own checker found nothing wrong with the drives, macOS read all files correctly, and Windows and macOS could take turns. Older versions of macOS were not tested.
 
 ## Disk images and backups on a NAS
 
