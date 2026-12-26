@@ -26,7 +26,10 @@ Time Machine backups and startup disks with APFS can be read, but not changed. M
 
 You need a 64-bit PC with Windows 11 or Windows 10 (version 1809 or later).
 
-Download `HFS-Drive-Setup` from the [releases page](https://github.com/xXBenZeXx/hfs-drive/releases/latest) and start it. If Windows shows "Windows protected your PC", click "More info" and then "Run anyway". This appears because the setup has no digital signature.
+Download `HFS-Drive-Setup` from the [releases page](https://github.com/xXBenZeXx/hfs-drive/releases/latest) and start it. There may be two warnings, because the setup has no digital signature and not many people have downloaded it yet:
+
+- **Edge, after the download:** "isn't commonly downloaded". Point at the message, click the three dots and then "Keep". In the next window, click the small arrow next to "Delete" and then "Keep anyway".
+- **Windows, when you start it:** "Windows protected your PC". Click "More info" and then "Run anyway".
 
 ## Use
 
