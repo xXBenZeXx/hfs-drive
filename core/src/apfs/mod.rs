@@ -10,6 +10,7 @@
 //! * [`tree`]: the sorted records APFS uses for everything
 //! * [`container`]: finds the newest state and the volumes
 //! * [`volume`]: folders, files and their contents
+//! * [`rescue`]: takes over if the list of files on a volume is damaged
 //! * [`files`]: paths, open files and Windows names
 //!
 //! And for writing, which is only possible if there is nothing unknown on the drive:
@@ -28,6 +29,7 @@ mod edit;
 pub mod files;
 pub mod keybag;
 mod modify;
+mod rescue;
 mod names;
 mod ranges;
 pub mod shared;

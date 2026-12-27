@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::corestorage::{self, Plan};
 use support::crypt::Encryption;
+use support::damage::{self, Failing, Photos};
 use support::blank::{Contents, PASSWORD, SIZE, Wanted, blank, store, volume};
 use support::work::volume_in;
 use support::*;
@@ -1342,4 +1343,240 @@ fn internal_disks_need_an_administrator() {
     assert_eq!(pc.manager.set_write(&e.key, false, false, false), Reply::Done);
     assert_eq!(pc.manager.eject(&e.key, false), Reply::Done);
     assert!(!disk.switched_off.load(Ordering::Relaxed), "an internal disk is not switched off");
+}
+
+// ---- damaged lists of files ----
+
+struct FailingSource(Arc<Failing>);
+
+impl Source for FailingSource {
+    fn info(&self) -> DiskInfo {
+        DiskInfo { external: true, removable_media: true, ..DiskInfo::default() }
+    }
+    fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
+        Ok(self.0.clone())
+    }
+}
+
+impl Computer {
+    /// Plugs in a disk, and allows writing on all of its volumes.
+    fn with_failing(dev: &Arc<Failing>, volumes: usize, write: bool) -> (Computer, Vec<Entry>) {
+        let c = Computer::new();
+        c.manager.add("failing".into(), Box::new(FailingSource(dev.clone())));
+        for e in c.drives(volumes).into_iter().filter(|_| write) {
+            assert_eq!(c.manager.set_write(&e.key, true, false, true), Reply::Done);
+        }
+        let all = c.drives(volumes);
+        assert!(!write || all.iter().all(|e| e.state == State::Ready(None)));
+        (c, all)
+    }
+}
+
+const DAMAGED: State = State::Ready(Some(ReadOnly::ListDamaged));
+
+fn count_photos(e: &Entry) -> io::Result<usize> {
+    fs::read_dir(root(e).join("Fotos")).map(|l| l.filter(|e| e.is_ok()).count())
+}
+
+/// It takes a while to find out what is left of the list of files. The user hears why, everything else can still be used, and
+/// nobody has to wait for the end. That is also the case for a drive that can be written to, and for another volume in the
+/// same container.
+#[test]
+fn a_long_search() {
+    let hfs = Photos::on_hfs("plain");
+    let apfs = Photos::on_apfs(&[volume("Fotos"), volume("Musik")], 0);
+    let runs: Vec<(usize, bool, bool)> = (0..8).map(|i| (i & 1, i & 2 != 0, i & 4 != 0)).collect();
+    std::thread::scope(|s| {
+        for (kind, write, ejects) in runs {
+            let (photos, volumes) = if kind == 0 { (&hfs, 1) } else { (&apfs, 2) };
+            s.spawn(move || {
+                let what = format!("{volumes} volumes, writing {write}, ejecting {ejects}");
+                let dev = Failing::new(photos.data.clone(), Vec::new(), 0);
+                let (c, all) = Computer::with_failing(&dev, volumes, write);
+                let e = &all[0];
+                let open_file = write.then(|| {
+                    fs::write(root(e).join("Neu.txt"), b"neu").unwrap();
+                    fs::File::create(root(e).join("Offen.txt")).unwrap()
+                });
+                // Ejecting comes long before the end.
+                dev.fail_at(photos.leaves[..3].to_vec(), if ejects { 3500 } else { 1300 });
+                let damaged = e.clone();
+                let search = std::thread::spawn(move || count_photos(&damaged));
+                c.wait("the message", |s| s.notices.iter().any(|n| n.1 == Notice::Searching && n.2 == e.label));
+                assert!(!search.is_finished(), "{what}");
+                let start = Instant::now();
+                assert_eq!(fs::read(root(e).join("Anfang.txt")).unwrap(), b"A");
+                if let Some(mut f) = open_file {
+                    io::Write::write_all(&mut f, &[7; 200_000]).unwrap();
+                    f.sync_all().unwrap();
+                    // What was written is on the disk at once, and nobody has to wait for the end of the search.
+                    let now = damage::open(MemDevice::new(dev.snapshot()), false);
+                    assert_eq!((now.get("\\Neu.txt"), now.get("\\Offen.txt").len()), (b"neu".to_vec(), 200_000), "{what}");
+                }
+                if let Some(other) = all.get(1) {
+                    assert_eq!(fs::read_dir(root(other)).unwrap().count(), 0);
+                }
+                assert!(start.elapsed() < Duration::from_secs(3), "{what}: {:?}", start.elapsed());
+                if ejects {
+                    let start = Instant::now();
+                    assert_eq!(c.manager.eject(&e.key, true), Reply::Done, "{what}");
+                    assert!(start.elapsed() < Duration::from_secs(6), "{what}: {:?}", start.elapsed());
+                    let _ = search.join().unwrap();
+                } else {
+                    let count = search.join().unwrap();
+                    assert!(count.as_ref().is_ok_and(|&n| n > 1400), "{what}: {count:?}");
+                    c.wait("the damage", |s| s.entries[0].state == DAMAGED);
+                    assert_eq!(c.manager.board().snapshot().notices.len(), 1, "{what}");
+                }
+            });
+        }
+    });
+}
+
+/// The damage is where the top folder is, so it already shows when the volume is opened.
+#[test]
+fn a_long_search_while_opening() {
+    let photos = Photos::on_hfs("plain");
+    for ejects in [false, true] {
+        let dev = Failing::new(photos.data.clone(), vec![photos.top.clone(), photos.leaves[0].clone()], if ejects { 4000 } else { 1500 });
+        let c = Computer::new();
+        c.manager.add("failing".into(), Box::new(FailingSource(dev.clone())));
+        c.wait("the message", |s| s.notices.iter().any(|n| n.1 == Notice::Searching));
+        let e = c.manager.board().snapshot().entries.remove(0);
+        assert_eq!(e.state, State::Opening);
+        if ejects {
+            let start = Instant::now();
+            assert_eq!(c.manager.eject(&e.key, true), Reply::Done);
+            assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+        } else {
+            let e = c.drives(1).remove(0);
+            assert_eq!((e.state, c.manager.board().snapshot().notices.len()), (DAMAGED, 1));
+            // The folder has lost its place, but not what is in it.
+            let folders = fs::read_dir(root(&e).join("lost+found")).unwrap().map(|e| e.unwrap().path());
+            assert!(folders.map(|f| fs::read_dir(f).unwrap().filter(|e| e.is_ok()).count()).max().unwrap() > 1300);
+        }
+    }
+}
+
+/// Once damage is known, nothing new is written to the volume, also after standby or if it is opened again. Only if somebody
+/// else has changed it, maybe to repair it, it gets another chance.
+#[test]
+fn a_damaged_volume_stays_as_it_is() {
+    let all = [Photos::on_hfs("journaled"), Photos::on_one_apfs_volume()];
+    std::thread::scope(|s| {
+        for (photos, sleeps) in all.iter().flat_map(|p| [(p, false), (p, true)]) {
+            s.spawn(move || {
+                let dev = Failing::new(photos.with_damage(), Vec::new(), 0);
+                let (c, all) = Computer::with_failing(&dev, 1, true);
+                let e = &all[0];
+                fs::write(root(e).join("Neu.txt"), b"neu").unwrap();
+                // After a moment, the volume is closed, and nothing on it says that it is in use.
+                std::thread::sleep(Duration::from_millis(3500));
+                assert!(count_photos(e).unwrap() > 1400);
+                c.wait("the damage", |s| s.entries[0].state == DAMAGED);
+                let before = dev.snapshot();
+                if sleeps {
+                    assert!(c.manager.fall_asleep(Duration::from_secs(10)));
+                    c.manager.wake_up();
+                    std::thread::sleep(Duration::from_millis(1500));
+                } else {
+                    assert_eq!(c.manager.eject(&e.key, false), Reply::Done);
+                    assert_eq!(c.manager.open(&e.key), Reply::Done);
+                }
+                let now = c.drives(1).remove(0);
+                assert_eq!((now.state, now.write), (DAMAGED, true));
+                assert!(fs::write(root(&now).join("Noch eins.txt"), b"x").is_err());
+                assert_eq!(fs::read(root(&now).join("Neu.txt")).unwrap(), b"neu");
+                // Only the beginning of an APFS container gets its usual copy of the latest state.
+                let is_apfs = &before[32..36] == b"NXSB";
+                let from = if is_apfs { 4096 } else { 0 };
+                assert!(dev.snapshot()[from..] == before[from..], "something was written to a damaged volume");
+                if sleeps {
+                    return;
+                }
+                // Another computer repairs it, and that takes some changes.
+                assert_eq!(c.manager.eject(&e.key, false), Reply::Done);
+                let repaired = MemDevice::new(photos.data.clone());
+                let fs = damage::open(repaired.clone(), true);
+                for i in 0..5 {
+                    fs.put(&format!("\\Repariert {i}.txt"), b"x");
+                    fs.flush(None).unwrap();
+                }
+                fs.unmount().unwrap();
+                drop(fs);
+                dev.replace(repaired.snapshot());
+                assert_eq!(c.manager.open(&e.key), Reply::Done);
+                assert_eq!(c.drives(1)[0].state, State::Ready(None));
+            });
+        }
+    });
+}
+
+/// What was written last does not get to the disk, although the damage is already known. That is worse, so the user has to
+/// see it.
+#[test]
+fn lost_changes_on_a_damaged_volume() {
+    for photos in [Photos::on_hfs("journaled"), Photos::on_one_apfs_volume()] {
+        let dev = Failing::new(photos.with_damage(), Vec::new(), 0);
+        let (c, all) = Computer::with_failing(&dev, 1, true);
+        let mut f = fs::File::create(root(&all[0]).join("Wichtig.txt")).unwrap();
+        io::Write::write_all(&mut f, &[7; 100_000]).unwrap();
+        assert!(count_photos(&all[0]).unwrap() > 1400);
+        c.wait("the damage", |s| s.entries[0].state == DAMAGED);
+        dev.refuses_writes.store(true, Ordering::Relaxed);
+        io::Write::write_all(&mut f, &[7; 100_000]).unwrap();
+        drop(f);
+        let s = c.wait("the message", |s| s.notices.iter().any(|n| n.1 == Notice::LostData));
+        assert_eq!(s.notices.len(), 1);
+        c.wait("the state", |s| s.entries[0].state == State::Ready(Some(ReadOnly::WriteFailed)));
+    }
+}
+
+/// Two volumes share a container, and one of them is damaged. The other one can only be read from then on. Both show it at
+/// the same time, so that nobody hears about the wrong one first.
+#[test]
+fn a_volume_next_to_a_damaged_one() {
+    let photos = Photos::on_apfs(&[volume("Fotos"), volume("Musik")], 0);
+    let dev = Failing::new(photos.with_damage(), Vec::new(), 0);
+    let (c, all) = Computer::with_failing(&dev, 2, true);
+    let mut song = fs::File::create(root(&all[1]).join("Lied.mp3")).unwrap();
+    let before = c.manager.board().snapshot();
+    assert!(count_photos(&all[0]).unwrap() > 1400);
+    let both = c.wait("the damage", |s| s.entries.iter().zip(&before.entries).any(|(a, b)| a.state != b.state));
+    let states: Vec<State> = both.entries.iter().map(|e| e.state).collect();
+    assert_eq!(states, [DAMAGED, State::Ready(Some(ReadOnly::MarkedDamaged))]);
+    // Only what is already open can be finished.
+    io::Write::write_all(&mut song, &[5; 300_000]).unwrap();
+    drop(song);
+    assert!(fs::write(root(&all[1]).join("Noch eins.mp3"), b"x").is_err());
+    assert_eq!(fs::read(root(&all[1]).join("Lied.mp3")).unwrap(), [5; 300_000]);
+    assert_eq!(c.manager.eject(&all[0].key, false), Reply::Done);
+    assert!(c.manager.board().snapshot().notices.is_empty());
+    apfs_in_order_except_for(&dev.snapshot());
+}
+
+/// The other volume has everything that was written to it.
+fn apfs_in_order_except_for(data: &[u8]) {
+    let dev = MemDevice::new(data.to_vec());
+    let c = hfsplus::any::Container::open(dev.clone(), &scan(&*dev).unwrap()[0]).unwrap();
+    assert_eq!(volume_in(&c, 1, false).get("\\Lied.mp3"), [5; 300_000]);
+}
+
+/// Writing was allowed earlier, and now the disk is failing. Everything is searched once, and not a second time only because
+/// of that.
+#[test]
+fn failing_with_permission_to_write() {
+    let photos = Photos::on_hfs("plain");
+    let mut reads = Vec::new();
+    for write in [false, true] {
+        let dev = Failing::new(photos.data.clone(), Vec::new(), 0);
+        let (c, _) = Computer::with_failing(&dev, 1, write);
+        c.manager.remove("failing");
+        c.wait("empty list", |s| s.entries.is_empty());
+        dev.fail_at(vec![photos.top.clone()], 1);
+        c.manager.add("failing".into(), Box::new(FailingSource(dev.clone())));
+        assert_eq!(c.drives(1)[0].state, DAMAGED);
+        reads.push(dev.failed_reads());
+    }
+    assert!(reads[0] < 12 && reads[1] <= reads[0], "{reads:?}");
 }

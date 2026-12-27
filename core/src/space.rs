@@ -138,6 +138,12 @@ impl Volume {
     /// Sets or clears the bits of a stretch. Refuses if they are not in the expected state,
     /// because then the volume is damaged and writing on could destroy files.
     fn mark(&mut self, e: Extent, used: bool) -> Result<()> {
+        let r = self.try_mark(e, used);
+        self.is_space_wrong |= matches!(r, Err(Error::Corrupt(_)));
+        r
+    }
+
+    fn try_mark(&mut self, e: Extent, used: bool) -> Result<()> {
         let end = e.start.checked_add(e.count).filter(|&x| x <= self.vh.total_blocks());
         let end = end.ok_or_else(|| Error::corrupt("extent lies outside of the volume"))?;
         let mut pos = e.start;

@@ -76,8 +76,18 @@ impl FileSystem {
         if s.is_broken() { Err(Error::ReadOnly) } else { Ok((shared, s)) }
     }
 
-    pub fn is_writable(&self) -> bool {
-        self.changing().is_ok()
+    /// The same for everything that adds, moves or removes items. While a list of files is being searched, that has to
+    /// wait, and if it is damaged, it is not possible any more.
+    fn changing_list(&self) -> Result<(&Shared, MutexGuard<'_, State>)> {
+        let shared = self.shared.as_ref().filter(|_| self.refused().is_none()).ok_or(Error::ReadOnly)?;
+        let s = shared.lock_list();
+        if s.is_broken() || shared.is_stopping() { Err(Error::ReadOnly) } else { Ok((shared, s)) }
+    }
+
+    /// Whether anything can still be written. If something is damaged, that is only what belongs to files that were open
+    /// before.
+    pub fn is_open_for_writing(&self) -> bool {
+        self.refused().is_none() && self.shared.as_ref().is_some_and(|s| !s.has_failed())
     }
 
     /// Writing has failed, or the drive was changed by somebody else.
@@ -90,7 +100,7 @@ impl FileSystem {
     }
 
     pub fn set_label(&self, label: &[u16]) -> Result<()> {
-        let (shared, mut s) = self.changing()?;
+        let (shared, mut s) = self.changing_list()?;
         let old = s.volume(self.number)?.vol.header().label();
         let new = for_renamed_item(&old, label, shared.container.characters())?;
         s.change(self.number, Purpose::Add, |v, _| v.set_label(&new))
@@ -100,7 +110,7 @@ impl FileSystem {
 
     /// Whether a file can get new contents.
     fn check_contents(&self, f: &File) -> Result<()> {
-        if self.shared.is_none() || self.refused().is_some() {
+        if self.shared.is_none() || self.refused().is_some() || f.is_late {
             Err(Error::ReadOnly)
         } else if f.folder {
             Err(Error::IsADirectory)
@@ -505,7 +515,7 @@ impl FileSystem {
     }
 
     pub fn create(&self, path: &[u16], folder: bool, basics: &Basics) -> Result<(Handle, Info)> {
-        let (shared, mut s) = self.changing()?;
+        let (shared, mut s) = self.changing_list()?;
         let now = s.volume(self.number)?.clone();
         let (parent, name) = self.parent_of(&now, path)?;
         self.check_place(&now, parent)?;
@@ -535,6 +545,9 @@ impl FileSystem {
     pub fn set_basics(&self, h: &Handle, basics: &Basics) -> Result<Info> {
         let mut b = h.file.write();
         let (_, mut s) = self.changing()?;
+        if h.file.is_late {
+            return Err(Error::ReadOnly);
+        }
         if !b.deleted {
             b.inode = s.change(self.number, Purpose::Add, |v, w| v.edit(w, h.file.id, |d| apply(d, basics, h.dot)))?;
         }
@@ -544,7 +557,7 @@ impl FileSystem {
 
     /// Whether [`Self::delete`] would work.
     pub fn can_delete(&self, path: &[u16]) -> Result<()> {
-        let (_, s) = self.changing()?;
+        let (_, s) = self.changing_list()?;
         let now = s.volume(self.number)?;
         let at = self.locate(now, path)?;
         self.check_deletion(now, &at)
@@ -578,9 +591,9 @@ impl FileSystem {
                 let file = at.as_ref().and_then(|a| lock(&self.open).get(&a.inode.id).map(|f| f.0.clone()));
                 Ok((at, file))
             };
-            let file = find(&self.changing()?.1)?.1;
+            let file = find(&self.changing_list()?.1)?.1;
             let mut body = file.as_ref().map(|f| f.write());
-            let (_, mut s) = self.changing()?;
+            let (_, mut s) = self.changing_list()?;
             let (at, now) = find(&s)?;
             if now.map(|f| Arc::as_ptr(&f)) == file.as_ref().map(Arc::as_ptr) {
                 return f(&mut s, at, body.as_deref_mut());

@@ -313,8 +313,8 @@ fn a_block_that_never_arrived() {
         let container = Container::open(after.clone(), &scan(&*after).unwrap()[0]).unwrap();
         let fs = volume_in(&container, 0, false);
         // Deeper nodes are only looked at when somebody needs them.
-        let Ok(names) = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h)) else { continue };
-        if names.len() == 120 {
+        let Ok(all) = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h)) else { continue };
+        if all.is_whole && all.entries.len() == 120 {
             older += 1;
             assert!(matches!(fs.lookup(&w("\\neu")), Err(Error::NotFound)), "block {missing}");
             for n in [0, 1] {
@@ -511,7 +511,7 @@ fn many_programs_at_once() {
                         // Whatever the others are doing right now, nothing may get stuck or crash.
                         for other in fs.names("\\") {
                             let h = fs.at(&format!("\\{other}"));
-                            for e in fs.list(&h).unwrap() {
+                            for e in fs.list(&h).unwrap().entries {
                                 let path = [w(&format!("\\{other}\\")), e.name].concat();
                                 if let Ok((f, _)) = fs.open(&path) {
                                     let _ = fs.read(&f, 0, &mut [0; 5000]);

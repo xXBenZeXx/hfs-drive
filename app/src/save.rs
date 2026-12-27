@@ -70,6 +70,31 @@ pub fn on_change(label: &str) {
     }
 }
 
+fn about_gaps() -> String {
+    t!(
+        "The list of files on this drive is damaged, so some of them may be missing.",
+        "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Deshalb fehlen vielleicht einige.",
+    )
+}
+
+/// Volumes with a damaged list of files. Their keys are never used again for others.
+static DAMAGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The list of files on a drive turned out to be damaged. That can happen at any time, also between the click of the
+/// user and the first file.
+pub fn on_damage(e: &Entry) {
+    DAMAGED.lock().unwrap_or_else(|e| e.into_inner()).push(e.key.clone());
+    if let Some((current, progress)) = &*CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+        && *current == e.label
+    {
+        progress.doubt(about_gaps());
+    }
+}
+
+fn has_gaps(e: &Entry) -> bool {
+    e.state.has_gaps() || DAMAGED.lock().unwrap_or_else(|e| e.into_inner()).contains(&e.key)
+}
+
 /// What the user wants after seeing how it ended.
 #[derive(PartialEq)]
 enum Next {
@@ -82,14 +107,7 @@ enum Next {
 fn all_steps(e: &Entry) -> Option<()> {
     let root = PathBuf::from(format!("{}:\\", e.letter?));
     let label = folder_name(&e.label);
-    let is_time_machine = e.state == State::Ready(Some(ReadOnly::ApfsSpecial));
-    // What is missing in the list of files does not show up as unreadable.
-    let doubt = (e.state == State::Ready(Some(ReadOnly::OldDamaged))).then(|| {
-        t!(
-            "The list of files on this drive is damaged, so some of them may be missing.",
-            "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Deshalb fehlen vielleicht einige.",
-        )
-    });
+    let is_time_machine = matches!(e.state, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::ListDamaged)));
     let mut job = Job {
         from: root.clone(),
         identity: 0,
@@ -125,7 +143,7 @@ fn all_steps(e: &Entry) -> Option<()> {
         let (outcome, status) = if job.to.starts_with(&root) {
             (Outcome::new(End::Inside, job.to.clone()), Status::default())
         } else {
-            work(&job, &e.label, doubt.as_ref())
+            work(&job, e)
         };
         // If this happens again and again with the same file, it has to be left out.
         if matches!(outcome.end, End::SourceGone) && !status.current.is_empty() {
@@ -235,7 +253,7 @@ struct Window<'a> {
 }
 
 /// Copies and shows how far it is, until it is done or the user stops it.
-fn work(job: &Job, label: &str, doubt: Option<&String>) -> (Outcome, Status) {
+fn work(job: &Job, e: &Entry) -> (Outcome, Status) {
     struct Over;
     impl Drop for Over {
         fn drop(&mut self) {
@@ -243,10 +261,10 @@ fn work(job: &Job, label: &str, doubt: Option<&String>) -> (Outcome, Status) {
         }
     }
     let progress = Arc::new(Progress::default());
-    if let Some(why) = doubt {
-        progress.doubt(why.clone());
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((e.label.clone(), progress.clone()));
+    if has_gaps(e) {
+        progress.doubt(about_gaps());
     }
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((label.into(), progress.clone()));
     let _over = Over;
     let outcome = std::thread::scope(|s| {
         let work = s.spawn(|| copy::run(job, &progress));
@@ -598,7 +616,13 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Both use what is going on right now, so they cannot run at the same time.
     #[test]
+    fn news_while_copying() {
+        a_mac_changes_the_backup_meanwhile();
+        damage_can_turn_out_at_any_time();
+    }
+
     fn a_mac_changes_the_backup_meanwhile() {
         let progress = Arc::new(Progress::default());
         *CURRENT.lock().unwrap() = Some(("Backup".into(), progress.clone()));
@@ -608,6 +632,35 @@ mod tests {
         assert!(progress.why_doubt().is_some());
         CURRENT.lock().unwrap().take();
         on_change("Backup");
+    }
+
+    fn damage_can_turn_out_at_any_time() {
+        let entry = |key: &str| Entry {
+            key: key.into(),
+            letter: Some('X'),
+            label: key.into(),
+            size: 0,
+            image: false,
+            external: true,
+            locked: false,
+            write: false,
+            apfs: false,
+            state: State::Ready(Some(ReadOnly::Requested)),
+            hint: String::new(),
+        };
+        let (before, during, never) = (entry("7.1"), entry("7.2"), entry("7.3"));
+        // Between the click and the start of the copy.
+        on_damage(&before);
+        assert!(has_gaps(&before) && !has_gaps(&during));
+        let progress = Arc::new(Progress::default());
+        *CURRENT.lock().unwrap() = Some((during.label.clone(), progress.clone()));
+        on_damage(&never);
+        assert_eq!(progress.why_doubt(), None);
+        on_damage(&during);
+        assert_eq!(progress.why_doubt(), Some(about_gaps()));
+        CURRENT.lock().unwrap().take();
+        let damaged = Entry { state: State::Ready(Some(ReadOnly::ListDamaged)), ..entry("7.4") };
+        assert!(has_gaps(&damaged));
     }
 
     #[test]

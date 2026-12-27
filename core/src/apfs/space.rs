@@ -242,6 +242,8 @@ pub(super) struct Space {
     reserved: Ranges,
     /// Where to look for free blocks next.
     next: [u64; 2],
+    /// Blocks that were freed by this change or a later one must keep what is in them, because somebody still reads it.
+    pub hold: Option<u64>,
 }
 
 impl Space {
@@ -332,6 +334,7 @@ impl Space {
             fresh: Ranges::default(),
             reserved: Ranges::default(),
             next: [0, 0],
+            hold: None,
             raw,
         };
         s.check_lists(chunks, per_list as usize)?;
@@ -602,6 +605,7 @@ impl Space {
     /// on the disk does not need. `xid` is the number of the running change.
     pub fn recycle(&mut self, xid: u64, now: bool) -> Result<()> {
         let until = xid.saturating_sub(if now { 1 } else { PATIENCE });
+        let until = self.hold.map_or(until, |first| until.min(first.saturating_sub(1)));
         loop {
             let mut left = self.most_chunks().saturating_sub(self.bits.len());
             let (bits, chunk) = (&self.bits, self.chunk);

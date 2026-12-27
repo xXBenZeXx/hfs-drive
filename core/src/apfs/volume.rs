@@ -2,17 +2,24 @@
 
 use super::blocks::{Blocks, Vault, kind};
 use super::container::{Container, Header, date};
-use super::tree::{ObjectMap, Tree};
+use super::names::LENGTH_BITS;
+use super::rescue::Rescue;
+use super::tree::{ObjectMap, Record, Tree};
 use crate::bytes::*;
 use crate::crypt::{Key, UNIT};
 use crate::decmpfs::{self, Compressed, Fork};
 use crate::error::{Error, Result};
+use crate::rescue::{Ask, LOST, Trouble};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Number of the top folder.
 pub(super) const ROOT: u64 = 2;
+/// The folder with deleted files that somebody still used.
+pub(super) const PRIVATE: u64 = 3;
 /// Added to all numbers on a system volume that belongs together with a data volume.
-const SYSTEM_NUMBERS: u64 = 0x0800_0000_0000_0000;
+pub(super) const SYSTEM_NUMBERS: u64 = 0x0800_0000_0000_0000;
 
 // Properties of a volume that change how it has to be read.
 pub(super) const CASE_INSENSITIVE: u64 = 0x1;
@@ -72,6 +79,17 @@ pub(super) fn owner(key: &[u8]) -> (u64, u8) {
     (v & 0x0FFF_FFFF_FFFF_FFFF, (v >> 60) as u8)
 }
 
+/// Something to compare, so that all records of a volume are in their order. The length of a name does not matter, only its
+/// number and then its letters. On some volumes, names have no numbers.
+pub(super) fn order(key: &[u8], has_numbers: bool) -> ((u64, u8), u64, &[u8]) {
+    let owner = owner(key);
+    match owner.1 {
+        NAME if has_numbers && key.len() >= 12 => (owner, (le32(key, 8) >> LENGTH_BITS).into(), &key[12..]),
+        NAME | ATTRIBUTE => (owner, 0, key.get(10..).unwrap_or_default()),
+        _ => (owner, if key.len() >= 16 { le64(key, 8) } else { 0 }, &[]),
+    }
+}
+
 /// Text on disk may end with a zero.
 pub(super) fn text(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -84,6 +102,11 @@ pub struct Child {
     pub name: String,
     pub id: u64,
     pub folder: bool,
+}
+
+impl Child {
+    /// The kind of an entry that is a folder.
+    pub(super) const FOLDER: u16 = 4;
 }
 
 /// Everything about a file or folder except its name and contents.
@@ -106,7 +129,7 @@ pub struct Inode {
     /// A Mac was interrupted while the size changed. Contents behind the end have to go first.
     pub(super) is_unfinished: bool,
     unpacked: Option<u64>,
-    /// How many names a file has.
+    /// How many names a file has, and how many entries a folder.
     names: u32,
 }
 
@@ -138,6 +161,14 @@ impl Inode {
     }
     pub fn has_several_names(&self) -> bool {
         !self.is_folder() && self.names > 1
+    }
+
+    /// A folder of which only the name is known, or not even that.
+    fn of_lost_folder(id: u64, parent: u64) -> Inode {
+        let mut v = [0; 92];
+        put_le64(&mut v, 0, parent);
+        put_le16(&mut v, 80, 0o040755);
+        Inode::parse(id, &v).expect("a description without fields")
     }
 
     pub(super) fn parse(id: u64, v: &[u8]) -> Result<Inode> {
@@ -347,6 +378,24 @@ pub struct Volume {
     /// Only if the volume is encrypted.
     pub(super) vault: Option<Arc<Vault>>,
     pub root: u64,
+    /// What is left of the tree, if it is damaged.
+    pub(super) rescue: Option<Arc<Rescue>>,
+    /// Number of the backup, see [`Moment`](super::files::Moment).
+    nth: u64,
+}
+
+thread_local! {
+    /// What this thread could not read in the trees, by the number of the backup.
+    static TROUBLES: RefCell<BTreeMap<u64, Trouble>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What went wrong in the trees on this thread since the last call.
+pub(super) fn take_troubles() -> BTreeMap<u64, Trouble> {
+    TROUBLES.take()
+}
+
+pub(super) fn has_troubles() -> bool {
+    TROUBLES.with_borrow(|t| !t.is_empty())
 }
 
 impl Volume {
@@ -366,6 +415,61 @@ impl Volume {
             return Err(Error::Encrypted);
         }
         Volume::with(blocks, head, map, vault)
+    }
+
+    /// The same if [`open`](Self::open) fails because of damage.
+    pub(super) fn open_rest(container: &Container, index: usize, key: Option<&Key>, ask: &Ask) -> Result<Volume> {
+        let head = container.volume(index)?;
+        Volume::check(&head)?;
+        let blocks = &container.blocks;
+        let key = key.filter(|k| head.is_encrypted() && k.is_for(&head.uuid()));
+        let vault = key.map(|k| Arc::new(Vault::new(k, blocks.size())));
+        if head.is_encrypted() && vault.is_none() {
+            return Err(Error::Encrypted);
+        }
+        let map = ObjectMap::open(blocks, le64(&head.0, 128), container.xid(), vault.clone())?;
+        Volume::with_rest(blocks, head, map, vault, ask)
+    }
+
+    fn with_rest(
+        blocks: &Arc<Blocks>,
+        head: Header,
+        map: ObjectMap,
+        vault: Option<Arc<Vault>>,
+        ask: &Ask,
+    ) -> Result<Volume> {
+        let map = Arc::new(map);
+        let tree = Tree::unusable(blocks, &map);
+        let v = Volume::of(blocks, head, map, tree, None, vault);
+        Ok(v.with_rescue(v.search(ask)?))
+    }
+
+    /// The number of the root of the tree with all files and folders.
+    pub(super) fn files(&self) -> u64 {
+        le64(&self.head.0, 136)
+    }
+
+    /// Finds everything that is left of the tree.
+    pub(super) fn search(&self, ask: &Ask) -> Result<Rescue> {
+        if self.features() & SEALED != 0 || le32(&self.head.0, 116) & PHYSICAL != 0 {
+            return Err(Error::Unsupported("the nodes of this volume are found in another way".into()));
+        }
+        Rescue::new(self, ask)
+    }
+
+    pub(super) fn with_rescue(&self, found: Rescue) -> Volume {
+        Volume { root: found.root, rescue: Some(Arc::new(found)), ..self.clone() }
+    }
+
+    /// The same with what was already found for another state of the volume. Only the part of the tree that is still in
+    /// order can be different by now, and that one always comes first.
+    pub(super) fn with_rescue_of(&self, other: &Volume) -> Volume {
+        Volume { root: other.root, rescue: other.rescue.clone(), ..self.clone() }
+    }
+
+    /// The volume as it is on the disk, for a search. Changes that happen meanwhile do not matter for it.
+    pub(super) fn on_disk(&self) -> Volume {
+        Volume { map: Arc::new(self.map.on_disk()), ..self.clone() }
     }
 
     /// Whether somebody with this key may see what is in the volume.
@@ -396,12 +500,35 @@ impl Volume {
             _ => Some(Volume::tree(blocks, &map, le64(&head.0, 1032), le32(&head.0, 1040))?),
         };
         let tree = Volume::tree(blocks, &map, le64(&head.0, 136), le32(&head.0, 116))?;
-        let mut v = Volume { blocks: blocks.clone(), head, map, tree, used: None, changed: false, extents, vault, root: ROOT };
+        let mut v = Volume::of(blocks, head, map, tree, extents, vault);
         if let Err(Error::NotFound) = v.inode(ROOT) {
             v.root |= SYSTEM_NUMBERS;
             v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
         }
         Ok(v)
+    }
+
+    fn of(
+        blocks: &Arc<Blocks>,
+        head: Header,
+        map: Arc<ObjectMap>,
+        tree: Tree,
+        extents: Option<Tree>,
+        vault: Option<Arc<Vault>>,
+    ) -> Volume {
+        Volume {
+            blocks: blocks.clone(),
+            head,
+            map,
+            tree,
+            used: None,
+            changed: false,
+            extents,
+            vault,
+            root: ROOT,
+            rescue: None,
+            nth: 0,
+        }
     }
 
     fn tree(blocks: &Arc<Blocks>, map: &Arc<ObjectMap>, oid: u64, kind: u32) -> Result<Tree> {
@@ -414,16 +541,32 @@ impl Volume {
         oid == 0 || kind & PHYSICAL == 0 || Tree::at(blocks, oid).is_ok()
     }
 
-    /// All snapshots, starting with the oldest one.
-    pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
-        let mut out = Vec::new();
+    /// All snapshots, starting with the oldest one. The second part says what could not be read, if there was anything.
+    pub fn snapshots(&self) -> (Vec<Snapshot>, Option<Error>) {
+        let (mut out, mut problem) = (Vec::new(), None);
+        if let Err(e) = self.find_snapshots(&mut out, &mut problem) {
+            problem = Some(e);
+        }
+        (out, problem)
+    }
+
+    fn find_snapshots(&self, out: &mut Vec<Snapshot>, problem: &mut Option<Error>) -> Result<()> {
         let oid = le64(&self.head.0, 152);
         if oid == 0 {
-            return Ok(out);
+            return Ok(());
         }
         let tree = Volume::tree(&self.blocks, &self.map, oid, le32(&self.head.0, 124))?;
-        let mut records = tree.from(|_| false)?;
-        while let Some(r) = records.next()? {
+        let mut records = tree.records();
+        for _ in 0..2 * MOST_SNAPSHOTS {
+            let r = match records.next() {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(e) => {
+                    // The next node can be good again.
+                    *problem = Some(e);
+                    continue;
+                }
+            };
             // Behind them, there is a list that is sorted by name.
             let (xid, SNAPSHOT) = owner(r.key()) else { break };
             let v = r.value();
@@ -434,14 +577,24 @@ impl Volume {
                 out.push(Snapshot { name: text(&v[50..]), created: date(le64(v, 16)), xid, superblock: le64(v, 8) });
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// The volume as it was at the time of a snapshot.
-    pub fn at(&self, snapshot: &Snapshot) -> Result<Volume> {
+    /// The volume as it was at the time of a snapshot, which is the backup with this number.
+    pub(super) fn at(&self, snapshot: &Snapshot, nth: u64, ask: &Ask) -> Result<Volume> {
         let head = Header::new(self.blocks.at(snapshot.superblock, kind::VOLUME)?)?;
         Volume::check(&head)?;
-        Volume::with(&self.blocks, head, self.map.as_of(snapshot.xid), self.vault.clone())
+        let map = || self.map.as_of(snapshot.xid);
+        let before = take_troubles();
+        let v = Volume::with(&self.blocks, Header(head.0.clone()), map(), self.vault.clone()).or_else(|e| match e {
+            Error::Corrupt(_) | Error::Io(_) => {
+                Volume::with_rest(&self.blocks, head, map(), self.vault.clone(), ask).map_err(|_| e)
+            }
+            e => Err(e),
+        });
+        // Whatever went wrong is solved now, or it is the result. It has nothing to do with the volume as it is today.
+        TROUBLES.set(before);
+        Ok(Volume { nth, ..v? })
     }
 
     pub fn header(&self) -> &Header {
@@ -456,46 +609,102 @@ impl Volume {
         self.features() & CASE_INSENSITIVE == 0
     }
 
-    /// Goes through all records of one kind that belong to an object.
-    pub(super) fn each(&self, id: u64, kind: u8, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
-        let mut records = self.tree.from(|k| owner(k) < (id, kind))?;
-        while let Some(r) = records.next()? {
+    /// Volumes that treat some names as equal keep a number in front of every name.
+    pub(super) fn has_numbers(&self) -> bool {
+        self.features() & (CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE) != 0
+    }
+
+    /// Remembers if something is wrong with the tree.
+    fn noted<T>(&self, r: Result<T>) -> Result<T> {
+        if matches!(r, Err(Error::Corrupt(_) | Error::Io(_))) && self.rescue.is_none() {
+            TROUBLES.with_borrow_mut(|t| t.entry(self.nth).or_insert(Trouble::None).note(&r));
+        }
+        r
+    }
+
+    /// Goes through all records of one kind that belong to an object. If the tree is damaged, it can happen that some
+    /// of them are missing. Then this returns true.
+    pub(super) fn each(&self, id: u64, kind: u8, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<bool> {
+        if let Some(r) = &self.rescue {
+            // Where the way through the tree is still in order, nothing can be missing.
+            return match self.all_of(id, kind) {
+                Ok(all) => all.iter().try_for_each(|r| f(r.key(), r.value())).map(|()| false),
+                Err(_) => Ok(r.each(self, id, kind, f)? || !r.is_sure()),
+            };
+        }
+        let mut records = self.noted(self.tree.from(|k| owner(k) < (id, kind)))?;
+        while let Some(r) = self.noted(records.next())? {
             if owner(r.key()) != (id, kind) {
                 break;
             }
             f(r.key(), r.value())?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// The same if all of them can be found in the tree.
+    fn all_of(&self, id: u64, kind: u8) -> Result<Vec<Record>> {
+        if !self.tree.has_root {
+            return Err(damaged("the tree has no root"));
+        }
+        let (mut out, mut records) = (Vec::new(), self.tree.from(|k| owner(k) < (id, kind))?);
+        while let Some(r) = records.next()?.filter(|r| owner(r.key()) == (id, kind)) {
+            out.push(r);
+        }
+        Ok(out)
     }
 
     pub fn inode(&self, id: u64) -> Result<Inode> {
-        match self.tree.last(|k| owner(k) <= (id, INODE))? {
+        if let Some(r) = &self.rescue {
+            if let Some(known) = self.all_of(id, INODE).ok().and_then(|all| Inode::parse(id, all.first()?.value()).ok()) {
+                return Ok(known);
+            }
+            let above = r.above(id).or((id == self.root).then_some(1));
+            return match (r.inode(self, id), above) {
+                (Err(_) | Ok(None), Some(above)) => Ok(Inode::of_lost_folder(id, above)),
+                (found, _) => found?.ok_or(Error::NotFound),
+            };
+        }
+        match self.noted(self.tree.last(|k| owner(k) <= (id, INODE)))? {
             Some(r) if owner(r.key()) == (id, INODE) => Inode::parse(id, r.value()),
             _ => Err(Error::NotFound),
         }
     }
 
-    /// Everything in a folder, in no particular order.
+    /// Everything in a folder, in no particular order. Fails if something is missing.
     pub fn children(&self, folder: u64) -> Result<Vec<Child>> {
-        const FOLDER: u16 = 4;
-        // Volumes that treat some names as equal keep a hash in front of every name.
-        let start = if self.features() & (CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE) != 0 { 12 } else { 10 };
-        let mut out = Vec::new();
-        self.each(folder, NAME, |k, v| {
-            if k.len() < start || v.len() < 18 {
-                return Err(damaged("impossible entry in a folder"));
+        let (list, is_whole) = self.list(folder)?;
+        if is_whole { Ok(list) } else { Err(damaged("a folder is not complete")) }
+    }
+
+    /// Everything in a folder that is left, in no particular order. The second part is false if something is missing.
+    pub fn list(&self, folder: u64) -> Result<(Vec<Child>, bool)> {
+        let start = if self.has_numbers() { 12 } else { 10 };
+        let (mut out, mut has_bad_entries) = (Vec::new(), false);
+        let can_be_missing = self.each(folder, NAME, |k, v| {
+            if k.len() >= start && v.len() >= 18 {
+                out.push(Child { name: text(&k[start..]), id: le64(v, 0), folder: le16(v, 16) & 0xF == Child::FOLDER });
+            } else if self.rescue.is_some() {
+                has_bad_entries = true;
+            } else {
+                return self.noted(Err(damaged("impossible entry in a folder")));
             }
-            let folder = le16(v, 16) & 0xF == FOLDER;
-            out.push(Child { name: text(&k[start..]), id: le64(v, 0), folder });
             Ok(())
         })?;
-        Ok(out)
+        let Some(r) = &self.rescue else { return Ok((out, true)) };
+        out.extend_from_slice(r.others(folder));
+        // Every folder knows how many entries it has. The one for lost folders is not one of them.
+        let wanted = r.inode(self, folder).ok().flatten().map(|i| i.names as usize);
+        let count = out.iter().filter(|c| c.id != LOST.into()).count();
+        let is_known = !can_be_missing && !has_bad_entries;
+        let is_whole = is_known || folder == LOST.into() || wanted.is_some_and(|n| count >= n);
+        Ok((out, is_whole))
     }
 
     pub fn attribute(&self, id: u64, name: &str) -> Result<Option<Attribute>> {
         const LARGE: u16 = 1;
         let mut found = None;
-        self.each(id, ATTRIBUTE, |k, v| {
+        let can_be_missing = self.each(id, ATTRIBUTE, |k, v| {
             if k.len() < 10 || v.len() < 4 {
                 return Err(damaged("impossible attribute"));
             }
@@ -505,6 +714,7 @@ impl Volume {
             Ok(())
         })?;
         Ok(match found {
+            None if can_be_missing => return Err(damaged("an attribute can be missing")),
             None => None,
             Some((false, data)) => Some(Attribute::Small(data)),
             Some((true, data)) if data.len() >= 16 => {

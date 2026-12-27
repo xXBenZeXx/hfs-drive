@@ -7,11 +7,12 @@ use crate::bytes::*;
 use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::{ID_CATALOG, ID_ROOT, ID_ROOT_PARENT, SIG_HFS_PLUS, SIG_HFS_STANDARD, windows_date};
-use crate::fs::{BACKSLASH, Entry, Info, VolumeInfo, split};
+use crate::fs::{BACKSLASH, Entry, Info, Listing, VolumeInfo, number_of, split};
 use crate::names;
+use crate::rescue::{Got, LOST, LOST_NAME, MANY, SUSPICIOUS, folder_name, read_patiently};
 use crate::unicode;
 use crate::volume::ReadOnly;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Where the header of the volume is, and how long.
@@ -28,6 +29,9 @@ const LEAF: u8 = 0xFF;
 const INDEX_HEADER: u8 = 1;
 const FOLDER: u8 = 1;
 const FILE: u8 = 2;
+/// These lead from the number of an item to its folder and its name. Files do not always have one.
+const FOLDER_THREAD: u8 = 3;
+const FILE_THREAD: u8 = 4;
 
 /// Property of the Finder: the item is hidden.
 const INVISIBLE: u16 = 0x4000;
@@ -58,8 +62,19 @@ struct Item {
     info: Info,
     /// The first pieces of a file. If there are more, they are in a list of their own.
     runs: [Run; 3],
-    /// Numbers of everything in a folder.
+    /// Numbers of everything in a folder, and how many there should be, if that is known.
     children: Vec<u32>,
+    count: Option<u16>,
+    /// Only the name of the file is left.
+    is_lost: bool,
+}
+
+impl Item {
+    /// An item of which only the name is known.
+    fn named(id: u32, folder: bool, parent: u32, name: Vec<u16>) -> Item {
+        let info = Info { id: id.into(), folder, ..Info::default() };
+        Item { parent, name, info, runs: Default::default(), children: Vec::new(), count: None, is_lost: !folder }
+    }
 }
 
 pub struct FileSystem {
@@ -97,29 +112,74 @@ fn name_key(name: &[u16]) -> Vec<u16> {
     unicode::fold(&unicode::decompose(name))
 }
 
-/// The records in all leaves of an index, in their order. If a leaf cannot be reached, `is_damaged` is set, and
-/// everything around it is still there.
-fn records<'a>(tree: &'a [u8], is_damaged: &mut bool) -> Result<Vec<(&'a [u8], &'a [u8])>> {
-    let node = |n: u32| tree.get((n as usize).checked_mul(NODE)?..)?.get(..NODE);
-    let head = node(0).filter(|h| h[8] == INDEX_HEADER && usize::from(be16(h, RECORDS + 18)) == NODE);
-    let head = head.ok_or_else(|| damaged("an index has no start"))?;
-    // The leaves are a chain, and it can be followed from both ends.
-    let mut seen = HashSet::new();
-    let mut follow = |first: usize, next: usize| {
-        let (mut at, mut found) = (be32(head, RECORDS + first), Vec::new());
-        while at != 0 {
-            let Some(leaf) = node(at).filter(|n| n[8] == LEAF && seen.insert(at)) else { return (found, false) };
-            found.push(leaf);
-            at = be32(leaf, next);
-        }
-        (found, true)
-    };
-    let (mut leaves, is_whole) = follow(10, 0);
-    if !is_whole {
-        *is_damaged = true;
-        let (rest, _) = follow(14, 4);
-        leaves.extend(rest.into_iter().rev());
+/// Which nodes of an index are in use. Nothing if its map is damaged.
+fn used_nodes(tree: &[u8], head: &[u8]) -> Option<HashSet<u32>> {
+    let (total, free) = (be32(head, RECORDS + 22), be32(head, RECORDS + 26));
+    // The map is the third record at the start. If it is too small, there are more nodes for it.
+    let mut map = head.get(usize::from(be16(head, NODE - 6))..NODE - 8)?.to_vec();
+    let mut next = be32(head, 0);
+    while next != 0 && map.len() < tree.len() {
+        let more = tree.get((next as usize).checked_mul(NODE)?..)?.get(..NODE)?;
+        map.extend_from_slice(&more[RECORDS..NODE - 4]);
+        next = be32(more, 0);
     }
+    let is_used = |n: &u32| map.get((n / 8) as usize).is_some_and(|b| b & 0x80 >> (n % 8) != 0);
+    let used: HashSet<u32> = (0..total.min((tree.len() / NODE) as u32)).filter(is_used).collect();
+    (used.len() as u32 == total.checked_sub(free)?).then_some(used)
+}
+
+/// The records in all leaves of an index. If something is wrong with it, `is_damaged` is set, and everything that is
+/// left is still there.
+fn records<'a>(tree: &'a [u8], is_damaged: &mut bool) -> Vec<(&'a [u8], &'a [u8])> {
+    let node = |n: u32| tree.get((n as usize).checked_mul(NODE)?..)?.get(..NODE);
+    let leaf = |n: u32| node(n).filter(|n| n[8] == LEAF);
+    let all = || (1..(tree.len() / NODE) as u32).filter(|&n| leaf(n).is_some());
+    // The leaves are a chain, and it can be followed from both ends. Every one of them knows both of its neighbours.
+    let (forward, back) = (0, 4);
+    let link = |n: u32, way: usize| leaf(n).map_or(0, |l| be32(l, way));
+    let follow = |from: u32, way: usize| {
+        let mut chain: Vec<u32> = Vec::new();
+        let mut at = from;
+        while leaf(at).is_some() && chain.len() < tree.len() / NODE {
+            if chain.last().is_some_and(|&before| link(at, forward + back - way) != before) {
+                break;
+            }
+            chain.push(at);
+            at = link(at, way);
+        }
+        let is_whole = at == 0;
+        (chain, is_whole)
+    };
+    let head = node(0).filter(|h| h[8] == INDEX_HEADER && usize::from(be16(h, RECORDS + 18)) == NODE);
+    let (mut numbers, is_whole);
+    if let Some(h) = head {
+        let (first, last) = (be32(h, RECORDS + 10), be32(h, RECORDS + 14));
+        let ends_well;
+        (numbers, ends_well) = follow(first, forward);
+        is_whole = ends_well && numbers.last().copied().unwrap_or(0) == last && link(first, back) == 0;
+        if !is_whole {
+            numbers.extend(follow(last, back).0.into_iter().rev());
+            // Some could still be between two damaged ones.
+            if let Some(used) = used_nodes(tree, h) {
+                numbers.extend(all().filter(|n| used.contains(n)));
+            }
+        }
+    } else {
+        // Now nobody knows which leaves are only the remains of older lists. The longest chain is right, and so are
+        // the ones with the first and the last leaf.
+        let is_first = |n: &u32| link(link(*n, back), forward) != *n;
+        let chains: Vec<Vec<u32>> = all().filter(is_first).map(|n| follow(n, forward).0).collect();
+        let longest = |is_wanted: &dyn Fn(&[u32]) -> bool| chains.iter().filter(|c| is_wanted(c)).max_by_key(|c| c.len());
+        let has_top = |c: &[u32]| leaf(c[0]).is_some_and(|l| be32(l, back) == 0 && be32(l, RECORDS + 2) == ID_ROOT_PARENT);
+        let has_end = |c: &[u32]| link(c[c.len() - 1], forward) == 0;
+        let right = [longest(&|_| true), longest(&has_top), longest(&has_end)];
+        numbers = right.into_iter().flatten().flatten().copied().collect();
+        is_whole = false;
+    }
+    *is_damaged |= !is_whole;
+    let mut seen = HashSet::new();
+    numbers.retain(|&n| seen.insert(n));
+    let leaves = numbers.into_iter().filter_map(leaf);
     let mut out = Vec::new();
     for n in leaves {
         let count = usize::from(be16(n, 10));
@@ -141,7 +201,7 @@ fn records<'a>(tree: &'a [u8], is_damaged: &mut bool) -> Result<Vec<(&'a [u8], &
             }
         }
     }
-    Ok(out)
+    out
 }
 
 impl FileSystem {
@@ -171,25 +231,49 @@ impl FileSystem {
             is_damaged: false,
         };
         let list = fs.special_file(&h[130..146], None)?;
-        fs.read_pieces(&list)?;
+        fs.read_pieces(&list);
         let list = fs.special_file(&h[146..162], Some(ID_CATALOG))?;
         fs.read_items(&list)?;
         Ok(fs)
     }
 
     /// Reads one of the two indexes: its size and its first pieces are in the header.
-    fn special_file(&self, b: &[u8], id: Option<u32>) -> Result<Vec<u8>> {
+    fn special_file(&mut self, b: &[u8], id: Option<u32>) -> Result<Vec<u8>> {
         let size = u64::from(be32(b, 0));
         if size > u64::from(self.blocks) * u64::from(self.bs) {
             return Err(damaged("an index is too large"));
         }
         let mut out = vec![0; size as usize];
-        self.read_runs(&self.all_runs(id, runs(&b[4..]), size)?, 0, &mut out)?;
+        // Without some of its pieces, everything in the others is still there.
+        let (runs, problem) = self.known_runs(id, runs(&b[4..]), size);
+        self.is_damaged |= problem.is_some();
+        if self.read_runs(&runs, 0, &mut out).is_err() {
+            // Only what is on the bad places is missing then, as long as the disk is still there.
+            let mut failures = 0;
+            let mut read = |i: usize| {
+                let r = self.read_runs(&runs, (i * NODE) as u64, &mut out[i * NODE..][..NODE]);
+                failures = if r.is_ok() { 0 } else { failures + 1 };
+                match r {
+                    Err(e) if failures >= SUSPICIOUS && self.header_now().is_err() => Err(e),
+                    r => Ok(if r.is_ok() { Got::All } else { Got::Nothing }),
+                }
+            };
+            let bad = read_patiently(size as usize / NODE, &mut read)?;
+            // Some disks only have trouble for a moment.
+            let mut is_bad = bad.len() >= MANY;
+            for i in if is_bad { Vec::new() } else { bad } {
+                is_bad |= read(i)? == Got::Nothing;
+            }
+            if is_bad {
+                self.header_now()?;
+                self.is_damaged = true;
+            }
+        }
         Ok(out)
     }
 
-    fn read_pieces(&mut self, list: &[u8]) -> Result<()> {
-        for (key, data) in records(list, &mut self.is_damaged)? {
+    fn read_pieces(&mut self, list: &[u8]) {
+        for (key, data) in records(list, &mut self.is_damaged) {
             if key.len() < 7 || data.len() < 12 {
                 self.is_damaged = true;
             } else if key[0] == 0 {
@@ -197,23 +281,26 @@ impl FileSystem {
                 self.more.insert((be32(key, 1), be16(key, 5)), runs(data));
             }
         }
-        Ok(())
     }
 
     fn read_items(&mut self, list: &[u8]) -> Result<()> {
         let roman: Vec<u16> = ROMAN.encode_utf16().collect();
-        let mut order = Vec::new();
-        for (key, data) in records(list, &mut self.is_damaged)? {
-            let name = key.get(5).and_then(|&n| key.get(6..6 + usize::from(n)));
-            let (Some(name), true) = (name, key.len() >= 6) else {
+        // Texts begin with their length.
+        let text = |b: &[u8]| -> Option<Vec<u16>> {
+            let name = b.get(1..1 + usize::from(*b.first()?))?;
+            Some(name.iter().map(|&c| if c < 0x80 { c.into() } else { roman[usize::from(c) - 0x80] }).collect())
+        };
+        let (mut order, mut threads) = (Vec::new(), Vec::new());
+        for (key, data) in records(list, &mut self.is_damaged) {
+            let Some(name) = key.get(5..).and_then(text) else {
                 self.is_damaged = true;
                 continue;
             };
-            let name: Vec<u16> =
-                name.iter().map(|&c| if c < 0x80 { c.into() } else { roman[usize::from(c) - 0x80] }).collect();
             let date = |at: usize| windows_date(be32(data, at));
+            let mut count = None;
             let (id, info, runs) = match data.first() {
                 Some(&FOLDER) if data.len() >= 70 => {
+                    count = Some(be16(data, 4));
                     let info = Info { folder: true, created: date(10), modified: date(14), ..Info::default() };
                     (be32(data, 6), Info { hidden: be16(data, 30) & INVISIBLE != 0, ..info }, Default::default())
                 }
@@ -222,8 +309,10 @@ impl FileSystem {
                     let (size, allocated) = (be32(data, 26).into(), be32(data, 30).into());
                     (be32(data, 20), Info { size, allocated, read_only: data[2] & LOCKED != 0, ..info }, runs(&data[74..]))
                 }
-                // These lead from a number to a name, which is not needed here.
-                Some(3 | 4) => continue,
+                Some(&(FOLDER_THREAD | FILE_THREAD)) => {
+                    threads.push((be32(key, 1), data));
+                    continue;
+                }
                 _ => {
                     self.is_damaged = true;
                     continue;
@@ -236,20 +325,38 @@ impl FileSystem {
                 self.is_damaged = true;
                 continue;
             }
-            self.items.insert(id, Item { parent, name, info, runs, children: Vec::new() });
+            self.items.insert(id, Item { parent, name, info, runs, children: Vec::new(), count, is_lost: false });
             order.push(id);
         }
-        let root = self.items.get(&ID_ROOT).filter(|r| r.info.folder).ok_or_else(|| damaged("the top folder is missing"))?;
-        self.label = names::to_windows(&root.name);
+        if order.is_empty() {
+            return Err(damaged("nothing is left of the list of files"));
+        }
+        if self.is_damaged {
+            // If the first record of an item is lost, the second one can still bring it back.
+            for (id, data) in threads {
+                let found = data.get(10..14).map(|p| be32(p, 0)).zip(data.get(14..).and_then(text));
+                let Some((parent, name)) = found.filter(|(_, name)| !name.is_empty()) else { continue };
+                if !self.items.contains_key(&id) && (id == ID_ROOT) == (parent == ID_ROOT_PARENT) {
+                    self.items.insert(id, Item::named(id, data[0] == FOLDER_THREAD, parent, name));
+                    order.push(id);
+                }
+            }
+        }
+        if !self.items.get(&ID_ROOT).is_some_and(|r| r.info.folder) {
+            if !self.is_damaged {
+                return Err(damaged("the top folder is missing"));
+            }
+            // The header knows the name as well.
+            let name = text(&self.header[36..64]).unwrap_or_default();
+            self.items.insert(ID_ROOT, Item::named(ID_ROOT, true, ID_ROOT_PARENT, name));
+        }
+        self.label = names::to_windows(&self.items[&ID_ROOT].name);
+        self.collect_the_rest(&mut order);
 
         let mut folders: HashMap<u32, Vec<(u32, Vec<u16>)>> = HashMap::new();
         for id in order.into_iter().filter(|&id| id != ID_ROOT) {
             let item = &self.items[&id];
-            if self.items.get(&item.parent).is_some_and(|p| p.info.folder) {
-                folders.entry(item.parent).or_default().push((id, names::to_windows(&item.name)));
-            } else {
-                self.is_damaged = true;
-            }
+            folders.entry(item.parent).or_default().push((id, names::to_windows(&item.name)));
         }
         for (folder, mut list) in folders {
             // Names without replaced characters keep precedence.
@@ -263,6 +370,25 @@ impl FileSystem {
             }
         }
         Ok(())
+    }
+
+    /// Some folders still have their contents, but nobody knows any more where they were.
+    fn collect_the_rest(&mut self, order: &mut Vec<u32>) {
+        let is_folder = |id: &u32| self.items.get(id).is_some_and(|i| i.info.folder);
+        let parents = order.iter().filter(|&&id| id != ID_ROOT).map(|id| self.items[id].parent);
+        let lost: BTreeSet<u32> = parents.filter(|p| !is_folder(p)).collect();
+        if lost.is_empty() {
+            return;
+        }
+        self.is_damaged = true;
+        let mut add = |id: u32, parent: u32, name: &str| {
+            // The number can belong to a file, which cannot be right either.
+            if self.items.insert(id, Item::named(id, true, parent, name.encode_utf16().collect())).is_none() {
+                order.push(id);
+            }
+        };
+        lost.into_iter().for_each(|id| add(id, LOST, &folder_name(id.into())));
+        add(LOST, ID_ROOT, LOST_NAME);
     }
 
     /// Old Macs note dates in the time of the place where they are. `utc` turns them into what they mean.
@@ -339,6 +465,9 @@ impl FileSystem {
     pub fn open_item(&self, path: &[u16]) -> Result<(Handle, Info)> {
         let (id, path) = self.locate(path)?;
         let item = self.item(id);
+        if item.is_lost {
+            return Err(damaged("only the name of a file is left"));
+        }
         let runs = self.all_runs(Some(id), item.runs, item.info.size)?;
         Ok((Handle { id, runs, path }, item.info.clone()))
     }
@@ -356,8 +485,13 @@ impl FileSystem {
         Some(self.item(h.id)).filter(|i| i.info.folder).ok_or(Error::NotADirectory)
     }
 
-    pub fn list(&self, h: &Handle) -> Result<Vec<Entry>> {
-        Ok(self.folder(h)?.children.iter().map(|&id| self.entry_of(id)).collect())
+    pub fn list(&self, h: &Handle) -> Result<Listing> {
+        let folder = self.folder(h)?;
+        let entries = folder.children.iter().map(|&id| self.entry_of(id)).collect();
+        // Every folder knows how many items it has. The one for lost folders is not one of them.
+        let count = folder.children.iter().filter(|&&id| id != LOST).count();
+        let is_whole = !self.is_damaged || h.id == LOST || folder.count.is_some_and(|n| count >= n.into());
+        Ok(Listing { entries, is_whole })
     }
 
     pub fn entry(&self, h: &Handle, name: &[u16]) -> Result<Entry> {
@@ -373,23 +507,29 @@ impl FileSystem {
 
     /// All pieces of a file with a certain size. Without a number, there can only be the first three.
     fn all_runs(&self, id: Option<u32>, first: [Run; 3], size: u64) -> Result<Vec<Run>> {
+        let (runs, problem) = self.known_runs(id, first, size);
+        problem.map_or(Ok(runs), Err)
+    }
+
+    /// The same up to the first piece that is missing.
+    fn known_runs(&self, id: Option<u32>, first: [Run; 3], size: u64) -> (Vec<Run>, Option<Error>) {
         let needed = size.div_ceil(self.bs.into());
         let (mut out, mut known, mut next) = (Vec::new(), 0u64, Some(first));
         while known < needed {
             let before = known;
             for (start, count) in next.into_iter().flatten().take_while(|r| r.1 != 0) {
                 if u32::from(start) + u32::from(count) > self.blocks.into() {
-                    return Err(damaged("a file lies outside of the volume"));
+                    return (out, Some(damaged("a file lies outside of the volume")));
                 }
                 out.push((start, count));
                 known += u64::from(count);
             }
             if known == before {
-                return Err(damaged("pieces of a file are missing"));
+                return (out, Some(damaged("pieces of a file are missing")));
             }
             next = id.and_then(|id| self.more.get(&(id, u16::try_from(known).ok()?))).copied();
         }
-        Ok(out)
+        (out, None)
     }
 
     fn read_runs(&self, runs: &[Run], off: u64, buf: &mut [u8]) -> Result<()> {
@@ -441,6 +581,10 @@ impl FileSystem {
     pub fn is_still_there(&self) -> Result<bool> {
         let lasting = |h: &[u8; HEADER]| (be16(h, 0), be32(h, 2), be16(h, 18), be32(h, 20));
         Ok(lasting(&self.header_now()?) == lasting(&self.header))
+    }
+
+    pub fn stamp(&self) -> Result<u64> {
+        Ok(number_of(&self.header_now()?))
     }
 
     /// Whether somebody else has written to the volume since it was opened.

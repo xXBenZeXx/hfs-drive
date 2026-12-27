@@ -68,7 +68,7 @@ fn has(fs: &FileSystem, path: &str, data: &[u8]) {
 
 fn names(fs: &FileSystem, folder: &str) -> Vec<String> {
     let (h, _) = fs.open(&w(folder)).unwrap();
-    let mut list: Vec<String> = fs.list(&h).unwrap().iter().map(|e| s(&e.name)).collect();
+    let mut list: Vec<String> = fs.list(&h).unwrap().entries.iter().map(|e| s(&e.name)).collect();
     list.sort();
     list
 }
@@ -766,7 +766,8 @@ fn damaged_snapshots_do_not_hide_the_rest() {
     let fs = open(disk, 0).unwrap();
     assert!(fs.warning().is_some());
     let latest = format!("{}.previous", DATES[2]);
-    assert_eq!(names(&fs, "\\"), [&latest, "backup_manifest.plist"]);
+    let all = fs.list(&fs.open(&w("\\")).unwrap().0).unwrap();
+    assert_eq!((all.entries.len(), all.is_whole, fs.read_only()), (2, false, Some(ReadOnly::ListDamaged)));
     assert!(!info(&fs, &format!("\\{latest}")).hidden, "now it is the only one");
 
     // One superblock is damaged, then the other backups can still be read.
@@ -831,7 +832,7 @@ fn damaged_containers_do_no_harm() {
             opened += 1;
             for folder in ["\\", "\\a", "\\0", "\\4"] {
                 let Ok((h, _)) = fs.open(&w(folder)) else { continue };
-                for e in fs.list(&h).unwrap_or_default().into_iter().take(500) {
+                for e in fs.list(&h).map(|l| l.entries).unwrap_or_default().into_iter().take(500) {
                     let path = [&w(folder)[..], &w("\\")[..usize::from(folder.len() > 1)], &e.name].concat();
                     let Ok((h, _)) = fs.open(&path) else { continue };
                     let _ = fs.read(&h, 0, &mut [0; 6000]);

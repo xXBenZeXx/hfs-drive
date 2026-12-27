@@ -202,12 +202,19 @@ fn a_damaged_list() {
     let fs = open(bad);
     assert_eq!((fs.read_only(), count(&fs)), (Some(ReadOnly::OldDamaged), all));
 
-    // Without the top folder or the start of the list, there is nothing to show.
+    // Even without the top folder or the start of the list, there is something to show, but not without all of it.
     for at in [leaves[0], node(&good, 0).unwrap()] {
         let mut bad = good.clone();
         bad[at..at + 512].fill(0);
-        assert!(matches!(try_open(&MemDevice::new(bad)), Err(Error::Corrupt(_))));
+        let fs = open(bad);
+        assert_eq!(fs.volume_info().unwrap().label, open(good.clone()).volume_info().unwrap().label);
+        let now = count(&fs);
+        assert!(now > all - 20 && now <= all + 2, "{now} of {all}");
     }
+    // Nothing at all is left.
+    let mut bad = good.clone();
+    (1024 * 3..bad.len()).step_by(512).filter(|&at| good[at + 8] == 0xFF).for_each(|at| bad[at..at + 512].fill(0));
+    assert!(matches!(try_open(&MemDevice::new(bad)), Err(Error::Corrupt(_))));
     for (at, value) in [(18, 0xFFFF), (18, 0), (20, 1), (22, 0), (22, 700), (28, 0xFFFF)] {
         let mut bad = good.clone();
         put_be16(&mut bad, 1024 + at, value);
@@ -215,7 +222,8 @@ fn a_damaged_list() {
     }
 }
 
-/// The path of a folder without a name would be the one of the folder it is in, and a copy would never end.
+/// The path of a folder without a name would be the one of the folder it is in, and a copy would never end. But the
+/// name is there a second time.
 #[test]
 fn a_folder_without_a_name() {
     let mut bad = image("old");
@@ -226,7 +234,7 @@ fn a_folder_without_a_name() {
     let at = *places.iter().find(is_key).unwrap();
     bad[at - 1] = 0;
     let fs = open(bad);
-    assert_eq!((fs.names("\\Folder").len(), fs.read_only()), (0, Some(ReadOnly::OldDamaged)));
+    assert_eq!((fs.names("\\Folder"), fs.read_only()), (vec!["Inside".to_string()], Some(ReadOnly::OldDamaged)));
 }
 
 /// The place of a file cannot be right. Nobody gets the contents of others instead.
@@ -293,7 +301,7 @@ fn list_images() {
 
 fn walk_all(fs: &FileSystem, folder: &str, f: &mut dyn FnMut(&str, &Info)) {
     let (h, _) = fs.open(&w(&format!("{folder}\\"))).unwrap();
-    for e in fs.list(&h).unwrap() {
+    for e in fs.list(&h).unwrap().entries {
         let path = format!("{folder}\\{}", String::from_utf16_lossy(&e.name));
         f(&path, &e.info);
         if e.info.folder {

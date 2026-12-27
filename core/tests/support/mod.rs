@@ -7,6 +7,7 @@ pub mod blank;
 pub mod check;
 pub mod corestorage;
 pub mod crypt;
+pub mod damage;
 pub mod image;
 pub mod trouble;
 pub mod work;
@@ -173,7 +174,9 @@ impl Easy for $fs {
     }
     fn names(&self, path: &str) -> Vec<String> {
         let h = self.at(path);
-        let mut list: Vec<String> = self.list(&h).unwrap().iter().map(|e| s(&e.name)).collect();
+        let all = self.list(&h).unwrap();
+        assert!(all.is_whole, "{path}");
+        let mut list: Vec<String> = all.entries.iter().map(|e| s(&e.name)).collect();
         self.close(h).unwrap();
         list.sort();
         list

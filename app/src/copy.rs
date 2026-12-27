@@ -56,6 +56,8 @@ const SAME_TIME: u64 = 2 * SECOND;
 const OLDEST: u64 = 119_600_928_000_000_000;
 /// What macOS makes for itself on every drive: the index for its search, and notes about changes.
 const LEFT_OUT: [&str; 2] = [".Spotlight-V100", ".fseventsd"];
+/// Folders without a place are shown in this one.
+const LOST: &str = "lost+found";
 /// Marks a folder that is not complete, in every language of this program.
 const UNFINISHED: [&str; 2] = ["unfinished", "nicht fertig"];
 /// Marks a copy in which something is missing, because it could not be read or not yet.
@@ -171,6 +173,8 @@ pub enum Reason {
     NotWritten(u32),
     /// Too large for the format of the other drive.
     TooLarge,
+    /// The list of files is damaged, so something in this folder can be missing.
+    Gaps,
     /// The copy was wrong twice.
     Different,
     /// It had to wait until the others were done, and then it stopped.
@@ -502,6 +506,20 @@ fn items(folder: &Path, list: &mut Vec<Item>) -> io::Result<()> {
             return if code(&e) == ERROR_NO_MORE_FILES { Ok(()) } else { Err(e) };
         }
     }
+}
+
+/// The folder for everything that has lost its place. It appears as soon as damage to a drive turns out, which can be in the
+/// middle of a copy. And Windows remembers for some seconds what was in the top folder before.
+fn lost_folders(top: &Path) -> Option<Item> {
+    let path = top.join(LOST);
+    let about = fs::metadata(&path).ok().filter(|m| m.is_dir() && top.parent().is_none())?;
+    let (created, modified) = (about.creation_time(), about.last_write_time());
+    let name = LOST.encode_utf16().collect();
+    Some(Item { path, name, folder: true, size: 0, modified, created, attributes: about.file_attributes() })
+}
+
+fn has_lost_folders(list: &[Item]) -> bool {
+    list.iter().any(|i| i.folder && is(&i.name, LOST))
 }
 
 fn is(name: &[u16], text: &str) -> bool {
@@ -848,6 +866,7 @@ impl Copier<'_> {
         // What cannot be listed is noted later.
         let _ = self.ask(|| items(from, &mut list))?;
         let to = to.map(|t| Folder::new(t, self.target, None, &list));
+        let is_known = depth > 0 || has_lost_folders(&list);
         for item in list {
             self.go_on()?;
             if depth == 0 && self.is_unwanted(&item.name) {
@@ -875,6 +894,10 @@ impl Copier<'_> {
             s.all_bytes = s.all_bytes.saturating_add(size);
             s.all = s.all.saturating_add(work);
         }
+        if let Some(folder) = if is_known { None } else { lost_folders(from) } {
+            let there = to.as_ref().map(|t| t.place(&folder.name, "", None)).filter(|p| p.exists);
+            needed = needed.saturating_add(self.count(&folder.path, there.as_ref().map(|p| &*p.path), unit, 1)?);
+        }
         Ok(needed)
     }
 
@@ -886,12 +909,15 @@ impl Copier<'_> {
             if depth == 0 && list.is_empty() {
                 return Err(End::Unreadable(e));
             }
-            self.add(Problem { path: self.shown(from), folder: true, reason: Reason::Unreadable(code(&e)) });
+            let has_gaps = code(&e) == ERROR_FILE_CORRUPT && !list.is_empty();
+            let reason = if has_gaps { Reason::Gaps } else { Reason::Unreadable(code(&e)) };
+            self.add(Problem { path: self.shown(from), folder: true, reason });
         }
         let to = Rc::new(Folder::new(to, self.target, dates, &list));
         if depth == 0 {
             to.take(self.draft.file_name().unwrap_or_default().encode_wide().collect(), &[]);
         }
+        let is_known = depth > 0 || has_lost_folders(&list);
         for item in list {
             self.go_on()?;
             if depth == 0 && self.is_unwanted(&item.name) {
@@ -902,6 +928,9 @@ impl Copier<'_> {
             if let Tried::Later(known) = tried {
                 self.late.push(Late { item, to: to.clone(), depth: depth + 1, known });
             }
+        }
+        if let Some(folder) = if is_known { None } else { lost_folders(from) } {
+            self.copy_inside(&folder, &to, 1, false)?;
         }
         to.set_dates();
         Ok(())
@@ -1573,6 +1602,10 @@ pub fn describe(p: &Problem) -> String {
             "too large for the format of the drive it was copied to",
             "zu groß für das Format des Laufwerks, auf das kopiert wurde"
         ),
+        Reason::Gaps => t!(
+            "some files in this folder may be missing, because the list of files is damaged",
+            "in diesem Ordner fehlen vielleicht Dateien, weil die Liste der Dateien beschädigt ist"
+        ),
         Reason::Different => t!(
             "the copy was different from the original, so it was deleted",
             "die Kopie war anders als das Original und wurde deshalb gelöscht"
@@ -1619,6 +1652,12 @@ fn report(job: &Job, o: &Outcome, s: &Status, began: &str, left_out: bool) -> St
         "- Owners, permissions and tags of the Mac are not part of the copy. Neither is the second part of some old Mac files, the resource fork.\n",
         "- Besitzer, Rechte und Etiketten vom Mac gehören nicht zur Kopie, und auch nicht der zweite Teil mancher alten Mac-Dateien, der Resource Fork.\n",
     );
+    if o.doubt.is_some() && o.folder.join(LOST).is_dir() {
+        out += &t!(
+            "- In \"{LOST}\" are folders that have lost their name and their place.\n",
+            "- In „{LOST}“ liegen Ordner, die ihren Namen und ihren Platz verloren haben.\n",
+        );
+    }
     if left_out {
         out += &t!(
             "- The index that macOS makes for its search was left out.\n",

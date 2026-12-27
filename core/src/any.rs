@@ -7,11 +7,13 @@ use crate::corestorage::CoreStorage;
 use crate::crypt::Key;
 use crate::device::{BlockDevice, SameDisk, SubDevice};
 use crate::error::{Error, Result};
-use crate::fs::{self, Basics, Entry, Info, VolumeInfo};
+use crate::fs::{self, Basics, Entry, Info, Listing, VolumeInfo};
 use crate::old_hfs;
 use crate::partition::{self, Content, Partition};
+use crate::rescue::Searching;
 use crate::volume::{ReadOnly, Volume};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// A partition that can hold several volumes, and encrypted ones.
 pub enum Container {
@@ -87,8 +89,13 @@ impl Container {
 
     /// Opens a volume. Without the key, this leads to [`Error::Encrypted`] if it needs one.
     pub fn open_volume(&self, number: usize, key: Option<&Key>, write: bool) -> Result<FileSystem> {
+        self.open_volume_with(number, key, write, &Searching::default())
+    }
+
+    /// The same for somebody who wants to know whether it takes longer, because a list of files is damaged.
+    pub fn open_volume_with(&self, number: usize, key: Option<&Key>, write: bool, searching: &Searching) -> Result<FileSystem> {
         match self {
-            Container::Apfs(_, dev, _) if !write => FileSystem::only_for_reading(dev.clone(), number, key),
+            Container::Apfs(_, dev, _) if !write => FileSystem::only_for_reading(dev.clone(), number, key, searching),
             Container::Apfs(_, dev, shared) => {
                 let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
                 // Maybe the key was not known yet the last time, and that can make a difference.
@@ -99,18 +106,26 @@ impl Container {
                         Ok(s) => shared.insert(s).clone(),
                         // Something in it is unknown or damaged. Reading may still work.
                         Err(e) => {
-                            let fs = apfs::FileSystem::open_volume(dev.clone(), number, key)?;
+                            let fs = apfs::FileSystem::open_volume(dev.clone(), number, key, searching)?;
                             return Ok(FileSystem::Apfs(fs.with_warning(e.to_string()), Some(ReadOnly::ApfsSpecial)));
                         }
                     },
                 };
-                let fs = apfs::FileSystem::open_shared(&s, number, key)?;
-                let refused = fs.refused().is_some().then_some(ReadOnly::ApfsSpecial);
-                Ok(FileSystem::Apfs(fs, refused))
+                match apfs::FileSystem::open_shared(&s, number, key) {
+                    // What is left of it can still be read.
+                    Err(Error::Corrupt(_) | Error::Io(_)) => {
+                        FileSystem::only_for_reading(dev.clone(), number, key, searching)
+                    }
+                    Err(e) => Err(e),
+                    Ok(fs) => {
+                        let refused = fs.refused().is_some().then_some(ReadOnly::ApfsSpecial);
+                        Ok(FileSystem::Apfs(fs, refused))
+                    }
+                }
             }
             Container::CoreStorage(c) => {
                 let (contents, refused) = c.contents(number, key)?;
-                let mut volume = Volume::open(contents, write && refused.is_none())?;
+                let mut volume = Volume::open_with(contents, write && refused.is_none(), searching)?;
                 if write && refused.is_some() {
                     volume.read_only = refused;
                 }
@@ -180,19 +195,24 @@ impl Handle {
 impl FileSystem {
     /// Opens a partition that is an HFS+ volume, or one with the format before it.
     pub fn open_volume(dev: Arc<dyn BlockDevice>, write: bool) -> Result<FileSystem> {
+        FileSystem::open_volume_with(dev, write, &Searching::default())
+    }
+
+    /// The same for somebody who wants to know whether it takes longer, because the list of files is damaged.
+    pub fn open_volume_with(dev: Arc<dyn BlockDevice>, write: bool, searching: &Searching) -> Result<FileSystem> {
         if old_hfs::is_in(&*dev)? {
             return Ok(FileSystem::Old(old_hfs::FileSystem::open(dev)?));
         }
-        Ok(FileSystem::Hfs(fs::FileSystem::new(Volume::open(dev, write)?)))
+        Ok(FileSystem::Hfs(fs::FileSystem::new(Volume::open_with(dev, write, searching)?)))
     }
 
     /// Opens an APFS volume, with the key if it is encrypted, see [`Container::unlock`].
     pub fn open_apfs(dev: Arc<dyn BlockDevice>, number: usize, key: Option<&Key>) -> Result<FileSystem> {
-        FileSystem::only_for_reading(ApfsContainer::watch(dev)?, number, key)
+        FileSystem::only_for_reading(ApfsContainer::watch(dev)?, number, key, &Searching::default())
     }
 
-    fn only_for_reading(dev: Arc<SameDisk>, number: usize, key: Option<&Key>) -> Result<FileSystem> {
-        let fs = apfs::FileSystem::open_volume(dev, number, key)?;
+    fn only_for_reading(dev: Arc<SameDisk>, number: usize, key: Option<&Key>, searching: &Searching) -> Result<FileSystem> {
+        let fs = apfs::FileSystem::open_volume(dev, number, key, searching)?;
         let why = if fs.could_change() { ReadOnly::Apfs } else { ReadOnly::ApfsSpecial };
         Ok(FileSystem::Apfs(fs, Some(why)))
     }
@@ -236,9 +256,18 @@ impl FileSystem {
     pub fn read_only(&self) -> Option<ReadOnly> {
         match self {
             FileSystem::Hfs(fs) => fs.read_only(),
-            FileSystem::Apfs(fs, None) if fs.has_failed() => Some(ReadOnly::WriteFailed),
-            FileSystem::Apfs(.., why) => *why,
+            FileSystem::Apfs(fs, why) => fs.read_only(*why),
             FileSystem::Old(fs) => Some(fs.read_only()),
+        }
+    }
+
+    /// Whether anything can still be written. If the list of files turned out to be damaged, that is only what belongs to
+    /// files that were open before, although the volume already counts as read-only.
+    pub fn is_open_for_writing(&self) -> bool {
+        match self {
+            FileSystem::Hfs(fs) => fs.is_open_for_writing(),
+            FileSystem::Apfs(fs, why) => why.is_none() && fs.is_open_for_writing(),
+            FileSystem::Old(_) => false,
         }
     }
 
@@ -288,6 +317,33 @@ impl FileSystem {
         }
     }
 
+    /// How long the list of files is already being searched, because it is damaged. Nothing if it is not.
+    pub fn searching(&self) -> Option<Duration> {
+        self.search()?.time()
+    }
+
+    /// What was left of the list of files if it is damaged. This is meant for the log and has no names in it.
+    pub fn describe_damage(&self) -> Option<String> {
+        match self {
+            FileSystem::Hfs(fs) => fs.describe_damage(),
+            FileSystem::Apfs(fs, ..) => fs.describe_damage(),
+            FileSystem::Old(_) => None,
+        }
+    }
+
+    /// Nobody needs a result any more.
+    pub fn stop_searching(&self) {
+        self.search().into_iter().for_each(Searching::stop);
+    }
+
+    fn search(&self) -> Option<&Searching> {
+        match self {
+            FileSystem::Hfs(fs) => Some(fs.searching()),
+            FileSystem::Apfs(fs, ..) => Some(fs.searching()),
+            FileSystem::Old(_) => None,
+        }
+    }
+
     // ---- reading ----
 
     pub fn lookup(&self, path: &[u16]) -> Result<Info> {
@@ -320,7 +376,7 @@ impl FileSystem {
         call!(self, h, info)
     }
 
-    pub fn list(&self, h: &Handle) -> Result<Vec<Entry>> {
+    pub fn list(&self, h: &Handle) -> Result<Listing> {
         call!(self, h, list)
     }
 
@@ -474,6 +530,15 @@ impl FileSystem {
         }
     }
 
+    /// A number that is another one as soon as anybody writes to the volume.
+    pub fn stamp(&self) -> Result<u64> {
+        match self {
+            FileSystem::Hfs(fs) => fs.stamp(),
+            FileSystem::Apfs(fs, ..) => fs.stamp(),
+            FileSystem::Old(fs) => fs.stamp(),
+        }
+    }
+
     /// Whether somebody else has written to the volume since it was opened for reading.
     pub fn has_changed(&self) -> Result<bool> {
         match self {
@@ -485,6 +550,7 @@ impl FileSystem {
 
     /// Writes nothing more, whatever happens.
     pub fn give_up(&self) {
+        self.stop_searching();
         match self {
             FileSystem::Hfs(fs) => fs.give_up(),
             FileSystem::Apfs(fs, ..) => fs.give_up(),

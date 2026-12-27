@@ -1,8 +1,10 @@
 //! Keeps metadata pages in memory and collects changes until they are written in one go.
 
 use crate::device::BlockDevice;
-use crate::error::Result;
-use std::collections::HashMap;
+use crate::error::{Error, Result};
+use crate::rescue::BadPlaces;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 
 pub const PAGE: usize = 4096;
@@ -34,6 +36,10 @@ pub struct MetaCache {
     dirty_sectors: usize,
     /// State of every page before the current operation touched it.
     undo: Option<HashMap<u64, (Box<[u8]>, u8)>>,
+    /// Places with bad spots, where pages have to be read one by one. Trying it again can take many seconds.
+    slow: HashSet<u64>,
+    /// Pages that cannot be read, see [`Self::remember_bad_pages`].
+    bad: Option<BadPlaces>,
 }
 
 impl MetaCache {
@@ -48,7 +54,19 @@ impl MetaCache {
             unit: SECTOR,
             dirty_sectors: 0,
             undo: None,
+            slow: HashSet::new(),
+            bad: None,
         }
+    }
+
+    /// Another cache for the same disk, as long as nothing was changed.
+    pub fn twin(&self) -> MetaCache {
+        debug_assert!(self.dirty_sectors == 0);
+        let copy = |p: &Page| Page { data: p.data.clone(), dirty: 0, overlay: true, used: 0 };
+        let mut twin = MetaCache::new(self.dev.clone(), self.max_pages * PAGE);
+        twin.pages = self.pages.iter().filter(|(_, p)| p.overlay).map(|(&no, p)| (no, copy(p))).collect();
+        (twin.unit, twin.slow) = (self.unit, self.slow.clone());
+        twin
     }
 
     /// Sets the size of the pieces in which changes are written, a power of two up to [`PAGE`].
@@ -72,22 +90,42 @@ impl MetaCache {
             p.used = self.clock;
             return Ok(());
         }
+        if self.bad.as_ref().is_some_and(|b| b.is_hopeless(no)) {
+            return Err(Error::Io(io::Error::other("this place cannot be read")));
+        }
         self.make_room();
         let first = no - no % READ_AHEAD;
-        let start = first * PAGE as u64;
-        let len = (self.size - start).min(READ_AHEAD * PAGE as u64) as usize;
-        let mut buf = vec![0u8; len];
-        if self.dev.read_at(start, &mut buf).is_ok() {
-            for (i, chunk) in buf.chunks(PAGE).enumerate() {
-                self.insert(first + i as u64, chunk);
+        if !self.slow.contains(&first) {
+            let start = first * PAGE as u64;
+            let len = (self.size - start).min(READ_AHEAD * PAGE as u64) as usize;
+            let mut buf = vec![0u8; len];
+            if self.dev.read_at(start, &mut buf).is_ok() {
+                for (i, chunk) in buf.chunks(PAGE).enumerate() {
+                    self.insert(first + i as u64, chunk);
+                }
+                return Ok(());
             }
-        } else {
-            // One bad sector nearby must not take the good ones with it.
-            let mut one = vec![0u8; self.page_len(no)];
-            self.dev.read_at(no * PAGE as u64, &mut one)?;
-            self.insert(no, &one);
+            self.slow.insert(first);
         }
+        // One bad sector nearby must not take the good ones with it.
+        let mut one = vec![0u8; self.page_len(no)];
+        let read = self.dev.read_at(no * PAGE as u64, &mut one);
+        if let (Err(_), Some(bad)) = (&read, &mut self.bad) {
+            bad.note(no);
+        }
+        read?;
+        self.insert(no, &one);
         Ok(())
+    }
+
+    /// While this is on, a page that could not be read is not tried again.
+    pub fn remember_bad_pages(&mut self, on: bool) {
+        self.bad = on.then(BadPlaces::default);
+    }
+
+    /// Unless there are too many of them, bad pages can be tried once more now.
+    pub fn begin_second_round(&mut self) {
+        self.bad.iter_mut().for_each(BadPlaces::begin_second_round);
     }
 
     fn make_room(&mut self) {

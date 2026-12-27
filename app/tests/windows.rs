@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use support::blank::{Contents, PASSWORD, SIZE, Wanted, blank, store, volume};
 use support::corestorage::{Partition, Plan};
 use support::crypt::Encryption;
+use support::damage::{self, Failing, PHOTOS, Photos};
 use support::work::volume_in;
 use support::*;
 use windows_sys::Win32::Foundation::*;
@@ -723,4 +724,118 @@ fn pull_out(t: Test) {
     let d = t.drive.take().unwrap();
     let nothing_left = noticed(&d);
     assert!(d.eject().is_err() || nothing_left);
+}
+
+// ---- damage that turns out while the drive is in use ----
+
+/// Volumes with a damaged folder "Fotos".
+fn damaged() -> [(&'static str, Test); 2] {
+    let open = |photos: Photos| {
+        let dev = MemDevice::new(photos.with_damage());
+        Test::with(dev.clone(), damage::open(dev, true))
+    };
+    [("HFS+", open(Photos::on_hfs("journaled"))), ("APFS", open(Photos::on_one_apfs_volume()))]
+}
+
+/// Somebody opens the damaged folder in the Explorer.
+fn look_at_the_photos(root: &Path) {
+    let n = fs::read_dir(root.join("Fotos")).unwrap().filter(|e| e.is_ok()).count();
+    assert!(n > PHOTOS - 50, "{n} photos");
+}
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i + seed) % 251) as u8 + 1).collect()
+}
+
+/// A program is writing to files when the damage is found. Windows still has a part of the contents in its memory, and the
+/// program will never hear about it if that is lost.
+#[test]
+fn files_that_are_open_when_damage_is_found() {
+    for (name, mut t) in damaged() {
+        assert_eq!(t.drive().read_only(), None);
+        // This one is written completely, one is in the middle, and one is only going to be written.
+        let contents = [pattern(500_000, 0), pattern(3_000_000, 7), pattern(700_000, 99)];
+        let mut files: Vec<File> = (0..3).map(|i| File::create(t.p(&format!("Datei {i}"))).unwrap()).collect();
+        files[0].write_all(&contents[0]).unwrap();
+        files[1].set_len(3_000_000).unwrap();
+        files[1].write_all(&contents[1][..1_000_000]).unwrap();
+        look_at_the_photos(&t.root);
+        assert_eq!(t.drive().read_only(), Some(ReadOnly::ListDamaged), "{name}");
+        files[1].write_all(&contents[1][1_000_000..]).unwrap();
+        files[2].write_all(&contents[2]).unwrap();
+        // Nothing new can begin.
+        assert_eq!(code(File::create(t.p("zu spät"))), ERROR_WRITE_PROTECT, "{name}");
+        assert_eq!(code(OpenOptions::new().write(true).open(t.p("Anfang.txt"))), ERROR_WRITE_PROTECT, "{name}");
+        assert_eq!(code(fs::remove_file(t.p("Anfang.txt"))), ERROR_WRITE_PROTECT, "{name}");
+        assert_eq!(code(fs::rename(t.p("Anfang.txt"), t.p("Ende.txt"))), ERROR_WRITE_PROTECT, "{name}");
+        drop(files);
+        for (i, wanted) in contents.iter().enumerate() {
+            assert!(fs::read(t.p(&format!("Datei {i}"))).unwrap() == *wanted, "{name}: file {i}");
+            assert_eq!(fs::metadata(t.p(&format!("Datei {i}"))).unwrap().len(), wanted.len() as u64);
+        }
+        assert!(!t.drive().take_lost_data(), "{name}");
+        t.drive.take().unwrap().eject().unwrap();
+        let fs = damage::open(t.dev.clone(), false);
+        contents.iter().enumerate().for_each(|(i, wanted)| assert!(fs.get(&format!("\\Datei {i}")) == *wanted, "{name}: file {i} afterwards"));
+        assert_eq!(fs.get("\\Anfang.txt"), b"A");
+    }
+}
+
+/// The user copies files to the drive with the function that the Explorer uses, too, and opens the damaged folder meanwhile.
+/// Every copy without an error has to be right.
+#[test]
+fn copies_while_damage_is_found() {
+    let from = std::env::temp_dir().join(format!("hfsdrive-copies-{}", std::process::id()));
+    fs::create_dir_all(&from).unwrap();
+    let small = pattern(40_000, 3);
+    let large = pattern(20_000_000, 5);
+    (0..300).for_each(|i| fs::write(from.join(format!("{i}")), &small).unwrap());
+    fs::write(from.join("Film.mov"), &large).unwrap();
+    for wait in [0, 10, 40] {
+        for (name, mut t) in damaged() {
+            let copy = |file: String| (fs::copy(from.join(&file), t.p(&file)).is_ok(), file);
+            let done: Vec<String> = std::thread::scope(|s| {
+                let film = s.spawn(|| copy("Film.mov".into()));
+                let others = s.spawn(|| (0..300).map(|i| copy(format!("{i}"))).collect::<Vec<_>>());
+                while !t.p("5").exists() || !t.p("Film.mov").exists() {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+                look_at_the_photos(&t.root);
+                let all = others.join().unwrap().into_iter().chain([film.join().unwrap()]);
+                all.filter(|(is_done, _)| *is_done).map(|(_, file)| file).collect()
+            });
+            assert_eq!(t.drive().read_only(), Some(ReadOnly::ListDamaged));
+            assert!(!t.drive().take_lost_data(), "{name}");
+            // The file that was in the middle is finished, and most of the others came too late.
+            assert!(done.contains(&"Film.mov".into()), "{name}");
+            println!("{name}, {wait} ms: {} copies", done.len());
+            t.drive.take().unwrap().eject().unwrap();
+            let fs = damage::open(t.dev.clone(), false);
+            for file in &done {
+                let wanted = if file == "Film.mov" { &large } else { &small };
+                assert!(fs.get(&format!("\\{file}")) == *wanted, "{name}, {wait} ms: {file}");
+            }
+        }
+    }
+    fs::remove_dir_all(&from).unwrap();
+}
+
+/// If the end of a file does not get to the drive after all, somebody has to say so.
+#[test]
+fn contents_that_are_lost_after_damage() {
+    for (name, photos) in [("HFS+", Photos::on_hfs("journaled")), ("APFS", Photos::on_one_apfs_volume())] {
+        let dev = Failing::new(photos.with_damage(), Vec::new(), 0);
+        let mut t = Test::with(MemDevice::new(Vec::new()), damage::open(dev.clone(), true));
+        let mut f = File::create(t.p("Datei")).unwrap();
+        f.write_all(&pattern(300_000, 0)).unwrap();
+        look_at_the_photos(&t.root);
+        assert_eq!(t.drive().read_only(), Some(ReadOnly::ListDamaged));
+        dev.refuses_writes.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = f.write_all(&pattern(300_000, 0));
+        drop(f);
+        assert!(t.drive().take_lost_data(), "{name}");
+        let noticed = t.drive().read_only() == Some(ReadOnly::WriteFailed);
+        assert!(t.drive.take().unwrap().eject().is_err() || noticed, "{name}");
+    }
 }

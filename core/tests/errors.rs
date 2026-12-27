@@ -111,7 +111,7 @@ fn reading_behind_the_end() {
 }
 
 /// A program has written a file and asks whether it is safe. In the meantime, it turned out that the volume is
-/// damaged somewhere else, and nothing more is written.
+/// damaged somewhere else. This file can still be finished, but nothing new can begin.
 #[test]
 fn saving_after_damage_was_found() {
     let dev = MemDevice::new(image("journaled"));
@@ -130,13 +130,49 @@ fn saving_after_damage_was_found() {
     assert!(!places.is_empty());
     places.iter().for_each(|i| data[i + 4..i + 8].fill(0));
 
-    let fs = open("journaled", MemDevice::new(data));
+    let dev = MemDevice::new(data);
+    let fs = open("journaled", dev.clone());
     assert_eq!(fs.read_only(), None);
     let (h, _) = fs.create(&w("\\wichtig"), false, &Basics::default()).unwrap();
     fs.write(&h, None, &[7; 500_000], false).unwrap();
     assert!(matches!(fs.delete(&w("\\Ordner\\x")), Err(Error::Corrupt(_))));
     assert_eq!(fs.read_only(), Some(ReadOnly::MarkedDamaged));
+    assert!(matches!(fs.create(&w("\\neu"), false, &Basics::default()), Err(Error::ReadOnly)));
+    fs.flush(Some(&h)).unwrap();
+    fs.write(&h, None, &[7; 1000], false).unwrap();
+    fs.close(h).unwrap();
+    fs.unmount().unwrap();
+    drop(fs);
+    let fs = open("journaled", dev);
+    assert_eq!((fs.read_only(), fs.get("\\wichtig")), (Some(ReadOnly::MarkedDamaged), vec![7; 501_000]));
+}
+
+/// Some blocks of a file count as free. Then nobody knows any more what could be destroyed by writing, and every program
+/// that still wants to save something has to hear about that.
+#[test]
+fn saving_when_free_space_is_wrong() {
+    let dev = MemDevice::new(image("journaled"));
+    let fs = open("journaled", dev.clone());
+    fs.put("\\alt", &b"where is it?".repeat(4000));
+    fs.unmount().unwrap();
+    drop(fs);
+    let mut data = dev.snapshot();
+    let number = |at: usize| data[at..at + 4].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+    // Size of a block, and the first piece of the map with one bit for each of them.
+    let (block, map) = (number(1024 + 40), number(1024 + 112 + 16));
+    let file = data.windows(12).position(|w| w == b"where is it?").unwrap() / block;
+    data[map * block + file / 8] &= !(0x80 >> (file % 8));
+
+    let dev = MemDevice::new(data);
+    let fs = open("journaled", dev.clone());
+    let (h, _) = fs.create(&w("\\wichtig"), false, &Basics::default()).unwrap();
+    fs.write(&h, None, &[7; 500_000], false).unwrap();
+    assert!(matches!(fs.delete(&w("\\alt")), Err(Error::Corrupt(_))));
+    assert_eq!(fs.read_only(), Some(ReadOnly::MarkedDamaged));
+    dev.start_log();
+    assert!(matches!(fs.write(&h, None, &[7; 1000], false), Err(Error::ReadOnly)));
     assert!(fs.flush(Some(&h)).is_err() && fs.close(h).is_err() && fs.unmount().is_err());
+    assert!(!dev.take_log().iter().any(|op| matches!(op, Op::Write(..))));
 }
 
 /// Some places cannot be read as long as a switch is on.

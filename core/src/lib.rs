@@ -13,6 +13,7 @@
 //! * [`cache`], [`journal`]: metadata pages in memory, written back as one safe step
 //! * [`btree`]: the sorted index files HFS+ uses for everything
 //! * [`volume`]: folders, files, free space
+//! * [`rescue`]: takes over if the list of files is damaged
 //! * [`fs`]: paths, open files and Windows names on top of a volume
 //! * [`apfs`]: the same for APFS, with layers of its own
 //! * [`old_hfs`]: the format from before 1998
@@ -43,6 +44,7 @@ pub mod old_hfs;
 pub mod partition;
 mod plist;
 mod recent;
+pub mod rescue;
 mod space;
 pub mod unicode;
 pub mod volume;

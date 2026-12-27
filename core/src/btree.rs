@@ -7,6 +7,7 @@ use crate::bytes::*;
 use crate::cache::MetaCache;
 use crate::error::{Error, Result};
 use crate::format::{Extent, ForkData, ForkKind};
+use crate::rescue::{Numbers, has_lost_its_end, record_len};
 use crate::unicode;
 use std::cmp::Ordering;
 
@@ -142,16 +143,31 @@ impl ForkMap {
 // ---------------------------------------------------------------------------------------
 // Keys
 
+/// A leaf for [`Key::has_lost_its_end`].
+pub struct LeafRef<'a>(&'a Node);
+
 /// Something a tree can be searched for.
 pub trait Key {
     /// How this key compares to a key from disk (without its length field).
     fn compare(&self, raw: &[u8]) -> Result<Ordering>;
+    /// The number of the folder or file a key from disk belongs to, and whether there can be several such keys.
+    fn owner(&self, raw: &[u8]) -> Result<(u32, bool)>;
+    /// Whether something else shows that a part of a leaf with such keys is lost.
+    #[doc(hidden)]
+    fn has_lost_its_end(&self, _leaf: LeafRef) -> bool {
+        false
+    }
     /// The key as it is stored, including its length field.
     fn encode(&self) -> Vec<u8>;
 }
 
 fn short_key() -> Error {
     Error::corrupt("index key is cut off")
+}
+
+/// Whether a key can come behind another one, by what [`Key::owner`] says about them.
+fn can_follow(before: (u32, bool), next: (u32, bool)) -> bool {
+    next > before || next == before && next.1
 }
 
 /// Folder number and name. An empty name addresses the thread record.
@@ -170,12 +186,16 @@ impl CatalogKey {
     pub fn thread(id: u32) -> Self {
         CatalogKey { parent: id, name: Vec::new(), folded: None }
     }
+    /// Whether this is the key of a thread record. Names count as empty if they only have characters that do not matter.
+    pub fn is_like_thread(&self) -> bool {
+        self.name.is_empty() || self.folded.as_ref().is_some_and(|f| f.is_empty())
+    }
     /// Splits a stored key into folder number and name.
     pub fn parse(raw: &[u8]) -> Result<(u32, Vec<u16>)> {
         let name = Self::raw_name(raw)?;
         Ok((be32(raw, 0), name.chunks_exact(2).map(|c| be16(c, 0)).collect()))
     }
-    fn raw_name(raw: &[u8]) -> Result<&[u8]> {
+    pub(crate) fn raw_name(raw: &[u8]) -> Result<&[u8]> {
         if raw.len() < 6 {
             return Err(short_key());
         }
@@ -191,6 +211,12 @@ impl Key for CatalogKey {
             Some(f) => unicode::cmp_folded(name, f).reverse(),
             None => unicode::cmp_binary(name, &self.name).reverse(),
         }))
+    }
+    fn owner(&self, raw: &[u8]) -> Result<(u32, bool)> {
+        Ok((be32(raw.get(..6).ok_or_else(short_key)?, 0), !Self::raw_name(raw)?.is_empty()))
+    }
+    fn has_lost_its_end(&self, leaf: LeafRef) -> bool {
+        has_lost_its_end(leaf.0, true)
     }
     fn encode(&self) -> Vec<u8> {
         let mut out = vec![0u8; 8];
@@ -238,6 +264,9 @@ impl Key for ExtentKey {
             .then(self.kind_byte().cmp(&raw[0]))
             .then(self.at.cmp(&be32(raw, 6))))
     }
+    fn owner(&self, raw: &[u8]) -> Result<(u32, bool)> {
+        raw.get(2..10).map(|r| (be32(r, 0), true)).ok_or_else(short_key)
+    }
     fn encode(&self) -> Vec<u8> {
         let mut out = vec![0u8; 12];
         put_be16(&mut out, 0, 10);
@@ -278,6 +307,9 @@ impl Key for AttrKey {
             .then_with(|| self.name.cmp(&other.name))
             .then(self.at.cmp(&other.at)))
     }
+    fn owner(&self, raw: &[u8]) -> Result<(u32, bool)> {
+        raw.get(2..12).map(|r| (be32(r, 0), true)).ok_or_else(short_key)
+    }
     fn encode(&self) -> Vec<u8> {
         let mut out = vec![0u8; 14];
         put_be16(&mut out, 0, 12 + self.name.len() as u16 * 2);
@@ -293,9 +325,58 @@ impl Key for AttrKey {
 // Nodes
 
 #[derive(Clone)]
-struct Node {
-    num: u32,
+pub(crate) struct Node {
+    pub num: u32,
     data: Vec<u8>,
+}
+
+/// What looking at a tree needs that is not in order any more, see [`rescue`](crate::rescue).
+impl Node {
+    /// The records begin behind these bytes.
+    pub const HEAD: usize = DESCRIPTOR;
+    /// Damaged nodes are looked at in parts of this size.
+    pub const PART: usize = 512;
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+    /// Whether the head says that this is a leaf, and that it has a possible number of records.
+    pub fn is_leaf(&self) -> bool {
+        let fits = DESCRIPTOR + (self.len() + 1) * 2 <= self.data.len();
+        self.kind() == KIND_LEAF && self.height() == 1 && self.len() > 0 && fits
+    }
+    /// Whether this is any other kind of node.
+    pub fn is_no_leaf(&self) -> bool {
+        let is_other = match self.kind() {
+            KIND_INDEX => (2..=MAX_DEPTH).contains(&self.height().into()),
+            KIND_HEADER | KIND_MAP => self.height() == 0,
+            _ => false,
+        };
+        // Garbage can look like it as well.
+        is_other && self.len() > 0 && self.check().is_ok()
+    }
+    /// Where a record is.
+    pub fn place(&self, i: usize) -> std::ops::Range<usize> {
+        self.offset(i)..self.offset(i + 1)
+    }
+    /// All records with their keys.
+    pub fn pairs(&self) -> impl DoubleEndedIterator<Item = (&[u8], &[u8])> {
+        (0..self.len()).map(|i| {
+            let key = self.key(i).unwrap_or_default();
+            (key, self.record(i).get(2 + key.len()..).unwrap_or_default())
+        })
+    }
+    /// A leaf that only has these records, which must have been in this one before.
+    pub fn with_records(&self, recs: &[Vec<u8>]) -> Option<Node> {
+        let mut n = Node::new(self.num, self.data.len(), KIND_LEAF, 1);
+        if recs.is_empty() || DESCRIPTOR + 2 + needed(recs) > self.data.len() {
+            return None;
+        }
+        n.set_next(self.next());
+        n.set_prev(self.prev());
+        n.fill(recs);
+        Some(n)
+    }
 }
 
 impl Node {
@@ -308,7 +389,7 @@ impl Node {
     }
 
     /// Checks everything the other methods rely on, so that damaged nodes can't cause a crash.
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let bad = |what: &str| Error::Corrupt(format!("index node {}: {what}", self.num));
         let size = self.data.len();
         let count = self.len();
@@ -327,13 +408,13 @@ impl Node {
         Ok(())
     }
 
-    fn next(&self) -> u32 {
+    pub fn next(&self) -> u32 {
         be32(&self.data, 0)
     }
     fn set_next(&mut self, v: u32) {
         put_be32(&mut self.data, 0, v)
     }
-    fn prev(&self) -> u32 {
+    pub fn prev(&self) -> u32 {
         be32(&self.data, 4)
     }
     fn set_prev(&mut self, v: u32) {
@@ -345,7 +426,7 @@ impl Node {
     fn height(&self) -> u8 {
         self.data[9]
     }
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         be16(&self.data, 10) as usize
     }
     fn set_len(&mut self, v: usize) {
@@ -362,7 +443,7 @@ impl Node {
         &self.data[self.offset(i)..self.offset(i + 1)]
     }
     /// The key of a record, without its length field.
-    fn key(&self, i: usize) -> Result<&[u8]> {
+    pub fn key(&self, i: usize) -> Result<&[u8]> {
         let r = self.record(i);
         let len = r.get(..2).map_or(0, |b| be16(b, 0) as usize);
         if len == 0 {
@@ -512,6 +593,14 @@ impl BTree {
         Ok(t)
     }
 
+    pub(crate) fn block_size(&self) -> u32 {
+        self.block_size
+    }
+    /// Number of nodes, as far as anybody knows where they are.
+    pub(crate) fn nodes_with_place(&self) -> u32 {
+        let known = u64::from(self.fork.mapped()) * u64::from(self.block_size) / u64::from(self.hdr.node_size);
+        self.hdr.total_nodes.min(known.try_into().unwrap_or(u32::MAX))
+    }
     pub fn node_size(&self) -> usize {
         self.hdr.node_size as usize
     }
@@ -541,7 +630,7 @@ impl BTree {
         u64::from(num) * u64::from(self.hdr.node_size)
     }
 
-    fn read_node(&self, cache: &mut MetaCache, num: u32) -> Result<Node> {
+    pub(crate) fn read_node(&self, cache: &mut MetaCache, num: u32) -> Result<Node> {
         if num >= self.hdr.total_nodes {
             return Err(Error::Corrupt(format!("index refers to node {num}, which does not exist")));
         }
@@ -561,13 +650,88 @@ impl BTree {
         Ok(n)
     }
 
+    /// Reads whatever is left of a node, and tells for every part of it whether it is there.
+    pub(crate) fn read_parts(&self, cache: &mut MetaCache, num: u32) -> (Node, Vec<bool>, Option<Error>) {
+        let mut n = Node { num, data: vec![0; self.node_size()] };
+        let (mut there, mut problem) = (Vec::new(), None);
+        for (i, part) in n.data.chunks_mut(Node::PART).enumerate() {
+            let r = self.read_bytes(cache, self.node_at(num) + (i * Node::PART) as u64, part);
+            there.push(r.is_ok());
+            if let Err(e) = r {
+                part.fill(0);
+                problem = Some(e);
+            }
+        }
+        (n, there, problem)
+    }
+
+    /// The numbers of all nodes that are in use, if that is known for sure.
+    pub(crate) fn used_nodes(&self, cache: &mut MetaCache) -> Option<Numbers> {
+        let (mut used, mut count) = (Numbers::default(), 0);
+        let total = self.hdr.total_nodes;
+        self.visit_maps(cache, |_, first, map| {
+            for n in (first..total).take(map.len() * 8) {
+                let i = n - first;
+                if map[(i / 8) as usize] & 0x80 >> (i % 8) != 0 {
+                    used.insert(n.into());
+                    count += 1;
+                }
+            }
+            false
+        })
+        .ok()?;
+        (count == total - self.hdr.free_nodes).then_some(used)
+    }
+
+    /// The list of files after the node that describes it was lost. It can only be used with a
+    /// [`rescue`](crate::rescue), because nobody knows where the tree begins. On some volumes, upper and lower case can
+    /// matter, and then this also finds out whether they do.
+    pub(crate) fn without_header(
+        cache: &mut MetaCache,
+        base: u64,
+        block_size: u32,
+        fork: ForkMap,
+        can_be_binary: bool,
+    ) -> Option<BTree> {
+        let mut t = BTree::unusable(base, block_size, fork);
+        for size in (9..16).map(|n| 1u16 << n) {
+            let total = u32::try_from(t.fork.size / u64::from(size)).ok()?;
+            let attributes = ATTR_BIG_KEYS | ATTR_VARIABLE_INDEX_KEYS;
+            t.hdr = Header { node_size: size, total_nodes: total, max_key: 516, attributes, ..Header::default() };
+            // Only with the right size, a leaf is full of records.
+            let is_right = |n: &Node| n.is_leaf() && (0..n.len()).all(|i| record_len(n.record(i)) == Some(n.record(i).len()));
+            let leaves: Vec<Node> =
+                (1..total.min(1000)).filter_map(|num| t.read_node(cache, num).ok().filter(is_right)).collect();
+            if leaves.is_empty() {
+                continue;
+            }
+            let in_order = |is_binary: bool| {
+                let is_before = |a: &[u8], b: &[u8]| {
+                    CatalogKey::parse(a).is_ok_and(|(p, n)| CatalogKey::new(p, &n, is_binary).compare(b).is_ok_and(Ordering::is_lt))
+                };
+                let key = |n: &Node, i: usize| n.key(i).map_or(Vec::new(), <[u8]>::to_vec);
+                leaves.iter().filter(|n| (1..n.len()).all(|i| is_before(&key(n, i - 1), &key(n, i)))).count()
+            };
+            if can_be_binary && in_order(true) >= in_order(false) {
+                t.hdr.compare = COMPARE_BINARY;
+            }
+            return Some(t);
+        }
+        None
+    }
+
+    /// A tree that is too damaged to find anything in it.
+    pub(crate) fn unusable(base: u64, block_size: u32, fork: ForkMap) -> BTree {
+        BTree { fork, hdr: Header { depth: 1, node_size: 512, ..Header::default() }, base, block_size, hdr_changed: false }
+    }
+
     fn write_node(&self, cache: &mut MetaCache, n: &Node) -> Result<()> {
         self.write_bytes(cache, self.node_at(n.num), &n.data)
     }
 
     /// Position of the last record that is not greater than the key, and whether it is equal.
     /// `None` if the key comes before all records.
-    fn search(&self, n: &Node, key: &dyn Key) -> Result<(Option<usize>, bool)> {
+    pub(crate) fn search(&self, n: &Node, key: &dyn Key) -> Result<(Option<usize>, bool)> {
         let (mut lo, mut hi) = (0usize, n.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -590,6 +754,24 @@ impl BTree {
         n.record(i).get(at..at + 4).map(|b| be32(b, 0)).ok_or_else(|| Error::corrupt("index record is cut off"))
     }
 
+    /// Reads a leaf, and makes sure that its records are in order as far as their owners go. Otherwise a damaged place in
+    /// it could look like the end of a folder.
+    fn read_leaf(&self, cache: &mut MetaCache, num: u32, key: &dyn Key) -> Result<Node> {
+        let n = self.read_level(cache, num, 1)?;
+        let mut before = None;
+        for i in 0..n.len() {
+            let owner = key.owner(n.key(i)?)?;
+            if before.is_some_and(|b| !can_follow(b, owner)) {
+                return Err(Error::Corrupt(format!("index node {num} is not in order")));
+            }
+            before = Some(owner);
+        }
+        if key.has_lost_its_end(LeafRef(&n)) {
+            return Err(Error::Corrupt(format!("the end of index node {num} is lost")));
+        }
+        Ok(n)
+    }
+
     /// Leaf node for a key, with the search result inside it.
     fn find_leaf(&self, cache: &mut MetaCache, key: &dyn Key) -> Result<Option<(Node, Option<usize>, bool)>> {
         if self.hdr.depth == 0 {
@@ -601,9 +783,21 @@ impl BTree {
             let (at, _) = self.search(&n, key)?;
             num = self.child(&n, at.unwrap_or(0))?;
         }
-        let leaf = self.read_level(cache, num, 1)?;
+        let leaf = self.read_leaf(cache, num, key)?;
         let (at, exact) = self.search(&leaf, key)?;
-        Ok(Some((leaf, at, exact)))
+        // The leaf before has to end in front of the key, and the next one has to begin behind it. Otherwise something
+        // would be missing without a word.
+        let is_right = match at {
+            None if leaf.prev() != 0 => {
+                let before = self.read_leaf(cache, leaf.prev(), key)?;
+                key.compare(before.key(before.len() - 1)?)?.is_gt()
+            }
+            Some(i) if !exact && i + 1 == leaf.len() && leaf.next() != 0 => {
+                key.compare(self.read_leaf(cache, leaf.next(), key)?.key(0)?)?.is_lt()
+            }
+            _ => true,
+        };
+        if is_right { Ok(Some((leaf, at, exact))) } else { Err(Error::corrupt("the index leads to the wrong place")) }
     }
 
     /// Contents of the record with exactly this key.
@@ -644,12 +838,17 @@ impl BTree {
                 }
                 i += 1;
             }
-            let next = leaf.next();
+            // With a wrong connection, records would be missing without a word.
+            let (num, next) = (leaf.num, leaf.next());
             if next == 0 {
-                return Ok(());
+                return if num == self.hdr.last_leaf { Ok(()) } else { Err(Error::corrupt("the index ends too early")) };
             }
             left = left.checked_sub(1).ok_or_else(|| Error::corrupt("index nodes form a loop"))?;
-            leaf = self.read_level(cache, next, 1)?;
+            let last = from.owner(leaf.key(leaf.len() - 1)?)?;
+            leaf = self.read_leaf(cache, next, from)?;
+            if leaf.prev() != num || !can_follow(last, from.owner(leaf.key(0)?)?) {
+                return Err(Error::corrupt("index nodes are not connected"));
+            }
             i = 0;
         }
     }
@@ -697,7 +896,7 @@ impl BTree {
     }
 
     fn insert_below(&mut self, cache: &mut MetaCache, num: u32, height: u16, key: &dyn Key, rec: Vec<u8>) -> Result<Change> {
-        let mut n = self.read_level(cache, num, height)?;
+        let mut n = if height == 1 { self.read_leaf(cache, num, key)? } else { self.read_level(cache, num, height)? };
         let (at, exact) = self.search(&n, key)?;
         if height > 1 {
             let i = at.unwrap_or(0);
@@ -858,7 +1057,7 @@ impl BTree {
     }
 
     fn remove_below(&mut self, cache: &mut MetaCache, num: u32, height: u16, key: &dyn Key, removed: &mut Vec<u8>) -> Result<Change> {
-        let mut n = self.read_level(cache, num, height)?;
+        let mut n = if height == 1 { self.read_leaf(cache, num, key)? } else { self.read_level(cache, num, height)? };
         let (at, exact) = self.search(&n, key)?;
         if height > 1 {
             let i = at.unwrap_or(0);

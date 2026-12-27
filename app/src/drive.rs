@@ -134,6 +134,13 @@ impl Shared {
             crate::log!("a file or folder could not be used: {text}");
         }
     }
+
+    /// Something that a program has written does not get to the disk.
+    fn has_lost(&self, e: &Error) {
+        if !self.lost_data.swap(true, Ordering::Relaxed) {
+            crate::log!("writing contents failed: {e}");
+        }
+    }
 }
 
 /// An open file or folder, as WinFsp hands it back to every callback.
@@ -141,6 +148,8 @@ struct Open {
     handle: Handle,
     /// Contents of a folder while a program reads them. Managed by WinFsp.
     listing: UnsafeCell<*mut c_void>,
+    /// Something is missing in it.
+    has_gaps: AtomicBool,
     /// Counted in `Shared::in_use`.
     counted: AtomicBool,
 }
@@ -298,7 +307,7 @@ unsafe fn finish_open(
             std::ptr::copy_nonoverlapping(path.as_ptr(), (*out).normalized_name, path.len());
             (*out).normalized_name_size = path.len() as u16 * 2;
         }
-        if (h.is_linked() || !same) && s.fs.read_only().is_none() {
+        if (h.is_linked() || !same) && s.fs.is_open_for_writing() {
             // The same contents can change under a different name, so Windows must not cache them.
             const DISABLE_CACHE_AT: usize = 124;
             let context = (s.api.operation_context)();
@@ -310,7 +319,8 @@ unsafe fn finish_open(
         if counted {
             s.in_use.fetch_add(1, Ordering::Relaxed);
         }
-        let open = Open { handle: h, listing: UnsafeCell::new(null_mut()), counted: AtomicBool::new(counted) };
+        let (listing, has_gaps) = (UnsafeCell::new(null_mut()), AtomicBool::new(false));
+        let open = Open { handle: h, listing, has_gaps, counted: AtomicBool::new(counted) };
         *ctx = Box::into_raw(Box::new(open)).cast();
         lock(&s.open).insert(*ctx as usize);
     }
@@ -422,7 +432,8 @@ unsafe extern "system" fn close(fs: Fs, ctx: Ctx) {
             s.in_use.fetch_sub(1, Ordering::Relaxed);
         }
         (s.api.delete_dir_buffer)(o.listing.get_mut());
-        s.fs.close(o.handle)?;
+        // Nobody else hears about it if the end of a file could not be written.
+        s.fs.close(o.handle).inspect_err(|e| s.has_lost(e))?;
         Ok(())
     });
 }
@@ -452,10 +463,11 @@ unsafe extern "system" fn write(
         let data = std::slice::from_raw_parts(buf, len as usize);
         let off = (at_end == 0).then_some(off);
         let result = s.fs.write(&opened(ctx).handle, off, data, constrained != 0);
-        if let Err(Error::Io(e)) = &result
-            && !s.lost_data.swap(true, Ordering::Relaxed)
+        // This is what Windows had in its memory, so the program was already told that everything is fine.
+        if let Err(e) = &result
+            && (constrained != 0 || matches!(e, Error::Io(_)))
         {
-            crate::log!("writing contents failed: {e}");
+            s.has_lost(e);
         }
         let (n, info) = result?;
         *done = n as u32;
@@ -532,7 +544,9 @@ unsafe extern "system" fn get_security(fs: Fs, _ctx: Ctx, out: *mut c_void, size
 /// Everything in a folder, including the entries for the folder itself and the one above.
 fn listing(s: &Shared, o: &Open) -> Result<Vec<Entry>, Error> {
     s.used.store(true, Ordering::Relaxed);
-    let mut list = s.fs.list(&o.handle)?;
+    let all = s.fs.list(&o.handle)?;
+    o.has_gaps.store(!all.is_whole, Ordering::Relaxed);
+    let mut list = all.entries;
     if o.handle.path().len() > 1 {
         let dots = |n: usize| vec![u16::from(b'.'); n];
         let own = s.fs.info(&o.handle);
@@ -541,6 +555,20 @@ fn listing(s: &Shared, o: &Open) -> Result<Vec<Entry>, Error> {
         list.extend([Entry { name: dots(1), info: own }, Entry { name: dots(2), info: above }]);
     }
     Ok(list)
+}
+
+/// The length of a part of a folder without the mark that says that there is nothing more.
+unsafe fn without_end(list: *const c_void, len: u32) -> u32 {
+    let mut at = 0;
+    while at + size_of::<u16>() <= len as usize {
+        let size = unsafe { list.cast::<u8>().add(at).cast::<u16>().read_unaligned() };
+        if size == 0 {
+            return at as u32;
+        }
+        // Every entry begins at a multiple of 8.
+        at += usize::from(size).next_multiple_of(8);
+    }
+    len
 }
 
 unsafe extern "system" fn read_directory(
@@ -577,6 +605,14 @@ unsafe extern "system" fn read_directory(
             return Err(Status::Code(status));
         }
         (s.api.read_dir_buffer)(o.listing.get(), marker, buf, len, done);
+        if o.has_gaps.load(Ordering::Relaxed) {
+            // Programs get everything that is there, and then an error instead of the end. So a copy cannot look
+            // complete by mistake.
+            *done = without_end(buf, *done);
+            if *done == 0 {
+                return Err(Status::Code(STATUS_FILE_CORRUPT_ERROR));
+            }
+        }
         Ok(())
     })
 }
@@ -833,7 +869,13 @@ impl Drive {
 
     /// Finishes all writing and removes the drive letter.
     pub fn eject(mut self) -> Result<(), Error> {
-        if self.read_only().is_none() && !self.is_gone() {
+        self.finish()
+    }
+
+    /// The same for somebody who still wants to know something about the volume. Nobody can use it any more.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.fs().stop_searching();
+        if self.fs().is_open_for_writing() && !self.is_gone() {
             self.write_back();
         }
         self.stop();

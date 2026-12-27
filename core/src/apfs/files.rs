@@ -11,16 +11,19 @@ use super::blocks::{Vault, lock};
 use super::container::Container;
 use super::names::{folded, shown};
 use super::shared::{Shared, State};
-use super::volume::{Child, Inode, Snapshot, Stream, Volume};
+use super::volume::{Child, Inode, Snapshot, Stream, Volume, has_troubles, take_troubles};
 use crate::crypt::Key;
 use crate::decmpfs::Compressed;
 use crate::device::{Claim, SameDisk};
 use crate::error::{Error, Result};
-use crate::fs::{BACKSLASH, Entry, Info, MAX_LINK_DEPTH, VolumeInfo, split};
+use crate::fs::{BACKSLASH, Entry, Info, Listing, MAX_LINK_DEPTH, VolumeInfo, split};
 use crate::names;
 use crate::recent::Recent;
+use crate::rescue::{Ask, LOST, MOST_ALARMS, Searching, Trouble};
+use crate::volume::ReadOnly;
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use unicode_normalization::UnicodeNormalization;
 
@@ -38,6 +41,8 @@ pub(super) struct Folder {
     index: HashMap<Vec<u16>, usize>,
     /// Some names only got a number because others look the same.
     has_numbers: bool,
+    /// Nothing is missing.
+    is_whole: bool,
 }
 
 pub(super) enum Contents {
@@ -99,6 +104,8 @@ pub(super) struct Body {
 pub(super) struct File {
     pub id: u64,
     pub folder: bool,
+    /// It was opened when something in the container was already known to be damaged, so nothing about it changes.
+    pub is_late: bool,
     /// Only a placeholder, the contents are in iCloud.
     pub offline: bool,
     /// The volume when the file was opened. Only backups stay like that.
@@ -152,12 +159,23 @@ pub struct FileSystem {
     warning: Option<String>,
     /// This is not the latest state of the volume, because that one is not complete.
     older: Option<Claim>,
+    /// Volumes and backups with a damaged list of files, by the number of the backup.
+    rescued: Mutex<HashMap<u64, Arc<Moment>>>,
+    /// How many of them there are, and how often the disk only had no answer for a moment. Whoever has the lock on the
+    /// second one can search.
+    rescues: AtomicU32,
+    false_alarms: Mutex<u32>,
+    /// Only one at a time opens a backup, because that can lead to a search as well.
+    opening: Mutex<()>,
+    /// Some of the backups cannot be found any more.
+    is_missing: bool,
+    searching: Searching,
 }
 
 /// The backups on a volume, with their dates as names. On other volumes, snapshots are only kept
 /// for some hours, and macOS does not show them either.
-fn backups(vol: &Volume) -> Result<Vec<Snapshot>> {
-    let mut list = vol.snapshots()?;
+fn backups(vol: &Volume) -> (Vec<Snapshot>, Option<Error>) {
+    let (mut list, problem) = vol.snapshots();
     list.retain_mut(|s| {
         let date = s.name.strip_prefix("com.apple.TimeMachine.").and_then(|n| n.strip_suffix(".backup"));
         match date.map(String::from) {
@@ -166,7 +184,7 @@ fn backups(vol: &Volume) -> Result<Vec<Snapshot>> {
         }
         true
     });
-    Ok(list)
+    (list, problem)
 }
 
 /// What a file system knows about an inode before links are followed.
@@ -192,9 +210,16 @@ pub(super) fn info(m: &Moment, inode: &Inode, dot: bool) -> Info {
 impl FileSystem {
     /// Opens the volume with this number, see [`Container::volumes`]. The key is only needed if
     /// it is encrypted.
-    pub fn open_volume(dev: Arc<SameDisk>, index: usize, key: Option<&Key>) -> Result<FileSystem> {
+    pub fn open_volume(dev: Arc<SameDisk>, index: usize, key: Option<&Key>, searching: &Searching) -> Result<FileSystem> {
         let container = Arc::new(Container::open_for(dev.clone(), key.map(|k| (index, k)))?);
-        let vol = Volume::open(&container, index, key)?;
+        let answers = || container.is_on(&*dev).unwrap_or(false);
+        let vol = Volume::open(&container, index, key).or_else(|e| match e {
+            Error::Corrupt(_) | Error::Io(_) => {
+                let ask = Ask { answers: &answers, searching };
+                Volume::open_rest(&container, index, key, &ask).map_err(|_| e)
+            }
+            e => Err(e),
+        })?;
         let is_older = container.xid() != container.newest;
         let older = is_older.then(|| dev.claim(false).ok_or_else(|| Error::corrupt("the latest state is not complete")));
         let older = older.transpose()?;
@@ -223,14 +248,15 @@ impl FileSystem {
         // Without a usable number, nothing is free. Nobody can write anyway.
         let free = container.free().unwrap_or(0);
         // The latest backup is still worth something if the others cannot be found.
-        let (backups, warning) = match backups(&vol) {
-            Ok(list) => (list, None),
-            Err(e) => (Vec::new(), Some(format!("the snapshots could not be read: {e}"))),
-        };
+        let (backups, problem) = backups(&vol);
+        let is_missing = problem.is_some() && vol.header().is_for_backups();
+        let warning = problem.map(|e| format!("the snapshots could not be read: {e}"));
+        let first = Arc::new(Moment { top: vol.root, vol, nth: 0 });
+        let rescued: HashMap<u64, Arc<Moment>> = first.vol.rescue.iter().map(|_| (0, first.clone())).collect();
         Ok(FileSystem {
             dev,
             container,
-            first: Arc::new(Moment { top: vol.root, vol, nth: 0 }),
+            first,
             shared,
             number,
             refused,
@@ -241,13 +267,116 @@ impl FileSystem {
             folders: Mutex::new(Recent::new(NAMES)),
             warning,
             older: None,
+            rescues: AtomicU32::new(rescued.len() as u32),
+            rescued: Mutex::new(rescued),
+            false_alarms: Mutex::new(0),
+            opening: Mutex::default(),
+            is_missing,
+            searching: Searching::default(),
         })
     }
 
     fn now(&self) -> Now<'_> {
-        let lock = self.shared.as_ref().map(|s| s.lock());
-        let moment = lock.as_ref().and_then(|s| s.volume(self.number).ok());
-        Now { moment: moment.unwrap_or(&self.first).clone(), _lock: lock }
+        let state = self.shared.as_ref().map(|s| s.lock());
+        let moment = state.as_ref().and_then(|s| s.volume(self.number).ok()).unwrap_or(&self.first).clone();
+        let moment = match lock(&self.rescued).get(&0) {
+            None => moment,
+            Some(m) if state.is_none() => m.clone(),
+            // Files that were open before can still change something.
+            Some(m) => Arc::new(Moment { vol: moment.vol.with_rescue_of(&m.vol), ..**m }),
+        };
+        Now { moment, _lock: state }
+    }
+
+    // ---- when the list of files is damaged ----
+
+    /// Runs something that only reads. If a list of files turns out to be damaged, everything that is left of it is
+    /// found first, and then it runs again.
+    fn reading<T>(&self, f: impl Fn() -> Result<T>) -> Result<T> {
+        self.reading_twice(&f, &f)
+    }
+
+    /// The same if the first attempt can end as soon as something is wrong.
+    fn reading_twice<T>(&self, first: impl Fn() -> Result<T>, second: impl Fn() -> Result<T>) -> Result<T> {
+        let before = self.rescues.load(Ordering::Acquire);
+        take_troubles();
+        let result = first();
+        let troubles = take_troubles();
+        if !troubles.is_empty() {
+            // If somebody else is already looking, it is enough to wait for that.
+            let mut alarms = lock(&self.false_alarms);
+            for (nth, trouble) in troubles {
+                // Without a better result, what the second attempt finds has to do.
+                let _ = self.rescue(nth, trouble, &mut alarms);
+            }
+        } else if self.rescues.load(Ordering::Acquire) == before {
+            return result;
+        }
+        second()
+    }
+
+    /// Finds everything that is left of a list of files. It takes the place of the list, and nothing can be changed
+    /// any more.
+    fn rescue(&self, nth: u64, trouble: Trouble, alarms: &mut u32) -> Result<()> {
+        if lock(&self.rescued).contains_key(&nth) {
+            return Ok(());
+        }
+        let answers = || self.container.is_on(&**self.dev.below()).unwrap_or(false);
+        // If the disk is gone, nothing is damaged. Some disks also only have trouble for a moment, again and again.
+        if trouble == Trouble::NoAnswer && (*alarms == MOST_ALARMS || !answers()) {
+            return Ok(());
+        }
+        // Everybody else can go on meanwhile, except for those who add or remove something.
+        let _held = self.shared.as_ref().map(|s| s.begin_search()).transpose()?;
+        let vol = if nth == 0 { self.now().vol.on_disk() } else { self.backup(nth)?.vol.clone() };
+        let found = vol.search(&Ask { answers: &answers, searching: &self.searching })?;
+        if trouble == Trouble::NoAnswer && found.is_complete && !found.has_bad_places {
+            *alarms += 1;
+            return Ok(());
+        }
+        let moment = Arc::new(self.moment_of(vol.with_rescue(found), nth));
+        // Whoever asks why nothing can be written has to see all of this at once.
+        let _state = self.shared.as_ref().map(|s| s.lock_even_asleep());
+        self.shared.iter().filter(|_| self.refused.is_none()).for_each(|s| s.stop());
+        lock(&self.rescued).insert(nth, moment);
+        self.rescues.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Why nothing can be written, or at least nothing new. `usual` is the reason if everything is in order.
+    pub fn read_only(&self, usual: Option<ReadOnly>) -> Option<ReadOnly> {
+        let state = self.shared.as_ref().map(|s| s.lock_even_asleep());
+        let is_stopping = self.shared.as_ref().is_some_and(|s| s.is_stopping());
+        match (usual, self.damage()) {
+            (None, _) if state.is_some_and(|s| s.is_broken()) => Some(ReadOnly::WriteFailed),
+            (_, Some(ReadOnly::ListDamaged)) => Some(ReadOnly::ListDamaged),
+            (None | Some(ReadOnly::Apfs), Some(damage)) => Some(damage),
+            // Something is wrong with another volume in the container.
+            (None, None) if is_stopping => Some(ReadOnly::MarkedDamaged),
+            _ => usual,
+        }
+    }
+
+    /// What was left of damaged lists of files, for the log.
+    pub fn describe_damage(&self) -> Option<String> {
+        let rescued = lock(&self.rescued);
+        let all: Vec<&str> = rescued.values().filter_map(|m| m.vol.rescue.as_ref()).map(|r| &*r.summary).collect();
+        (!all.is_empty()).then(|| all.join("; "))
+    }
+
+    /// Whether a list of files is being searched, because it is damaged.
+    pub fn searching(&self) -> &Searching {
+        &self.searching
+    }
+
+    /// Whether the list of files is damaged, and maybe also something missing in it.
+    pub fn damage(&self) -> Option<ReadOnly> {
+        let rescued = lock(&self.rescued);
+        let is_complete = |m: &Arc<Moment>| m.vol.rescue.as_ref().is_none_or(|r| r.is_complete);
+        if self.is_missing || !rescued.values().all(is_complete) {
+            return Some(ReadOnly::ListDamaged);
+        }
+        (!rescued.is_empty()).then_some(ReadOnly::MarkedDamaged)
     }
 
     // ---- about the volume ----
@@ -270,7 +399,7 @@ impl FileSystem {
 
     /// Whether it would make sense to open the volume for writing.
     pub fn could_change(&self) -> bool {
-        self.older.is_none() && self.first.vol.check_for_changes().is_ok()
+        self.older.is_none() && self.damage().is_none() && self.first.vol.check_for_changes().is_ok()
     }
 
     pub fn is_case_sensitive(&self) -> bool {
@@ -312,6 +441,11 @@ impl FileSystem {
         Ok(now.id() == self.container.id() && now.newest == self.container.newest)
     }
 
+    /// Every change to the container has a new number.
+    pub fn stamp(&self) -> Result<u64> {
+        Ok(Container::open(self.dev.below().clone())?.newest)
+    }
+
     /// Whether the disk still holds this volume. Somebody may have formatted it.
     pub fn is_still_there(&self) -> Result<bool> {
         // It does not have to be in the same state. Another volume of the container can have changed.
@@ -346,20 +480,42 @@ impl FileSystem {
 
     /// The volume as it was for a backup. They count from 1.
     fn backup(&self, nth: u64) -> Result<Arc<Moment>> {
+        if let Some(m) = lock(&self.rescued).get(&nth) {
+            return Ok(m.clone());
+        }
         if let Some(m) = lock(&self.opened).get(nth) {
             return Ok(m);
         }
+        let _turn = lock(&self.opening);
+        if let Some(m) = lock(&self.rescued).get(&nth).cloned().or_else(|| lock(&self.opened).get(nth)) {
+            // Somebody else was faster.
+            return Ok(m);
+        }
         let snapshot = (nth as usize).checked_sub(1).and_then(|i| self.backups.get(i));
-        let vol = self.first.vol.at(snapshot.ok_or_else(|| Error::corrupt("there is no such backup"))?)?;
-        // Everything is in one folder, whose name also is the date.
-        let mut folders = vol.children(vol.root)?.into_iter().filter(|c| c.folder && c.name.ends_with(".backup"));
-        let top = match (folders.next(), folders.next()) {
-            (Some(only), None) => only.id,
-            _ => vol.root,
-        };
-        let m = Arc::new(Moment { vol, nth, top });
-        lock(&self.opened).put(nth, m.clone(), 1);
+        let snapshot = snapshot.ok_or_else(|| Error::corrupt("there is no such backup"))?;
+        let answers = || self.container.is_on(&**self.dev.below()).unwrap_or(false);
+        let vol = self.first.vol.at(snapshot, nth, &Ask { answers: &answers, searching: &self.searching })?;
+        let is_rescued = vol.rescue.is_some();
+        let m = Arc::new(self.moment_of(vol, nth));
+        if is_rescued {
+            lock(&self.rescued).insert(nth, m.clone());
+        } else {
+            lock(&self.opened).put(nth, m.clone(), 1);
+        }
         Ok(m)
+    }
+
+    fn moment_of(&self, vol: Volume, nth: u64) -> Moment {
+        let mut top = vol.root;
+        if nth != 0 {
+            // Everything in a backup is in one folder, whose name also is the date.
+            let list = vol.list(vol.root).map(|l| l.0).unwrap_or_default();
+            let mut folders = list.into_iter().filter(|c| c.folder && c.name.ends_with(".backup"));
+            if let (Some(only), None) = (folders.next(), folders.next()) {
+                top = only.id;
+            }
+        }
+        Moment { vol, nth, top }
     }
 
     fn has_backup(&self, date: &str) -> bool {
@@ -372,11 +528,14 @@ impl FileSystem {
     }
 
     pub(super) fn folder(&self, m: &Moment, id: u64) -> Result<Arc<Folder>> {
-        if let Some(f) = lock(&self.folders).get((m.nth, id)) {
+        // What was known before a list of files turned out to be damaged is not right any more.
+        let time = m.nth << 1 | u64::from(m.vol.rescue.is_some());
+        if let Some(f) = lock(&self.folders).get((time, id)) {
             return Ok(f);
         }
-        let mut children = m.vol.children(id)?;
+        let (mut children, mut is_whole) = m.vol.list(id)?;
         if m.nth == 0 && id == m.top {
+            is_whole &= !self.is_missing;
             let backups = self.backups.iter().zip(1..);
             children.extend(backups.map(|(b, nth)| Child { name: b.name.clone(), id: BACKUP | nth, folder: true }));
         }
@@ -386,8 +545,8 @@ impl FileSystem {
         let exact = |c: &Child, shown: &[u16]| c.name.nfc().eq(char::decode_utf16(shown.iter().copied()).flatten());
         let has_numbers = names::make_unique(&mut items, exact, |n| self.key(n));
         let index = items.iter().enumerate().map(|(i, (_, name))| (self.key(name), i)).collect();
-        let folder = Arc::new(Folder { items, index, has_numbers });
-        lock(&self.folders).put((m.nth, id), folder.clone(), folder.items.len() + 1);
+        let folder = Arc::new(Folder { items, index, has_numbers, is_whole });
+        lock(&self.folders).put((time, id), folder.clone(), folder.items.len() + 1);
         Ok(folder)
     }
 
@@ -464,9 +623,9 @@ impl FileSystem {
             return Ok((inode, None));
         }
         let target = m.vol.link_target(inode.id)?;
-        match self.walk(m, folder, &target, 0) {
-            Ok(Some(i)) if !i.is_folder() => Ok((i, None)),
-            Err(Error::Io(e)) => Err(e.into()),
+        // If the target is damaged, it must not look like a short text.
+        match self.walk(m, folder, &target, 0)? {
+            Some(i) if !i.is_folder() => Ok((i, None)),
             _ => Ok((inode, Some(target))),
         }
     }
@@ -488,6 +647,9 @@ impl FileSystem {
         for part in rest.split('/').filter(|p| !p.is_empty() && *p != ".") {
             let Some(folder) = cur.filter(Inode::is_folder) else { return Ok(None) };
             if part == ".." {
+                if folder.parent == LOST.into() {
+                    return Err(Error::Corrupt("nobody knows where a folder is".into()));
+                }
                 cur = if folder.id == m.vol.root { None } else { Some(self.inode(m, folder.parent)?) };
                 continue;
             }
@@ -531,13 +693,15 @@ impl FileSystem {
     }
 
     pub fn lookup(&self, path: &[u16]) -> Result<Info> {
-        let now = self.now();
-        let at = self.locate(&now, path)?;
-        Ok(self.describe(&at.moment, &at.name, at.inode, at.folder)?.1)
+        self.reading(|| {
+            let now = self.now();
+            let at = self.locate(&now, path)?;
+            Ok(self.describe(&at.moment, &at.name, at.inode, at.folder)?.1)
+        })
     }
 
     pub fn open(&self, path: &[u16]) -> Result<(Handle, Info)> {
-        self.open_at(&self.now(), path)
+        self.reading(|| self.open_at(&self.now(), path))
     }
 
     pub(super) fn open_at(&self, now: &Arc<Moment>, path: &[u16]) -> Result<(Handle, Info)> {
@@ -549,7 +713,8 @@ impl FileSystem {
         let new = || {
             let contents = target.map_or_else(OnceLock::new, |t| Contents::Text(t.into_bytes()).into());
             let body = Body { inode, size: info.size, valid: info.size, contents, is_own: false, deleted: false };
-            Arc::new(File { id, folder: info.folder, offline: info.offline, moment, body: RwLock::new(body) })
+            let is_late = self.shared.as_ref().is_some_and(|s| s.is_stopping());
+            Arc::new(File { id, folder: info.folder, is_late, offline: info.offline, moment, body: RwLock::new(body) })
         };
         let file = if self.shared.is_some() {
             let mut open = lock(&self.open);
@@ -584,7 +749,11 @@ impl FileSystem {
     /// The volume a file belongs to.
     fn moment(&self, f: &File) -> Now<'_> {
         let now = self.now();
-        if f.moment.nth == 0 { now } else { Now { moment: f.moment.clone(), ..now } }
+        if f.moment.nth == 0 {
+            return now;
+        }
+        let rescued = lock(&self.rescued).get(&f.moment.nth).cloned();
+        Now { moment: rescued.unwrap_or_else(|| f.moment.clone()), ..now }
     }
 
     /// One entry of a folder. Something unreadable must not hide the rest of the folder.
@@ -603,16 +772,27 @@ impl FileSystem {
         Entry { name: name.to_vec(), info: info.unwrap_or_else(|_| unknown()) }
     }
 
-    pub fn list(&self, h: &Handle) -> Result<Vec<Entry>> {
+    pub fn list(&self, h: &Handle) -> Result<Listing> {
         if !h.info.folder {
             return Err(Error::NotADirectory);
         }
-        let m = self.moment(&h.file);
-        let folder = self.folder(&m, h.file.id)?;
-        // Files with neighbouring numbers are close to each other on the disk.
-        let mut items: Vec<&(Child, Vec<u16>)> = folder.items.iter().collect();
-        items.sort_unstable_by_key(|(c, _)| c.id);
-        Ok(items.into_iter().map(|(c, name)| self.entry_for(&m, h.file.id, c, name)).collect())
+        let list = |is_first: bool| {
+            let m = self.moment(&h.file);
+            let folder = self.folder(&m, h.file.id)?;
+            // Files with neighbouring numbers are close to each other on the disk.
+            let mut items: Vec<&(Child, Vec<u16>)> = folder.items.iter().collect();
+            items.sort_unstable_by_key(|(c, _)| c.id);
+            let mut entries = Vec::with_capacity(items.len());
+            for (c, name) in items {
+                entries.push(self.entry_for(&m, h.file.id, c, name));
+                if is_first && has_troubles() {
+                    // Every further look at a bad place could take many seconds.
+                    return Err(Error::corrupt("a list of files is damaged"));
+                }
+            }
+            Ok(Listing { entries, is_whole: folder.is_whole })
+        };
+        self.reading_twice(|| list(true), || list(false))
     }
 
     /// One entry of an open folder, with its name in the proper spelling.
@@ -620,22 +800,26 @@ impl FileSystem {
         if !h.info.folder {
             return Err(Error::NotADirectory);
         }
-        let m = self.moment(&h.file);
-        let folder = self.folder(&m, h.file.id)?;
-        let (child, shown) = folder.find(&self.key(name)).ok_or(Error::NotFound)?;
-        Ok(self.entry_for(&m, h.file.id, child, shown))
+        self.reading(|| {
+            let m = self.moment(&h.file);
+            let folder = self.folder(&m, h.file.id)?;
+            let (child, shown) = folder.find(&self.key(name)).ok_or(Error::NotFound)?;
+            Ok(self.entry_for(&m, h.file.id, child, shown))
+        })
     }
 
     /// Info about the folder above, for the entry "..".
     pub fn parent_info(&self, h: &Handle) -> Result<Info> {
-        // Above a backup is the volume as it is now.
-        let is_top = h.file.id == h.file.moment.top;
-        let m = if is_top { self.now() } else { self.moment(&h.file) };
-        let id = if is_top { m.top } else { self.inode(&m, h.file.id)?.parent };
-        if m.nth != 0 && id == m.top {
-            return Ok(self.backup_info(m.nth));
-        }
-        Ok(info(&m, &self.inode(&m, id)?, false))
+        self.reading(|| {
+            // Above a backup is the volume as it is now.
+            let is_top = h.file.id == h.file.moment.top;
+            let m = if is_top { self.now() } else { self.moment(&h.file) };
+            let id = if is_top { m.top } else { self.inode(&m, h.file.id)?.parent };
+            if m.nth != 0 && id == m.top {
+                return Ok(self.backup_info(m.nth));
+            }
+            Ok(info(&m, &self.inode(&m, id)?, false))
+        })
     }
 
     // ---- contents ----
@@ -667,7 +851,7 @@ impl FileSystem {
             return Ok(0);
         }
         let buf = &mut buf[..n];
-        match self.contents(&h.file, &b)? {
+        match self.reading(|| self.contents(&h.file, &b))? {
             Contents::Plain(s) => {
                 let known = b.valid.saturating_sub(off).min(n as u64) as usize;
                 s.read(off, &mut buf[..known])?;

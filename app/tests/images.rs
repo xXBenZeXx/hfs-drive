@@ -109,6 +109,31 @@ fn an_old_floppy_disk() {
     }
 }
 
+/// Damage in the list of files only turns out when somebody opens the folder. Then everybody can see it.
+#[test]
+fn a_damaged_list_of_files() {
+    let user = User::new("damaged");
+    let (dev, fs) = mount(support::image("plain"), true);
+    fs.mkdir("\\Fotos");
+    (0..100).for_each(|i| fs.put(&format!("\\Fotos\\Bild {i}.jpg"), b"Bild"));
+    fs.unmount().unwrap();
+    let mut data = dev.snapshot();
+    let name: Vec<u8> = "Bild 50.jpg".encode_utf16().chain([2]).flat_map(u16::to_be_bytes).collect();
+    let at = data.windows(name.len()).position(|x| x == name).unwrap();
+    data[at / 4096 * 4096..][..4096].fill(0);
+    let path = user.put("Kaputt.dmg", &gpt(512, &[(HFS, &data)]));
+    let all = user.open(&path);
+    let [e] = &all[..] else { panic!("{all:?}") };
+    assert_eq!(e.state, State::Ready(Some(ReadOnly::Requested)));
+    assert_eq!(fs::read_dir(root(e).join("Fotos")).unwrap().count(), 100);
+    let end = Instant::now() + Duration::from_secs(10);
+    while user.volumes(number_of(&e.key))[0].state != State::Ready(Some(ReadOnly::ListDamaged)) {
+        assert!(Instant::now() < end, "{:?}", user.volumes(number_of(&e.key)));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    user.close(number_of(&e.key), &path);
+}
+
 #[test]
 fn an_image_becomes_a_drive() {
     let user = User::new("drive");

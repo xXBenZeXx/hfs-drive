@@ -360,7 +360,7 @@ fn special_things_can_be_changed_safely() {
 /// Walks through everything, as Explorer would, and ignores errors.
 fn use_everything(fs: &FileSystem, folder: &str, depth: u32) {
     let Ok((h, _)) = fs.open(&w(&format!("{folder}\\"))) else { return };
-    let list = fs.list(&h).unwrap_or_default();
+    let list = fs.list(&h).map(|l| l.entries).unwrap_or_default();
     let _ = fs.close(h);
     for e in list.iter().take(300) {
         let path = format!("{folder}\\{}", s(&e.name));

@@ -12,6 +12,7 @@ use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::names;
+use crate::rescue::{Searching, Trouble};
 use crate::unicode;
 use crate::volume::{Item, ReadOnly, Volume};
 use std::collections::HashMap;
@@ -52,6 +53,14 @@ pub struct Info {
 pub struct Entry {
     pub name: Vec<u16>,
     pub info: Info,
+}
+
+/// Everything in a folder.
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    /// Nothing is missing. That can only be different if the volume is damaged.
+    pub is_whole: bool,
 }
 
 /// Values to change, `None` leaves a value as it is. Dates are counted as in [`Info`].
@@ -96,6 +105,8 @@ struct Body {
 struct File {
     id: u32,
     folder: bool,
+    /// It was opened when the volume was already known to be damaged, so nothing about it changes.
+    is_late: bool,
     body: RwLock<Body>,
 }
 
@@ -131,6 +142,8 @@ struct State {
     last_commit: Instant,
     /// The computer sleeps. Nothing may be changed until it is certain that the disk is still the same.
     asleep: bool,
+    /// The list of files is being searched, because something in it is damaged. Items must not come or go meanwhile.
+    is_searching: bool,
 }
 
 pub struct FileSystem {
@@ -148,6 +161,9 @@ pub struct FileSystem {
     was_writable: bool,
     /// File contents were written since the last commit.
     data_written: AtomicBool,
+    /// Only one at a time can search the list of files.
+    turn: Mutex<()>,
+    searching: Searching,
 }
 
 struct Found {
@@ -164,6 +180,11 @@ fn header_on_disk(dev: &dyn BlockDevice, base: u64) -> Result<[u8; VOLUME_HEADER
     let mut b = [0; VOLUME_HEADER_SIZE];
     dev.read_at(base + VOLUME_HEADER_OFFSET, &mut b)?;
     Ok(b)
+}
+
+/// A number that is practically never the same for different contents.
+pub(crate) fn number_of(b: &[u8]) -> u64 {
+    b.iter().fold(0xCBF2_9CE4_8422_2325, |n, &b| (n ^ u64::from(b)).wrapping_mul(0x100_0000_01B3))
 }
 
 fn starts_with_dot(name: &[u16]) -> bool {
@@ -210,15 +231,16 @@ impl State {
         if self.vol.is_case_sensitive() { name.to_vec() } else { unicode::fold(&unicode::decompose(name)) }
     }
 
-    /// Everything in a folder with the names Windows gets to see. Those are always unique.
-    fn entries(&mut self, folder: u32) -> Result<Vec<(Item, Vec<u16>)>> {
-        let mut items = self.vol.children(folder)?;
+    /// Everything in a folder with the names Windows gets to see. Those are always unique. The second part is
+    /// false if something is missing.
+    fn entries(&mut self, folder: u32) -> Result<(Vec<(Item, Vec<u16>)>, bool)> {
+        let (mut items, is_whole) = self.vol.list(folder)?;
         items.retain(|i| !self.vol.is_internal(i));
         let mut list: Vec<(Item, Vec<u16>)> =
             items.into_iter().map(|i| { let shown = names::to_windows(&i.name); (i, shown) }).collect();
         // Names without replaced characters keep precedence, because they are looked up first.
         names::make_unique(&mut list, |i, shown| unicode::decompose(shown) == i.name, |n| self.name_key(n));
-        Ok(list)
+        Ok((list, is_whole))
     }
 
     /// Finds the item Windows means by a name, and the name in its proper spelling.
@@ -233,7 +255,7 @@ impl State {
         }
         if names::needs_folder_scan(name) {
             let wanted = self.name_key(name);
-            let list = self.entries(folder)?;
+            let (list, _) = self.entries(folder)?;
             return Ok(list.into_iter().find(|(_, shown)| self.name_key(shown) == wanted));
         }
         Ok(None)
@@ -277,9 +299,8 @@ impl State {
             return Ok((self.vol.follow_hard_link(entry.clone())?.rec, None));
         }
         let text = self.vol.read_small(&entry.rec, 4096)?;
-        match self.walk(entry.parent, &String::from_utf8_lossy(&text), 0) {
-            Ok(Some(target)) if !target.rec.is_folder() => Ok((target.rec, None)),
-            Err(Error::Io(e)) => Err(e.into()),
+        match self.walk(entry.parent, &String::from_utf8_lossy(&text), 0)? {
+            Some(target) if !target.rec.is_folder() => Ok((target.rec, None)),
             _ => Ok((entry.rec.clone(), Some(text))),
         }
     }
@@ -289,12 +310,16 @@ impl State {
         if depth > MAX_LINK_DEPTH {
             return Ok(None);
         }
-        let mut cur = self.vol.item(folder)?;
+        // Only the number of a folder is needed. Nothing else about it has to be readable.
+        let mut cur = Some(Item::folder(folder));
         let mut rest = path;
         if path.starts_with('/') {
-            cur = self.vol.item(ID_ROOT)?;
+            cur = Some(Item::folder(ID_ROOT));
             // On a Mac, the volume itself is a folder below /Volumes.
             let label = String::from_utf16_lossy(&self.vol.label()?).replace('/', ":");
+            if label.is_empty() && self.vol.is_rescued() && path.starts_with("/Volumes/") {
+                return Err(Error::corrupt("the name of the volume is lost"));
+            }
             if let Some(inside) = path.strip_prefix("/Volumes/").and_then(|p| p.strip_prefix(label.as_str()))
                 && (inside.is_empty() || inside.starts_with('/'))
             {
@@ -304,12 +329,16 @@ impl State {
         for part in rest.split('/').filter(|p| !p.is_empty() && *p != ".") {
             let Some(folder) = cur.filter(|i| i.rec.is_folder()) else { return Ok(None) };
             if part == ".." {
-                let parent = self.vol.thread(folder.rec.id())?.map_or(ID_ROOT_PARENT, |t| t.parent);
-                cur = if parent == ID_ROOT_PARENT { None } else { self.vol.item(parent)? };
+                let parent = self.vol.above(folder.rec.id())?;
+                cur = (parent != ID_ROOT_PARENT).then(|| Item::folder(parent));
                 continue;
             }
             let name: Vec<u16> = part.encode_utf16().map(|c| if c == b':' as u16 { b'/' as u16 } else { c }).collect();
             let Some(item) = self.vol.find(folder.rec.id(), &unicode::decompose(&name))? else { return Ok(None) };
+            if item.rec.id() == 0 {
+                // The link must not look like a short text then.
+                return Err(Error::corrupt("the target of a link is unreadable"));
+            }
             cur = if item.rec.is_symlink() {
                 let text = self.vol.read_small(&item.rec, 4096)?;
                 self.walk(item.parent, &String::from_utf8_lossy(&text), depth + 1)?
@@ -351,15 +380,16 @@ impl State {
 
     fn commit(&mut self, wait: bool) -> Result<()> {
         let files: Vec<Arc<File>> = self.open.values().map(|(f, _)| f.clone()).collect();
+        // Even if one of them cannot be saved, the others can.
+        let mut saved = Ok(());
         for f in files {
-            if wait {
-                self.save(&f, &mut f.write())?;
-            } else if let Ok(mut b) = f.body.try_write() {
-                self.save(&f, &mut b)?;
+            let body = if wait { Some(f.write()) } else { f.body.try_write().ok() };
+            if let Some(mut b) = body {
+                saved = saved.and(self.save(&f, &mut b));
             }
         }
         self.last_commit = Instant::now();
-        self.vol.commit()
+        self.vol.commit().and(saved)
     }
 
     /// Contents of a deleted file are gone, even if it is still open somewhere.
@@ -409,9 +439,12 @@ impl FileSystem {
                 last_change: Instant::now(),
                 last_commit: Instant::now(),
                 asleep: false,
+                is_searching: false,
             }),
             awake: Condvar::new(),
             data_written: AtomicBool::new(false),
+            turn: Mutex::default(),
+            searching: Searching::default(),
         }
     }
 
@@ -433,6 +466,66 @@ impl FileSystem {
         Self::usable(self.awake.wait_while(s, |s| s.asleep))
     }
 
+    /// For everything that adds, moves or removes items.
+    fn lock_list(&self) -> MutexGuard<'_, State> {
+        let s = self.lock_even_asleep();
+        Self::usable(self.awake.wait_while(s, |s| s.asleep || s.is_searching))
+    }
+
+    /// Runs something that only reads. If the list of files turns out to be damaged, everything that is left of
+    /// it is found first, and then it runs again.
+    fn reading<T>(&self, f: impl Fn(&mut State) -> Result<T>) -> (MutexGuard<'_, State>, Result<T>) {
+        let mut s = self.lock();
+        let first = f(&mut s);
+        let trouble = s.vol.take_trouble();
+        if trouble == Trouble::None {
+            return (s, first);
+        }
+        // If somebody else is already searching, it is enough to wait for that.
+        drop(s);
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        s = self.lock();
+        if !s.vol.is_rescued() {
+            let Some(search) = s.vol.begin_search(trouble) else { return (s, first) };
+            // Whatever was changed up to now gets to the disk at once, because the search can take minutes.
+            // If only a single file cannot be saved, whoever is writing to it hears about it later.
+            if s.vol.is_in_use() || self.data_written.load(Ordering::Relaxed) {
+                let _ = s.commit(true);
+            }
+            if s.vol.read_only == Some(ReadOnly::WriteFailed) || s.vol.cache.dirty_bytes() > 0 {
+                return (s, first);
+            }
+            let mut cache = s.vol.cache.twin();
+            s.is_searching = true;
+            drop(s);
+            // Everybody else can go on, except for those who add or remove something.
+            let unexpected_end = Done(self);
+            let found = search.run(&mut cache, &self.searching);
+            s = self.lock();
+            // They have to wait until the result is in use as well. Otherwise it would not know about what they do.
+            std::mem::forget(unexpected_end);
+            s.is_searching = false;
+            self.awake.notify_all();
+            match found {
+                Err(_) => return (s, first),
+                Ok(None) => s.vol.was_false_alarm(),
+                Ok(Some(found)) => s.vol.use_rescue(found),
+            }
+        }
+        let again = f(&mut s);
+        (s, again)
+    }
+
+    /// What was left of a damaged list of files, for the log.
+    pub fn describe_damage(&self) -> Option<String> {
+        self.lock_even_asleep().vol.damage().map(String::from)
+    }
+
+    /// Whether the list of files is being searched, because it is damaged.
+    pub fn searching(&self) -> &Searching {
+        &self.searching
+    }
+
     fn small_blocks(&self) -> bool {
         (self.bs as usize) < PAGE
     }
@@ -446,7 +539,7 @@ impl FileSystem {
     }
 
     pub fn set_label(&self, label: &[u16]) -> Result<()> {
-        let mut s = self.lock();
+        let mut s = self.lock_list();
         let old = s.vol.label()?;
         let new = names::for_renamed_item(&old, label)?;
         s.last_change = Instant::now();
@@ -487,15 +580,16 @@ impl FileSystem {
     // ---- finding and opening ----
 
     pub fn lookup(&self, path: &[u16]) -> Result<Info> {
-        let mut s = self.lock();
-        let f = s.resolve(path)?;
-        Ok(s.info(&f.rec, &f.entry.name, f.text.as_deref()))
+        self.reading(|s| {
+            let f = s.resolve(path)?;
+            Ok(s.info(&f.rec, &f.entry.name, f.text.as_deref()))
+        })
+        .1
     }
 
     pub fn open(&self, path: &[u16]) -> Result<(Handle, Info)> {
-        let mut s = self.lock();
-        let found = s.resolve(path)?;
-        self.open_found(&mut s, found)
+        let (mut s, found) = self.reading(|s| s.resolve(path));
+        self.open_found(&mut s, found?)
     }
 
     fn open_found(&self, s: &mut State, found: Found) -> Result<(Handle, Info)> {
@@ -521,7 +615,7 @@ impl FileSystem {
                 } else if !rec.is_folder() {
                     b.map = s.vol.map(id, ForkKind::Data, &rec.fork(ForkKind::Data))?;
                 }
-                Arc::new(File { id, folder: rec.is_folder(), body: RwLock::new(b) })
+                Arc::new(File { id, folder: rec.is_folder(), is_late: s.vol.read_only().is_some(), body: RwLock::new(b) })
             }
         };
         s.open.entry(id).or_insert_with(|| (file.clone(), 0)).1 += 1;
@@ -547,10 +641,10 @@ impl FileSystem {
         s.open.remove(&id);
         let mut b = h.file.write();
         let mut result = filled;
-        let is_plain = !h.file.folder && !b.deleted && matches!(b.source, Source::Plain);
-        if is_plain && s.vol.read_only().is_some() && b.map.size != b.size {
+        let is_plain = !h.file.folder && !h.file.is_late && !b.deleted && matches!(b.source, Source::Plain);
+        if is_plain && s.vol.read_only.is_some() && b.map.size != b.size {
             result = result.and(Err(Error::unsaved()));
-        } else if is_plain && s.vol.read_only().is_none() {
+        } else if is_plain && s.vol.read_only.is_none() {
             let needed = b.size.div_ceil(u64::from(self.bs)) as u32;
             if b.map.blocks > needed && b.size <= b.valid {
                 // Space reserved in advance.
@@ -576,18 +670,23 @@ impl FileSystem {
         info
     }
 
-    pub fn list(&self, h: &Handle) -> Result<Vec<Entry>> {
+    pub fn list(&self, h: &Handle) -> Result<Listing> {
         if !h.file.folder {
             return Err(Error::NotADirectory);
         }
-        let mut s = self.lock();
-        let mut out = Vec::new();
-        for (item, name) in s.entries(h.file.id)? {
-            // An unreadable link must not hide the rest of the folder.
-            let (rec, text) = s.follow(&item).unwrap_or_else(|_| (item.rec.clone(), None));
-            out.push(Entry { info: s.info(&rec, &item.name, text.as_deref()), name });
-        }
-        Ok(out)
+        self.reading(|s| {
+            let (list, is_whole) = s.entries(h.file.id)?;
+            let mut entries = Vec::new();
+            for (item, name) in list {
+                // An unreadable link must not hide the rest of the folder. After the first one, everything is done again
+                // anyway, and every further look at a bad place could take many seconds.
+                let followed = if s.vol.has_trouble() { None } else { s.follow(&item).ok() };
+                let (rec, text) = followed.unwrap_or_else(|| (item.rec.clone(), None));
+                entries.push(Entry { info: s.info(&rec, &item.name, text.as_deref()), name });
+            }
+            Ok(Listing { entries, is_whole })
+        })
+        .1
     }
 
     /// One entry of an open folder, with its name in the proper spelling.
@@ -595,18 +694,22 @@ impl FileSystem {
         if !h.file.folder {
             return Err(Error::NotADirectory);
         }
-        let mut s = self.lock();
-        let (item, name) = s.child(h.file.id, name)?.ok_or(Error::NotFound)?;
-        let (rec, text) = s.follow(&item).unwrap_or_else(|_| (item.rec.clone(), None));
-        Ok(Entry { info: s.info(&rec, &item.name, text.as_deref()), name })
+        self.reading(|s| {
+            let (item, name) = s.child(h.file.id, name)?.ok_or(Error::NotFound)?;
+            let (rec, text) = s.follow(&item).unwrap_or_else(|_| (item.rec.clone(), None));
+            Ok(Entry { info: s.info(&rec, &item.name, text.as_deref()), name })
+        })
+        .1
     }
 
     /// Info about the folder above, for the entry "..".
     pub fn parent_info(&self, h: &Handle) -> Result<Info> {
-        let mut s = self.lock();
-        let parent = s.vol.thread(h.file.id)?.map_or(ID_ROOT, |t| t.parent.max(ID_ROOT));
-        let item = s.vol.item(parent)?.ok_or(Error::NotFound)?;
-        Ok(s.info(&item.rec, &item.name, None))
+        self.reading(|s| {
+            let parent = s.vol.thread(h.file.id)?.map_or(ID_ROOT, |t| t.parent.max(ID_ROOT));
+            let item = s.vol.item(parent)?.ok_or(Error::NotFound)?;
+            Ok(s.info(&item.rec, &item.name, None))
+        })
+        .1
     }
 
     // ---- contents ----
@@ -683,7 +786,7 @@ impl FileSystem {
         }
         loop {
             let s = self.lock();
-            if s.vol.read_only().is_some() {
+            if s.vol.read_only.is_some() {
                 return Err(Error::ReadOnly);
             }
             let mut b = f.write();
@@ -715,7 +818,7 @@ impl FileSystem {
     }
 
     fn check_writable(&self, s: &State, f: &File) -> Result<()> {
-        if s.vol.read_only().is_some() {
+        if s.vol.read_only.is_some() || f.is_late {
             Err(Error::ReadOnly)
         } else if f.folder {
             Err(Error::IsADirectory)
@@ -847,7 +950,7 @@ impl FileSystem {
     // ---- changing the tree ----
 
     pub fn create(&self, path: &[u16], folder: bool, basics: &Basics) -> Result<(Handle, Info)> {
-        let mut s = self.lock();
+        let mut s = self.lock_list();
         let (parent, name) = s.parent_of(path)?;
         if s.child(parent, name)?.is_some() {
             return Err(Error::Exists);
@@ -871,7 +974,7 @@ impl FileSystem {
 
     pub fn set_basics(&self, h: &Handle, basics: &Basics) -> Result<Info> {
         let mut s = self.lock();
-        if s.vol.read_only().is_some() {
+        if s.vol.read_only.is_some() || h.file.is_late {
             return Err(Error::ReadOnly);
         }
         let mut b = h.file.write();
@@ -887,7 +990,7 @@ impl FileSystem {
 
     /// Whether [`Self::delete`] would work.
     pub fn can_delete(&self, path: &[u16]) -> Result<()> {
-        let mut s = self.lock();
+        let mut s = self.lock_list();
         if s.vol.read_only().is_some() {
             return Err(Error::ReadOnly);
         }
@@ -906,7 +1009,7 @@ impl FileSystem {
     }
 
     pub fn delete(&self, path: &[u16]) -> Result<()> {
-        let mut s = self.lock();
+        let mut s = self.lock_list();
         let (entry, _) = s.locate(path)?;
         if entry.rec.id() == ID_ROOT {
             return Err(Error::Denied("this is the volume itself"));
@@ -918,7 +1021,7 @@ impl FileSystem {
     }
 
     pub fn rename(&self, path: &[u16], new_path: &[u16], replace: bool) -> Result<()> {
-        let mut s = self.lock();
+        let mut s = self.lock_list();
         let (entry, _) = s.locate(path)?;
         if entry.rec.id() == ID_ROOT {
             return Err(Error::Denied("this is the volume itself"));
@@ -963,7 +1066,7 @@ impl FileSystem {
     }
 
     fn save_all(&self, s: &mut State) -> Result<()> {
-        if s.vol.read_only().is_some() {
+        if s.vol.read_only.is_some() {
             return if self.was_writable { Err(Error::unsaved()) } else { Ok(()) };
         }
         self.data_written.store(false, Ordering::Relaxed);
@@ -974,7 +1077,7 @@ impl FileSystem {
     pub fn tick(&self) -> Result<()> {
         let Ok(mut s) = self.state.try_lock() else { return Ok(()) };
         let data = self.data_written.load(Ordering::Relaxed);
-        if s.asleep || s.vol.read_only().is_some() || !(data || s.vol.is_in_use()) {
+        if s.asleep || s.vol.read_only.is_some() || !(data || s.vol.is_in_use()) {
             return Ok(());
         }
         let idle = s.last_change.elapsed() >= CLEAN_AFTER;
@@ -992,7 +1095,13 @@ impl FileSystem {
     pub fn is_unfinished(&self) -> bool {
         let s = self.lock_even_asleep();
         let is_waiting = self.data_written.load(Ordering::Relaxed) || s.vol.is_in_use();
-        s.vol.read_only().is_none() && (is_waiting || s.open.values().any(|(f, _)| f.is_incomplete()))
+        s.vol.read_only.is_none() && (is_waiting || s.open.values().any(|(f, _)| f.is_incomplete()))
+    }
+
+    /// Whether anything can still be written. If the list of files is damaged, that is only what belongs to files that were
+    /// open before.
+    pub fn is_open_for_writing(&self) -> bool {
+        self.lock_even_asleep().vol.read_only.is_none()
     }
 
     /// Finishes everything before the drive goes away.
@@ -1049,6 +1158,11 @@ impl FileSystem {
         Ok(self.first_header.is_none_or(|h| lasting(&h) == lasting(&now)))
     }
 
+    /// Every use of the volume changes its header.
+    pub fn stamp(&self) -> Result<u64> {
+        Ok(number_of(&header_on_disk(&**self.dev.below(), self.base)?))
+    }
+
     /// Whether somebody else has written to the volume since it was opened for reading.
     pub fn has_changed(&self) -> Result<bool> {
         let now = header_on_disk(&**self.dev.below(), self.base)?;
@@ -1062,6 +1176,16 @@ impl FileSystem {
         s.vol.read_only = Some(ReadOnly::WriteFailed);
         s.asleep = false;
         self.awake.notify_all();
+    }
+}
+
+/// Whatever happens during a search, others can go on afterwards.
+struct Done<'a>(&'a FileSystem);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.lock_even_asleep().is_searching = false;
+        self.0.awake.notify_all();
     }
 }
 

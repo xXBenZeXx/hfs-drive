@@ -114,19 +114,9 @@ fn zero_ended(s: &str) -> Vec<u8> {
     [s.as_bytes(), &[0]].concat()
 }
 
-/// The order of all records of a volume. The length of a name does not matter, only its number and
-/// then its letters.
+/// The order of all records of a volume.
 fn compare(a: &[u8], b: &[u8]) -> Ordering {
-    let number = |k: &[u8]| if k.len() >= 16 { le64(k, 8) } else { 0 };
-    let (owner_a, owner_b) = (owner(a), owner(b));
-    owner_a.cmp(&owner_b).then_with(|| match owner_a.1 {
-        NAME if a.len() >= 12 && b.len() >= 12 => {
-            let number = |k: &[u8]| le32(k, 8) >> names::LENGTH_BITS;
-            number(a).cmp(&number(b)).then_with(|| a[12..].cmp(&b[12..]))
-        }
-        NAME | ATTRIBUTE => a.get(10..).cmp(&b.get(10..)),
-        _ => number(a).cmp(&number(b)),
-    })
+    order(a, true).cmp(&order(b, true))
 }
 
 /// Additional fields: kind, properties and contents.

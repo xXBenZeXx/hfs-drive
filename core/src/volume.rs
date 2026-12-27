@@ -8,6 +8,7 @@ use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::journal::Journal;
+use crate::rescue::{Ask, LOST, MOST_ALARMS, Rescue, Searching, Trouble};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -50,6 +51,8 @@ pub enum ReadOnly {
     OldFormat,
     /// The same, and something in its list of files is damaged, so some of them may be missing.
     OldDamaged,
+    /// The list of files is damaged, and some of them could be missing. Everything that is left of it can be read.
+    ListDamaged,
 }
 
 /// The journal as found on the volume.
@@ -72,7 +75,11 @@ pub struct Volume {
     pub(crate) extents: BTree,
     pub(crate) attributes: Option<BTree>,
     pub(crate) bitmap: ForkMap,
+    /// Why nothing at all can be written.
     pub(crate) read_only: Option<ReadOnly>,
+    /// The list of files turned out to be damaged. Files that were open before still get their contents, and nothing else
+    /// is changed.
+    pub(crate) damage: Option<ReadOnly>,
     pub(crate) private_files: Option<u32>,
     pub(crate) private_folders: Option<u32>,
     case_sensitive: bool,
@@ -85,12 +92,43 @@ pub struct Volume {
     /// files that come back after a power loss.
     pub(crate) freed: BTreeMap<u32, u32>,
     pub(crate) freed_now: Vec<Extent>,
+    /// Nobody knows for sure which blocks are free, so writing anything could destroy other files.
+    pub(crate) is_space_wrong: bool,
     /// The volume is marked as "in use" on disk.
     pub(crate) in_use: bool,
     /// Places of the backup copies of the volume header.
     pub(crate) backups: Vec<u64>,
     /// Folder with Time Machine backups. Its contents are linked with each other.
     pub(crate) backup_folder: Option<u32>,
+
+    /// Something in the list of files could not be read, see [`Self::search`].
+    trouble: Trouble,
+    rescue: Option<Rescue>,
+    /// How often there was trouble without any damage.
+    false_alarms: u32,
+}
+
+/// Everything that is needed to look for what is left of a damaged list of files.
+pub(crate) struct Search {
+    trouble: Trouble,
+    tree: BTree,
+    case_sensitive: bool,
+    dev: Arc<SameDisk>,
+    header_at: u64,
+}
+
+impl Search {
+    fn disk_answers(&self) -> bool {
+        self.dev.read_at(self.header_at, &mut [0; VOLUME_HEADER_SIZE]).is_ok()
+    }
+
+    /// Nothing means that the list is in order. It fails if the disk does not answer.
+    pub fn run(self, cache: &mut MetaCache, searching: &Searching) -> Result<Option<Rescue>> {
+        let ask = Ask { answers: &|| self.disk_answers(), searching };
+        let found = Rescue::new(&self.tree, cache, self.case_sensitive, &ask)?;
+        let is_false_alarm = self.trouble == Trouble::NoAnswer && found.is_complete && !found.has_bad_places;
+        Ok((!is_false_alarm).then_some(found))
+    }
 }
 
 /// A file or folder with its place in the tree.
@@ -102,6 +140,13 @@ pub struct Item {
     pub rec: Record,
     /// For hard links: the link itself. `rec` is the shared content then.
     pub link: Option<Record>,
+}
+
+impl Item {
+    /// A folder of which only the number is known.
+    pub(crate) fn folder(id: u32) -> Item {
+        Item { parent: 0, name: Vec::new(), rec: Record::new(true, id, 0), link: None }
+    }
 }
 
 /// Reads the contents of one file without needing the volume.
@@ -154,6 +199,11 @@ impl Volume {
     /// Opens the volume on a partition. With `write` it becomes writable if that is safe,
     /// see [`Self::read_only`]. Without it, not a single byte is written.
     pub fn open(dev: Arc<dyn BlockDevice>, write: bool) -> Result<Self> {
+        Volume::open_with(dev, write, &Searching::default())
+    }
+
+    /// The same for somebody who wants to know whether it takes longer, because the list of files is damaged.
+    pub fn open_with(dev: Arc<dyn BlockDevice>, write: bool, searching: &Searching) -> Result<Self> {
         let mut b = [0u8; 512];
         dev.read_at(VOLUME_HEADER_OFFSET, &mut b)?;
         let (mut base, mut len) = (0u64, dev.size());
@@ -224,15 +274,33 @@ impl Volume {
 
         let bs = vh.block_size();
         cache.set_unit(write_unit(&*dev, bs, &journal));
-        let extents = BTree::open(&mut cache, base, bs, ForkMap::new(&vh.fork(SpecialFile::Extents))?)?;
-        let map = complete_map(&extents, &mut cache, ID_CATALOG, ForkKind::Data, &vh.fork(SpecialFile::Catalog))?;
-        let catalog = BTree::open(&mut cache, base, bs, map)?;
-        let map = complete_map(&extents, &mut cache, ID_ATTRIBUTES, ForkKind::Data, &vh.fork(SpecialFile::Attributes))?;
-        let attributes = if map.size == 0 { None } else { Some(BTree::open(&mut cache, base, bs, map)?) };
-        let bitmap = complete_map(&extents, &mut cache, ID_BITMAP, ForkKind::Data, &vh.fork(SpecialFile::Bitmap))?;
-        if bitmap.size < u64::from(vh.total_blocks()).div_ceil(8) {
-            return Err(Error::corrupt("the free space map is too small"));
+        // Without its lists, the volume is still worth something, as long as there are files that can be found.
+        let mut is_damaged = false;
+        let mut or = |r: Result<BTree>, map: &ForkMap| {
+            is_damaged |= r.is_err();
+            r.unwrap_or_else(|_| BTree::unusable(base, bs, map.clone()))
+        };
+        let map = ForkMap::new(&vh.fork(SpecialFile::Extents))?;
+        let extents = or(BTree::open(&mut cache, base, bs, map.clone()), &map);
+        let map_of = |cache: &mut MetaCache, id: u32, file: SpecialFile| {
+            let complete = complete_map(&extents, cache, id, ForkKind::Data, &vh.fork(file));
+            complete.or_else(|_| ForkMap::new(&vh.fork(file)))
+        };
+        let map = map_of(&mut cache, ID_ATTRIBUTES, SpecialFile::Attributes)?;
+        let attributes = (map.size > 0).then(|| or(BTree::open(&mut cache, base, bs, map.clone()), &map));
+        let bitmap = map_of(&mut cache, ID_BITMAP, SpecialFile::Bitmap)?;
+        if is_damaged || bitmap.mapped() < bitmap.blocks || bitmap.size < u64::from(vh.total_blocks()).div_ceil(8) {
+            read_only.get_or_insert(ReadOnly::MarkedDamaged);
         }
+        let map = map_of(&mut cache, ID_CATALOG, SpecialFile::Catalog)?;
+        let mut trouble = if map.mapped() < map.blocks { Trouble::Damage } else { Trouble::None };
+        let catalog = match BTree::open(&mut cache, base, bs, map.clone()) {
+            Ok(t) => t,
+            Err(e) => {
+                trouble = Trouble::Damage;
+                BTree::without_header(&mut cache, base, bs, map, vh.signature() == SIG_HFSX).ok_or(e)?
+            }
+        };
         let case_sensitive = vh.signature() == SIG_HFSX && catalog.is_binary();
         let mut v = Volume {
             dev,
@@ -246,6 +314,7 @@ impl Volume {
             attributes,
             bitmap,
             read_only,
+            damage: None,
             private_files: None,
             private_folders: None,
             case_sensitive,
@@ -253,17 +322,25 @@ impl Volume {
             special_changed: false,
             freed: BTreeMap::new(),
             freed_now: Vec::new(),
+            is_space_wrong: false,
             in_use: false,
             backups: Vec::new(),
             backup_folder: None,
+            trouble,
+            rescue: None,
+            false_alarms: 0,
         };
-        if v.item(ID_ROOT)?.is_none() {
-            return Err(Error::corrupt("the top folder is missing"));
+        let mut found = v.find_usual_folders();
+        let trouble = v.take_trouble();
+        if trouble != Trouble::None {
+            if let Some(search) = v.begin_search(trouble)
+                && let Ok(Some(rest)) = search.run(&mut v.cache, searching)
+            {
+                v.use_rescue(rest);
+            }
+            found = v.find_usual_folders();
         }
-        let folder = |i: Option<Item>| i.filter(|i| i.rec.is_folder()).map(|i| i.rec.id());
-        v.private_files = folder(v.find_text(ID_ROOT, PRIVATE_FILES)?);
-        v.private_folders = folder(v.find_text(ID_ROOT, PRIVATE_FOLDERS)?);
-        v.backup_folder = folder(v.find_text(ID_ROOT, "Backups.backupdb")?);
+        found?;
         // The backup header sits at the end of the partition. If the volume is smaller than
         // that, newer versions of macOS keep another one at the end of the volume.
         for at in [len.saturating_sub(1024), v.vh.volume_size().saturating_sub(1024)] {
@@ -273,6 +350,17 @@ impl Volume {
             }
         }
         Ok(v)
+    }
+
+    fn find_usual_folders(&mut self) -> Result<()> {
+        if self.item(ID_ROOT)?.is_none() {
+            return self.noted(Err(Error::corrupt("the top folder is missing")));
+        }
+        let folder = |i: Option<Item>| i.filter(|i| i.rec.is_folder()).map(|i| i.rec.id());
+        self.private_files = folder(self.find_text(ID_ROOT, PRIVATE_FILES)?);
+        self.private_folders = folder(self.find_text(ID_ROOT, PRIVATE_FOLDERS)?);
+        self.backup_folder = folder(self.find_text(ID_ROOT, "Backups.backupdb")?);
+        Ok(())
     }
 
     fn journal_info(dev: &dyn BlockDevice, at: u64) -> Result<JournalInfo> {
@@ -310,7 +398,7 @@ impl Volume {
 
     /// `None` if the volume can be written to.
     pub fn read_only(&self) -> Option<ReadOnly> {
-        self.read_only
+        self.read_only.or(self.damage)
     }
     pub fn header(&self) -> &VolumeHeader {
         &self.vh
@@ -329,7 +417,72 @@ impl Volume {
     }
     /// Name of the volume: it is the name of the top folder.
     pub fn label(&mut self) -> Result<Vec<u16>> {
-        Ok(self.thread(ID_ROOT)?.map(|t| t.name).unwrap_or_default())
+        if let Some(t) = self.thread(ID_ROOT)? {
+            return Ok(t.name);
+        }
+        // The other record of the top folder has it as well.
+        let list = if self.is_rescued() { self.list(ID_ROOT_PARENT)?.0 } else { Vec::new() };
+        Ok(list.into_iter().find(|i| i.rec.id() == ID_ROOT).map(|i| i.name).unwrap_or_default())
+    }
+
+    // ---- when the list of files is damaged ----
+
+    fn noted<T>(&mut self, r: Result<T>) -> Result<T> {
+        if self.rescue.is_none() {
+            self.trouble.note(&r);
+        }
+        r
+    }
+
+    pub(crate) fn has_trouble(&self) -> bool {
+        self.trouble != Trouble::None
+    }
+
+    /// What went wrong in the list of files since the last call.
+    pub(crate) fn take_trouble(&mut self) -> Trouble {
+        std::mem::replace(&mut self.trouble, Trouble::None)
+    }
+
+    pub(crate) fn is_rescued(&self) -> bool {
+        self.rescue.is_some()
+    }
+
+    /// What was left of a damaged list of files, for the log.
+    pub(crate) fn damage(&self) -> Option<&str> {
+        self.rescue.as_ref().map(|r| &*r.summary)
+    }
+
+    /// If something in the list of files could not be read, this prepares the search for everything that is left.
+    pub(crate) fn begin_search(&self, trouble: Trouble) -> Option<Search> {
+        let (dev, header_at) = (self.dev.clone(), self.base + VOLUME_HEADER_OFFSET);
+        let s = Search { trouble, tree: self.catalog.clone(), case_sensitive: self.case_sensitive, dev, header_at };
+        let is_needed = match trouble {
+            Trouble::None => false,
+            // If the disk is gone, nothing is damaged. Some disks also only have trouble for a moment, again and again.
+            Trouble::NoAnswer => self.false_alarms < MOST_ALARMS && s.disk_answers(),
+            Trouble::Damage => true,
+        };
+        (is_needed && self.rescue.is_none()).then_some(s)
+    }
+
+    /// There was trouble, but nothing is wrong with the list of files.
+    pub(crate) fn was_false_alarm(&mut self) {
+        self.false_alarms += 1;
+    }
+
+    /// From now on, what is left takes the place of the list of files, and no items can come or go any more.
+    pub(crate) fn use_rescue(&mut self, found: Rescue) {
+        let reason = if found.is_complete { ReadOnly::MarkedDamaged } else { ReadOnly::ListDamaged };
+        let is_known = |r: ReadOnly| r != ReadOnly::Requested && (found.is_complete || r == ReadOnly::WriteFailed);
+        match self.read_only {
+            None => {
+                self.announce_damage();
+                self.damage = Some(reason);
+            }
+            Some(r) if is_known(r) => {}
+            Some(_) => self.read_only = Some(reason),
+        }
+        self.rescue = Some(found);
     }
 
     // ---- finding things ----
@@ -338,8 +491,25 @@ impl Volume {
         CatalogKey::new(parent, name, self.case_sensitive)
     }
 
+    fn look_up(&mut self, key: &CatalogKey) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        match &self.rescue {
+            Some(r) => r.get(&self.catalog, &mut self.cache, key),
+            None => self.catalog.get_with_key(&mut self.cache, key),
+        }
+    }
+
     pub(crate) fn thread(&mut self, id: u32) -> Result<Option<Thread>> {
-        self.catalog.get(&mut self.cache, &CatalogKey::thread(id))?.map(|d| Thread::parse(&d)).transpose()
+        let found = self.look_up(&CatalogKey::thread(id));
+        self.noted(found.and_then(|f| f.map(|(_, d)| Thread::parse(&d)).transpose()))
+    }
+
+    /// The number of the folder that a folder is in. Fails if nobody knows it any more.
+    pub(crate) fn above(&mut self, folder: u32) -> Result<u32> {
+        match self.thread(folder)? {
+            Some(t) => Ok(t.parent),
+            None if folder == ID_ROOT => Ok(ID_ROOT_PARENT),
+            None => self.noted(Err(Error::corrupt("nobody knows where a folder is"))),
+        }
     }
 
     /// Looks up a name (as stored on disk) in a folder. Links are not followed.
@@ -348,9 +518,17 @@ impl Volume {
             return Ok(None);
         }
         let key = self.key(parent, name);
-        let Some((raw_key, data)) = self.catalog.get_with_key(&mut self.cache, &key)? else { return Ok(None) };
-        let (parent, name) = CatalogKey::parse(&raw_key)?;
-        Ok(Some(Item { parent, name, rec: Record::parse(&data)?, link: None }))
+        if key.is_like_thread() {
+            // No file can have such a name, because it counts as empty.
+            return Ok(None);
+        }
+        let item = |(key, data): (Vec<u8>, Vec<u8>)| {
+            let (parent, name) = CatalogKey::parse(&key)?;
+            Ok(Item { parent, name, rec: Record::parse(&data)?, link: None })
+        };
+        let found = self.look_up(&key).and_then(|f| f.map(item).transpose());
+        let other = self.rescue.as_ref().filter(|_| !matches!(found, Ok(Some(_)))).and_then(|r| r.other(&key));
+        if other.is_some() { Ok(other) } else { self.noted(found) }
     }
 
     pub fn find_text(&mut self, parent: u32, name: &str) -> Result<Option<Item>> {
@@ -359,20 +537,57 @@ impl Volume {
 
     /// Looks up a file or folder by its number.
     pub fn item(&mut self, id: u32) -> Result<Option<Item>> {
-        match self.thread(id)? {
-            Some(t) => Ok(self.find(t.parent, &t.name)?.filter(|i| i.rec.id() == id)),
-            None => Ok(None),
+        let thread = self.thread(id);
+        let name = thread.as_ref().ok().and_then(|t| t.as_ref()).map_or(Vec::new(), |t| t.name.clone());
+        let item = match thread {
+            Ok(Some(t)) => self.find(t.parent, &t.name).map(|i| i.filter(|i| i.rec.id() == id)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        if id == ID_ROOT && self.rescue.is_some() && !matches!(item, Ok(Some(_))) {
+            // Everybody knows where the top folder is, even if the list does not.
+            return Ok(Some(Item { parent: ID_ROOT_PARENT, name, ..Item::folder(ID_ROOT) }));
         }
+        item
     }
 
-    /// All items in a folder in the order of the catalog. Links are not followed.
+    /// Everything in a folder, as [`Self::children`] does it. If the list of files is damaged, it is everything that
+    /// is left. The second part is false if something is missing.
+    pub fn list(&mut self, folder: u32) -> Result<(Vec<Item>, bool)> {
+        let Some(r) = &self.rescue else { return Ok((self.children(folder)?, true)) };
+        let (list, is_whole) = r.list(&self.catalog, &mut self.cache, folder);
+        // Every folder knows how many items it has. The one for lost folders is not one of them.
+        let count = list.iter().filter(|i| i.rec.id() != LOST).count();
+        let is_whole = is_whole || self.count_in(folder).is_some_and(|n| count >= n as usize);
+        Ok((list, is_whole))
+    }
+
+    /// How many items there should be in a folder, if that is still known.
+    fn count_in(&mut self, folder: u32) -> Option<u32> {
+        let thread = self.thread(folder).ok()??;
+        let (_, data) = self.look_up(&self.key(thread.parent, &thread.name)).ok()??;
+        Record::parse(&data).ok().filter(|r| r.is_folder() && r.id() == folder).map(|r| r.valence())
+    }
+
+    /// All items in a folder in the order of the catalog. Links are not followed. Fails if one of them is
+    /// missing.
     pub fn children(&mut self, folder: u32) -> Result<Vec<Item>> {
+        let list = self.try_children(folder);
+        // The other record of the same item may still be good.
+        if list.as_ref().is_ok_and(|l| l.iter().any(|i| i.rec.id() == 0)) {
+            self.trouble = Trouble::Damage;
+        }
+        self.noted(list)
+    }
+
+    fn try_children(&mut self, folder: u32) -> Result<Vec<Item>> {
         let mut out = Vec::new();
         self.catalog.scan(&mut self.cache, &CatalogKey::thread(folder), |k, data| {
             let (parent, name) = CatalogKey::parse(k)?;
             if parent != folder {
                 return Ok(false);
             }
+            // The first record is the one that leads back to the folder itself.
             if !name.is_empty() {
                 // One unreadable entry must not hide the rest of the folder, but it must not be missing without
                 // a word either. No real file has the number 0.
@@ -393,12 +608,11 @@ impl Volume {
         } else {
             return Ok(item);
         };
-        let Some(dir) = dir else { return Ok(item) };
-        match self.find_text(dir, &name)? {
-            Some(target) => Ok(Item { rec: target.rec, link: Some(item.rec), ..item }),
-            // Otherwise it would look like an empty file.
-            None => Err(Error::corrupt("a hard link leads nowhere")),
-        }
+        // Otherwise it would look like an empty file.
+        let nowhere = || Error::corrupt("a hard link leads nowhere");
+        let Some(dir) = dir else { return if self.rescue.is_some() { Err(nowhere()) } else { Ok(item) } };
+        let target = self.find_text(dir, &name)?.filter(|t| t.rec.id() != 0).ok_or_else(nowhere)?;
+        Ok(Item { rec: target.rec, link: Some(item.rec), ..item })
     }
 
     /// Folders and files HFS+ keeps for itself. macOS does not show them either.

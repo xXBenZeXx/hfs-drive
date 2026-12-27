@@ -300,12 +300,22 @@ fn announce(e: &Entry) {
         a.announced.iter().map(|(_, key)| key.clone()).collect()
     });
     let together: Vec<Entry> = entries().into_iter().filter(|e| recent.contains(&e.key)).collect();
-    // An error while writing is worth a message of its own.
-    if together.len() > 1 && e.state != State::Ready(Some(ReadOnly::WriteFailed)) {
+    // Something that is wrong is worth a message of its own.
+    if together.len() > 1 && !is_bad(e.state) {
         return announce_all(&together);
     }
     let about = std::slice::from_ref(e);
     match e.state {
+        State::Ready(Some(ReadOnly::OldDamaged | ReadOnly::ListDamaged)) => {
+            let text = t!(
+                "The list of files is damaged, so some files may be missing. Click here to save everything that is left.",
+                "Die Liste der Dateien ist beschädigt. Vielleicht fehlen einzelne Dateien. Hier klicken, um alles zu sichern, was noch da ist.",
+            );
+            tell(&tag_of(&e.key), Click::Volumes(vec![e.key.clone()]), &text::name(e), &text, true);
+        }
+        state if is_bad(state) => {
+            tell(&tag_of(&e.key), Click::Volumes(vec![e.key.clone()]), &text::name(e), &text::explanation(e), true);
+        }
         State::Ready(None) => message(
             about,
             &text::name(e),
@@ -328,18 +338,45 @@ fn announce(e: &Entry) {
     }
 }
 
+/// The drive has turned out to be damaged, or writing has failed.
+fn is_bad(s: State) -> bool {
+    s.has_gaps() || matches!(s, State::Ready(Some(ReadOnly::WriteFailed | ReadOnly::MarkedDamaged)))
+}
+
+/// Tag of the message that something is wrong with a volume. It must not take the place of the one about another volume.
+fn tag_of(key: &str) -> String {
+    format!("damage {key}")
+}
+
+/// Nobody has to hear any more that something is wrong with a volume that is not there.
+fn forget_damage(before: &[Entry], after: &[Entry]) {
+    let is_there = |key: &str| after.iter().any(|e| e.key == key && matches!(e.state, State::Ready(_)));
+    for e in before.iter().filter(|e| is_bad(e.state) && !is_there(&e.key)) {
+        let _ = toast::remove(&tag_of(&e.key));
+    }
+}
+
+/// Whether two entries are about the same drive, as far as the Explorer cares. It would close all of its windows if it
+/// had to hear that the drive is a new one, only because some damage turned out.
+fn is_same_drive(old: &Entry, new: &Entry) -> bool {
+    let is_same_state = old.state == new.state || matches!(old.state, State::Ready(_)) && is_bad(new.state);
+    (&old.key, &old.label) == (&new.key, &new.label) && is_same_state
+}
+
 /// The Explorer does not always notice by itself that a drive has come or gone.
 fn tell_explorer(before: &[Entry], after: &[Entry]) {
     let letters = unsafe { GetLogicalDrives() };
     let gone = app(|a| std::mem::replace(&mut a.letters, letters)) & !letters;
-    let find = |list: &[Entry], l: char| {
-        list.iter().find(|e| e.letter == Some(l)).map(|e| (e.key.clone(), e.label.clone(), e.state))
-    };
+    let find = |list: &[Entry], l: char| list.iter().find(|e| e.letter == Some(l)).cloned();
     for l in 'D'..='Z' {
         let (old, new) = (find(before, l), find(after, l));
         // The service takes away letters behind which there is nothing to see.
         let is_gone = gone >> (l as u32 - 'A' as u32) & 1 != 0;
-        if old == new && !is_gone {
+        let is_same = match (&old, &new) {
+            (Some(old), Some(new)) => is_same_drive(old, new),
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if is_same && !is_gone {
             continue;
         }
         let path = wide(format!("{l}:\\"));
@@ -369,6 +406,7 @@ fn on_news(new: Option<Snapshot>) {
     if is_open_again(&old.entries, &new.entries) {
         let _ = toast::remove(NOW);
     }
+    forget_damage(&old.entries, &new.entries);
     look_for_version_soon(&old.entries, &new.entries);
     let last = app(|a| std::mem::replace(&mut a.last_notice, new.notices.last().map_or(0, |n| n.0)));
     if first {
@@ -378,15 +416,34 @@ fn on_news(new: Option<Snapshot>) {
         }
         return;
     }
+    let before = |key: &str| old.entries.iter().find(|o| o.key == key);
+    let damaged: Vec<&Entry> = new.entries.iter().filter(|e| has_new_gaps(before(&e.key), e)).collect();
+    damaged.iter().for_each(|e| save::on_damage(e));
     for e in &new.entries {
-        let before = old.entries.iter().find(|o| o.key == e.key);
-        let is_new = before.is_none_or(|o| o.state == State::Opening);
-        let has_failed = matches!(e.state, State::Ready(Some(ReadOnly::WriteFailed | ReadOnly::MarkedDamaged)));
-        if is_new || has_failed && before.is_some_and(|o| o.state == State::Ready(None)) {
+        let is_new = before(&e.key).is_none_or(|o| o.state == State::Opening);
+        if is_new || damaged.contains(&e) || has_failed(before(&e.key), e, &damaged) {
             announce(e);
         }
     }
     show_notices(&new.notices, last);
+}
+
+/// Writing has ended for another reason than a damaged list of files. If that is only the case because of `damaged`, which
+/// is next to it in the same container, the message about that one is enough.
+fn has_failed(before: Option<&Entry>, now: &Entry, damaged: &[&Entry]) -> bool {
+    let container = |e: &Entry| e.key.splitn(3, '.').take(2).map(String::from).collect::<Vec<_>>();
+    match (before.map(|o| o.state), now.state) {
+        (Some(State::Ready(old)), State::Ready(new @ Some(ReadOnly::WriteFailed))) => old != new,
+        (Some(State::Ready(None)), State::Ready(Some(ReadOnly::MarkedDamaged))) => {
+            !damaged.iter().any(|d| container(d) == container(now))
+        }
+        _ => false,
+    }
+}
+
+/// Damage in the list of files only turns out when somebody opens the folder.
+fn has_new_gaps(before: Option<&Entry>, now: &Entry) -> bool {
+    now.state.has_gaps() && before.is_some_and(|o| matches!(o.state, State::Ready(_)) && !o.state.has_gaps())
 }
 
 /// Messages stay in the list of Windows. "The drive can be unplugged now" must not still be there
@@ -466,8 +523,13 @@ fn on_images() {
     }
     tell_explorer(&old.entries, &new.entries);
     update_icon();
+    forget_damage(&old.entries, &new.entries);
     look_for_version_soon(&old.entries, &new.entries);
     show_notices(&new.notices, old.notices.last().map_or(0, |n| n.0));
+    for e in new.entries.iter().filter(|e| has_new_gaps(old.entries.iter().find(|o| o.key == e.key), e)) {
+        save::on_damage(e);
+        announce(e);
+    }
     let mut numbers: Vec<u32> = new.entries.iter().map(|e| number_of(&e.key)).collect();
     numbers.dedup();
     // While the window for a password is open, the answer to it takes care of the rest.
@@ -487,6 +549,8 @@ fn on_images() {
 
 /// The user wants to see what is in an image, and now it is there.
 fn on_opened(volumes: &[Entry]) {
+    // The Explorer does not say that something is missing.
+    volumes.iter().filter(|e| e.state.has_gaps()).for_each(announce);
     match volumes {
         [] => {}
         [e] if matches!(e.state, State::Ready(_)) => run_action(Action::Open, e),
@@ -1213,7 +1277,8 @@ fn on_click(click: Click) {
     let Some(e) = single else {
         return on_call(Call::Show);
     };
-    let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs))) || e.image && e.letter.is_some();
+    let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs)))
+        || e.image && e.letter.is_some() && !e.state.has_gaps();
     if ready {
         run_action(Action::Open, &e);
     } else if !dialog::is_open() {
@@ -1405,12 +1470,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_drive_that_is_open_again_cannot_be_unplugged() {
-        let e = |key: &str, state| Entry {
+    fn e(key: &str, state: State) -> Entry {
+        Entry {
             key: key.into(), letter: None, label: String::new(), size: 0, image: false, external: true,
             locked: false, write: false, apfs: false, state, hint: String::new(),
-        };
+        }
+    }
+
+    const LIST: State = State::Ready(Some(ReadOnly::ListDamaged));
+    const FAILED: State = State::Ready(Some(ReadOnly::WriteFailed));
+    const STOPPED: State = State::Ready(Some(ReadOnly::MarkedDamaged));
+    const READ: State = State::Ready(Some(ReadOnly::Requested));
+
+    #[test]
+    fn windows_of_a_damaged_drive_stay_open() {
+        for before in [READ, State::Ready(None), State::Ready(Some(ReadOnly::Apfs))] {
+            for now in [LIST, FAILED, STOPPED, before] {
+                assert!(is_same_drive(&e("1.1", before), &e("1.1", now)), "{before:?} {now:?}");
+            }
+        }
+        // It was opened again, or it is another one.
+        assert!(!is_same_drive(&e("1.1", READ), &e("1.1", State::Ready(None))));
+        assert!(!is_same_drive(&e("1.1", State::Ready(None)), &e("1.2", LIST)));
+        assert!(!is_same_drive(&e("1.1", State::Ready(None)), &Entry { label: "x".into(), ..e("1.1", LIST) }));
+    }
+
+    #[test]
+    fn one_message_for_one_damage() {
+        let (writable, damaged) = (e("1.2.0", State::Ready(None)), e("1.2.0", LIST));
+        let fails = |before: State, now: State, damaged: &[&Entry]| has_failed(Some(&e("1.2.1", before)), &e("1.2.1", now), damaged);
+        assert!(has_new_gaps(Some(&writable), &damaged) && !has_failed(Some(&writable), &damaged, &[&damaged]));
+        // The volume next to it can only be read from now on, and that needs no message of its own.
+        assert!(!fails(State::Ready(None), STOPPED, &[&damaged]));
+        assert!(fails(State::Ready(None), STOPPED, &[]) && fails(State::Ready(None), STOPPED, &[&e("1.3.0", LIST)]));
+        // But it is worse if something could not be written, also if the damage is already known.
+        assert!(fails(State::Ready(None), FAILED, &[&damaged]) && fails(LIST, FAILED, &[]) && fails(STOPPED, FAILED, &[]));
+        assert!(!fails(FAILED, FAILED, &[]) && !fails(LIST, LIST, &[]) && !fails(State::Opening, FAILED, &[]));
+        assert_ne!(tag_of("1.2.0"), tag_of("1.2.1"));
+        assert!([LIST, FAILED, STOPPED].into_iter().all(is_bad) && !is_bad(READ) && !is_bad(State::Opening));
+    }
+
+    #[test]
+    fn a_drive_that_is_open_again_cannot_be_unplugged() {
         let (a, b) = (e("1.1", State::Ejected), e("1.2", State::Ejected));
         assert!(is_open_again(&[a.clone(), b.clone()], &[a.clone(), e("1.2", State::Ready(None))]));
         assert!(is_open_again(std::slice::from_ref(&a), &[e("1.1", State::Encrypted)]));

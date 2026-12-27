@@ -1680,7 +1680,7 @@ fn use_everything(disk: &Arc<Disk>, rng: &mut Rng) -> Result<()> {
         Ok(any::FileSystem::Apfs(FileSystem::open_shared(&shared, 0, key.as_ref())?, None))
     };
     let mut fs = open()?;
-    let names: Vec<String> = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h))?.iter().map(|e| s(&e.name)).collect();
+    let names: Vec<String> = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h))?.entries.iter().map(|e| s(&e.name)).collect();
     for name in names {
         let path = w(&format!("\\{name}"));
         let is_renamed = rng.below(3) == 0;
@@ -1828,4 +1828,42 @@ encrypted! {
     special_files_get_no_contents
     a_mac_was_interrupted
     random_work_in_trouble
+}
+
+/// While somebody searches a damaged list of files, others go on with writing. As long as that takes, everything in the state
+/// that was on the disk before has to stay there, however many checkpoints follow.
+#[test]
+fn nobody_overwrites_what_is_searched() {
+    let c = Crafted::with(3000);
+    (0..300).for_each(|i| c.fs.put(&format!("\\Datei {i}"), &[i as u8; 100]));
+    c.fs.put("\\offen", b"x");
+    let h = c.fs.at("\\offen");
+    let write = |count: usize| {
+        for i in 0..count {
+            c.fs.write(&h, Some(0), &[i as u8; 20_000], false).unwrap();
+            c.fs.flush(None).unwrap();
+        }
+    };
+    // Only what a search really reads: all nodes of the volume, where they are now.
+    let nodes = || -> Vec<u64> {
+        let s = c.shared.lock();
+        let vol = s.volume(0).unwrap().vol.on_disk();
+        vol.map.all().into_iter().filter_map(|oid| vol.map.place_of(oid)).collect()
+    };
+    let read = |all: &[u64]| -> Vec<Vec<u8>> {
+        let block = |no: &u64| { let mut b = vec![0; SIZE]; c.disk.read_at(no * SIZE as u64, &mut b).unwrap(); b };
+        all.iter().map(block).collect()
+    };
+    let held = c.shared.begin_search().unwrap();
+    let all = nodes();
+    let before = read(&all);
+    assert!(all.len() > 20);
+    write(60);
+    assert!(read(&all) == before, "a node was overwritten");
+    drop(held);
+    // Afterwards, the space is used again as always.
+    write(60);
+    assert!(read(&all) != before);
+    c.fs.close(h).unwrap();
+    c.fs.unmount().unwrap();
 }

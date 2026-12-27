@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
-use std::os::windows::fs::{FileExt, FileTimesExt, MetadataExt};
+use std::os::windows::fs::{FileExt, FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -197,6 +197,9 @@ impl BlockDevice for Weak {
 }
 
 /// A Mac drive with a drive letter.
+/// Two tests must not choose the same free letter at the same moment.
+static CHOOSING: Mutex<()> = Mutex::new(());
+
 struct Mac {
     dev: Option<Arc<Weak>>,
     drive: Option<Drive>,
@@ -212,8 +215,6 @@ impl Mac {
     }
     fn of(fs: FileSystem, dev: Option<Arc<Weak>>) -> Mac {
         let mut drive = Drive::new(fs, 512).expect("WinFsp has to be installed");
-        // Two tests must not choose the same free letter at the same moment.
-        static CHOOSING: Mutex<()> = Mutex::new(());
         let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         let taken = unsafe { GetLogicalDrives() };
         let mut free = ('D'..='Z').rev().filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0);
@@ -528,27 +529,59 @@ fn a_disk_that_stores_it_wrong() {
     assert!(fs::read(o.folder.join("a.bin")).unwrap() == good);
 }
 
-/// Part of the list of files is damaged. Everything else can still be copied.
+/// Part of the list of files is damaged. Everything else can still be copied, and the user hears what is missing.
 #[test]
 fn a_damaged_folder() {
     let place = Place::new("folder");
-    let to = place.folder("to");
     let many: Vec<String> = (0..400).map(|i| format!("\\Kaputt\\Datei Nummer {i:03}")).collect();
     let mut files: Vec<(&str, &[u8])> = vec![("\\Anfang.txt", b"A"), ("\\Kaputt\\", b"")];
-    files.extend(many.iter().map(|n| (n.as_str(), &b"x"[..])));
+    files.extend(many.iter().map(|n| (n.as_str(), n.as_bytes())));
     files.extend([("\\Zuletzt\\", &b""[..]), ("\\Zuletzt\\Ende.txt", b"E")]);
-    let mut data = volume_with(image("plain"), &files);
-    // The node with this file no longer looks like one.
+    let good = volume_with(image("plain"), &files);
+    // The nodes with the entry of this file, and with the way back from its number to its name.
     let name = utf16("Datei Nummer 200");
-    let places: Vec<usize> = data.windows(name.len()).enumerate().filter(|(_, x)| *x == name).map(|(i, _)| i).collect();
-    places.iter().for_each(|at| data[at / 4096 * 4096 + 8] = 77);
+    let places: Vec<usize> = good.windows(name.len()).enumerate().filter(|(_, x)| *x == name).map(|(i, _)| i).collect();
+    let is_entry = |at: usize| good[at + name.len()..][..2] == [0, 2];
+    let node = |wanted: bool| places.iter().find(|&&at| is_entry(at) == wanted).unwrap() / 4096 * 4096;
+    let (entries, ways_back) = (node(true), node(false));
+    let count = |node: usize| usize::from(good[node + 11]);
+    let original = tree(&Mac::new(good.clone(), false).root);
+
+    // Only the start of the node is damaged, so nothing is really missing.
+    let mut data = good.clone();
+    data[entries + 8] = 77;
     let mac = Mac::new(data, false);
-    let o = copy(&mac.root, &to);
-    assert!(matches!(o.end, End::Done), "{o:?}");
-    let [Problem { path, folder: true, reason: Reason::Unreadable(ERROR_FILE_CORRUPT) }] = &o.problems[..] else { panic!("{o:?}") };
-    assert_eq!(path, "Kaputt");
-    let all = tree(&o.folder);
-    assert_eq!((all["Anfang.txt"].as_deref(), all["Zuletzt\\Ende.txt"].as_deref()), (Some(&b"A"[..]), Some(&b"E"[..])));
+    let o = copy(&mac.root, &place.folder("start"));
+    assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+    assert!(tree(&o.folder) == original);
+
+    // All entries in the node are gone, but the names are still there.
+    let mut data = good.clone();
+    data[entries..entries + 4096].fill(0);
+    let mac = Mac::new(data.clone(), false);
+    let o = copy(&mac.root, &place.folder("names"));
+    let lost: Vec<&String> = o.problems.iter().map(|p| &p.path).collect();
+    assert_eq!(lost.len(), count(entries), "{lost:?}");
+    assert!(o.problems.iter().all(|p| !p.folder && p.reason == Reason::Unreadable(ERROR_FILE_CORRUPT)), "{o:?}");
+    let mut rest = original.clone();
+    rest.retain(|path, _| !lost.contains(&path));
+    assert!(matches!(o.end, End::Done) && tree(&o.folder) == rest && rest.len() + lost.len() == original.len());
+    assert!(fs::read_dir(mac.root.join("Kaputt")).unwrap().all(|e| e.is_ok()));
+
+    // Now some of the names are gone as well.
+    data[ways_back..ways_back + 4096].fill(0);
+    let mac = Mac::new(data, false);
+    let o = copy(&mac.root, &place.folder("nothing"));
+    let gap = Problem { path: "Kaputt".into(), folder: true, reason: Reason::Gaps };
+    assert!(matches!(o.end, End::Done) && o.problems.contains(&gap) && o.problems.len() <= count(entries), "{o:?}");
+    assert!(tree(&o.folder) == rest);
+    let report = fs::read_to_string(o.report.unwrap()).unwrap();
+    assert!(report.contains("- Kaputt: some files in this folder may be missing"), "{report}");
+    // Every program gets what is there, and then an error instead of the end.
+    let list: Vec<io::Result<fs::DirEntry>> = fs::read_dir(mac.root.join("Kaputt")).unwrap().collect();
+    let (last, others) = list.split_last().unwrap();
+    assert_eq!(last.as_ref().unwrap_err().raw_os_error(), Some(ERROR_FILE_CORRUPT as i32));
+    assert!(others.iter().all(|e| e.is_ok()) && others.len() == rest.keys().filter(|p| p.starts_with("Kaputt\\")).count() + o.problems.len() - 1);
 }
 
 /// Files that are hard to read come last. What each attempt can read of them adds up.
@@ -847,6 +880,8 @@ fn a_drive_that_comes_back() {
 
     let letter = root.to_str().unwrap().chars().next().unwrap();
     let o = interrupted(&root, &place.folder("new"), |p| p.now().files >= 6, |_| {
+        // Nobody else may take the letter meanwhile.
+        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         let mut drive = drive.lock().unwrap();
         drop(drive.take());
         std::thread::sleep(Duration::from_millis(500));
@@ -870,6 +905,7 @@ fn a_drive_that_comes_back_within_a_file() {
         while progress.now().done < 10_000_000 {
             std::thread::sleep(Duration::from_millis(1));
         }
+        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         drop(drive.take());
         assert!(progress.now().files == 0);
         let mut new = Drive::new(FileSystem::open_volume(dev.clone(), false).unwrap(), 512).unwrap();
@@ -901,6 +937,7 @@ fn another_drive_comes_instead() {
     let letter = root.to_str().unwrap().chars().next().unwrap();
     let other = MemDevice::new(volume(&wrong, "plain"));
     let o = interrupted(&root, &place.folder("to"), |p| p.now().files >= 3, |_| {
+        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         let mut drive = drive.lock().unwrap();
         drop(drive.take());
         let mut new = Drive::new(FileSystem::open_volume(other.clone(), false).unwrap(), 512).unwrap();
@@ -957,9 +994,9 @@ fn a_folder_that_makes_the_drive_disappear() {
     let mut files: Vec<(&str, &[u8])> = vec![("\\Anfang.txt", b"A"), ("\\Kaputt\\", b"")];
     files.extend(many.iter().map(|n| (n.as_str(), &b"x"[..])));
     files.extend([("\\Zuletzt\\", &b""[..]), ("\\Zuletzt\\Ende.txt", b"E")]);
-    // Without a journal, the names are only in one place.
+    // Without a journal, every entry is only in one place.
     let mac = Mac::new(volume_with(image("plain"), &files), false);
-    let node = mac.place_of(&utf16("Datei Nummer 200")).start / 4096 * 4096;
+    let node = mac.place_of(&[utf16("Datei Nummer 200"), vec![0, 2]].concat()).start / 4096 * 4096;
     *mac.dev().deadly.lock().unwrap() = node..node + 4096;
     let mut job = Job { patience: Duration::from_millis(300), ..job(&mac.root, &to) };
     let mut ends = Vec::new();
@@ -1293,4 +1330,38 @@ fn two_drives_with_the_same_name() {
             assert!(fs::read(o.folder.join(name)).unwrap() == data[n + i], "{name}");
         }
     }
+}
+
+/// A folder has lost its name and its place, and that turns out while the files are counted. Another program shows the top
+/// folder at the same time, so Windows still remembers what was in there before.
+#[test]
+fn lost_folders_are_copied_as_well() {
+    let place = Place::new("lost");
+    let mut files: Vec<(String, Vec<u8>)> = vec![("\\Anfang.txt".into(), b"A".to_vec()), ("\\Alles\\".into(), Vec::new())];
+    for f in 0..80 {
+        files.push((format!("\\Alles\\Ordner {f:03}\\"), Vec::new()));
+        for i in 0..if f == 40 { 200 } else { 3 } {
+            let path = format!("\\Alles\\Ordner {f:03}\\Datei {f:03} {i:03}");
+            files.push((path.clone(), path.into_bytes()));
+        }
+    }
+    let list: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (p.as_str(), &d[..])).collect();
+    let mut data = volume_with(image("plain"), &list);
+    // Its entry, and the way back from its number to its name.
+    let name = utf16("Ordner 040");
+    let places: Vec<usize> = data.windows(name.len()).enumerate().filter(|(_, x)| *x == name).map(|(i, _)| i / 4096 * 4096).collect();
+    places.iter().for_each(|at| data[*at..at + 4096].fill(0));
+    let mac = Mac::new(data, false);
+    let window = File::options().access_mode(FILE_LIST_DIRECTORY).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&mac.root).unwrap();
+    assert_eq!(names(&mac.root), ["Alles", "Anfang.txt"]);
+    let o = copy(&mac.root, &place.folder("to"));
+    drop(window);
+    let all = tree(&o.folder);
+    let lost: Vec<&Vec<u8>> = all.iter().filter(|(p, _)| p.starts_with("lost+found")).filter_map(|(_, d)| d.as_ref()).collect();
+    assert!(lost.len() > 180 && lost.iter().all(|d| d.starts_with(b"\\Alles\\Ordner 040\\")), "{} files", lost.len());
+    // The folder it was in does not end as usual.
+    assert!(o.problems.iter().any(|p| p.folder && matches!(p.reason, Reason::Gaps)), "{:?}", o.problems);
+    // The second time, there is nothing left to do.
+    let again = copy(&mac.root, &place.folder("to"));
+    assert!(matches!(again.end, End::Done) && tree(&again.folder) == all, "{again:?}");
 }

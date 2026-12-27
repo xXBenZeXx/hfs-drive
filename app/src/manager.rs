@@ -16,6 +16,7 @@ use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::image::Image;
 use hfsplus::partition::{self, Content, Partition, Scheme};
+use hfsplus::rescue::Searching;
 use hfsplus::volume::ReadOnly;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
@@ -38,6 +39,8 @@ const NOTICES: usize = 20;
 const AFTER_STANDBY: Duration = Duration::from_secs(10);
 /// Seconds after which a computer that wanted to sleep is considered awake.
 const AWAKE_AFTER: u32 = 15;
+/// If a damaged list of files is searched for so long, the user should know why.
+const LONG_SEARCH: Duration = Duration::from_secs(5);
 /// Seconds between two looks at an image that a Mac may be changing.
 const LOOK_AGAIN: u32 = 10;
 /// Number of the first image. Those of disks always stay below.
@@ -302,6 +305,10 @@ struct Slot {
     lent: bool,
     /// A Mac has written to the image after it was opened here.
     outdated: bool,
+    /// The user knows that it takes a while to search the damaged list of files.
+    is_told: bool,
+    /// The volume was already damaged the last time, and nobody has repaired it since.
+    damage: Option<ReadOnly>,
     /// Volumes of the same container have to know about each other.
     container: Option<Arc<Container>>,
 }
@@ -319,8 +326,17 @@ struct Worker {
     watch: Option<Watch>,
     /// The disk is no longer there. Another one, or the same one again, can already have its name.
     gone: Arc<AtomicBool>,
+    opening: Opening,
     sender: Sender<Message>,
     shared: Arc<Shared>,
+}
+
+/// Lets others end the search for what is left on a damaged volume while it is being opened, because until then, this disk
+/// cannot do anything else.
+type Opening = Arc<Mutex<Option<Arc<Searching>>>>;
+
+fn stop_opening(opening: &Opening) {
+    lock(opening).iter().for_each(|s| s.stop());
 }
 
 /// What all disks have in common.
@@ -329,6 +345,9 @@ struct Shared {
     letters: Mutex<Letters>,
     /// Nothing is remembered about images.
     settings: Option<Settings>,
+    /// Volumes that turned out to be damaged while they were open for writing, with their [stamp](FileSystem::stamp) after
+    /// that. They are only opened for writing again after somebody else has changed them, for example to repair them.
+    damaged: Mutex<HashMap<String, (u64, ReadOnly)>>,
     for_everyone: bool,
 }
 
@@ -352,6 +371,17 @@ fn closed(e: &Error) -> State {
 /// Runs something that reads unknown contents. An unexpected error must not end the thread.
 fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Corrupt("unexpected contents".into())))
+}
+
+impl Slot {
+    /// What everybody gets to see about an open drive.
+    fn state_of(&self, d: &Drive) -> State {
+        State::Ready(match d.read_only() {
+            // It was only opened for reading because of that.
+            Some(ReadOnly::Requested | ReadOnly::Apfs) if self.damage.is_some() => self.damage,
+            r => r,
+        })
+    }
 }
 
 impl Worker {
@@ -475,8 +505,11 @@ impl Worker {
 
     fn publish(&mut self) {
         for s in &mut self.slots {
-            if let Some(d) = &s.drive {
-                s.entry.state = State::Ready(d.read_only());
+            let Some(d) = &s.drive else { continue };
+            let now = s.state_of(d);
+            if now != std::mem::replace(&mut s.entry.state, now) && matches!(now, State::Ready(Some(_))) {
+                let damage = d.fs().describe_damage().map_or(String::new(), |d| format!(": {d}"));
+                crate::log!("{} is now {now:?}{damage}", s.entry.key);
             }
         }
         self.shared.board.publish(self.number, self.slots.iter().map(|s| s.entry.clone()).collect());
@@ -510,7 +543,9 @@ impl Worker {
             state,
             hint: String::new(),
         };
-        Slot { part, number, entry, id: None, drive: None, unlocked: None, lent: false, outdated: false, container: None }
+        let (lent, outdated, is_told) = (false, false, false);
+        let (id, drive, unlocked, damage, container) = (None, None, None, None, None);
+        Slot { part, number, entry, id, drive, unlocked, lent, outdated, is_told, damage, container }
     }
 
     /// What volumes without a name are called.
@@ -619,11 +654,12 @@ impl Worker {
         if self.watch.is_some() {
             return;
         }
-        let sender = Mutex::new(self.sender.clone());
+        let (sender, opening) = (Mutex::new(self.sender.clone()), self.opening.clone());
         self.watch = self.source.watch(Box::new(move |change| {
             let sender = lock(&sender).clone();
             match change {
                 Change::WantsToLeave => {
+                    stop_opening(&opening);
                     let (tx, rx) = mpsc::channel();
                     // Without an answer in time, the disk is still busy.
                     sender.send(Message::MayLeave(tx)).is_err() || rx.recv_timeout(REMOVAL_PATIENCE).unwrap_or(false)
@@ -655,11 +691,14 @@ impl Worker {
             return;
         }
         self.watch_removal();
-        let state = match self.open_volume(i) {
+        let opened = self.open_volume(i);
+        *lock(&self.opening) = None;
+        let state = match opened {
             Ok(drive) => {
                 let s = &mut self.slots[i];
-                let state = State::Ready(drive.read_only());
-                crate::log!("{}: {} ({:?})", s.entry.key, drive.letter(), state);
+                let state = s.state_of(&drive);
+                let damage = drive.fs().describe_damage().map_or(String::new(), |d| format!(", {d}"));
+                crate::log!("{}: {} ({:?}{damage})", s.entry.key, drive.letter(), state);
                 s.entry.letter = Some(drive.letter());
                 s.drive = Some(drive);
                 state
@@ -681,39 +720,66 @@ impl Worker {
         self.slots[i].entry.state = state;
     }
 
+    /// Opens something, and tells the user if that takes longer because of damage.
+    fn while_watching<T>(&self, label: &str, searching: &Searching, is_told: &AtomicBool, open: impl FnOnce() -> T) -> T {
+        std::thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<()>();
+            let board = &self.shared.board;
+            s.spawn(move || {
+                while rx.recv_timeout(LONG_SEARCH / 10) == Err(RecvTimeoutError::Timeout) {
+                    if searching.time().is_some_and(|t| t >= LONG_SEARCH) && !is_told.swap(true, Ordering::Relaxed) {
+                        board.notice(Notice::Searching, label);
+                    }
+                }
+            });
+            let result = open();
+            drop(tx);
+            result
+        })
+    }
+
     fn open_volume(&mut self, i: usize) -> Result<Drive, (State, String)> {
         let failed = |e: Error| (closed(&e), e.to_string());
         let locked = self.source.is_write_protected();
         let (part, number) = (self.slots[i].part.clone(), self.slots[i].number);
         let key = self.slots[i].unlocked.clone();
         let others: Vec<_> = self.slots.iter().filter(|s| s.part == part).filter_map(|s| s.container.clone()).collect();
-        let open = |write: bool| {
+        let (searching, is_told) = (Arc::new(Searching::default()), AtomicBool::new(self.slots[i].is_told));
+        *lock(&self.opening) = Some(searching.clone());
+        let read = |write: bool| {
             guarded(|| {
                 let dev = self.source.open(write)?;
                 let sector = dev.sector_size();
                 let Some(n) = number else {
-                    let fs = FileSystem::open_volume(Arc::new(SubDevice::new(dev, part.offset, part.len)), write)?;
-                    return Ok((fs, sector, None));
+                    let dev = Arc::new(SubDevice::new(dev, part.offset, part.len));
+                    return Ok((FileSystem::open_volume_with(dev, write, &searching)?, sector, None));
                 };
                 // Two of them must never write at the same time.
                 let container = match others.iter().find(|c| write && c.is_writing()) {
                     Some(c) => c.clone(),
                     None => Arc::new(Container::open_beside(dev, &part, others.first().map(|c| &**c))?),
                 };
-                Ok((container.open_volume(n, key.as_ref(), write)?, sector, Some(container)))
+                Ok((container.open_volume_with(n, key.as_ref(), write, &searching)?, sector, Some(container)))
             })
         };
+        let open = |write: bool| self.while_watching(&self.slots[i].entry.label, &searching, &is_told, || read(write));
         let (mut fs, mut sector, mut container) = open(false).map_err(failed)?;
         let label = fs.volume_info().map_err(failed)?.label;
         let id = fs.id();
         let settings = self.shared.settings.as_ref();
         let write = settings.is_some_and(|s| s.write(&id));
-        if write && !locked {
+        let known = lock(&self.shared.damaged).get(&id).copied();
+        let damage = known.filter(|(stamp, _)| fs.stamp().is_ok_and(|s| s == *stamp)).map(|(_, reason)| reason);
+        // With a damaged list of files, nothing could be written, and everything would be searched again.
+        let is_damaged = damage.is_some() || matches!(fs.read_only(), Some(ReadOnly::ListDamaged | ReadOnly::MarkedDamaged));
+        if write && !locked && !is_damaged {
             // First closed, then opened again, because both at once would be two opinions about one volume.
             drop((fs, container));
             (fs, sector, container) = open(true).map_err(failed)?;
         }
+        let is_told = is_told.into_inner();
         let s = &mut self.slots[i];
+        (s.damage, s.is_told) = (damage.filter(|_| write), is_told);
         if let Some(w) = fs.warning() {
             crate::log!("{}: {w}", s.entry.key);
         }
@@ -797,14 +863,23 @@ impl Worker {
         let s = &mut self.slots[i];
         s.entry.letter = None;
         s.container = None;
-        let Some(drive) = s.drive.take() else { return Ok(()) };
+        let Some(mut drive) = s.drive.take() else { return Ok(()) };
         let letter = drive.letter();
-        let mut r = drive.eject();
+        // Files that were open when the damage turned out can still be finished, and that can fail now.
+        let was_open = drive.fs().is_open_for_writing();
+        let mut r = drive.finish();
         lock(&self.shared.letters).ours.remove(&letter);
-        if s.entry.write && matches!(s.entry.state, State::Ready(Some(ReadOnly::WriteFailed | ReadOnly::MarkedDamaged))) {
+        let has_failed = |r| matches!(r, ReadOnly::WriteFailed | ReadOnly::MarkedDamaged | ReadOnly::ListDamaged);
+        if s.entry.write && !was_open && matches!(s.entry.state, State::Ready(Some(r)) if has_failed(r)) {
             // Everybody could already see that something is missing.
             r = Ok(());
         }
+        if let Some(reason @ (ReadOnly::ListDamaged | ReadOnly::MarkedDamaged)) = drive.read_only()
+            && let (Some(id), Ok(stamp)) = (&s.id, drive.fs().stamp())
+        {
+            lock(&self.shared.damaged).insert(id.clone(), (stamp, reason));
+        }
+        drop(drive);
         s.entry.state = State::Ejected;
         if let Err(e) = &r {
             crate::log!("{}: ejecting failed: {e}", s.entry.key);
@@ -935,7 +1010,8 @@ impl Worker {
     fn unfinished(&self) -> Vec<bool> {
         let is_unfinished = |s: &Slot| {
             let Some(d) = &s.drive else { return false };
-            let has_failed = d.read_only() == Some(ReadOnly::WriteFailed) && s.entry.state == State::Ready(None);
+            let failed = Some(ReadOnly::WriteFailed);
+            let has_failed = s.entry.write && d.read_only() == failed && s.entry.state != State::Ready(failed);
             d.is_unfinished() || d.take_lost_data() || has_failed
         };
         self.slots.iter().map(is_unfinished).collect()
@@ -955,9 +1031,10 @@ impl Worker {
     fn fall_asleep(&mut self) {
         for s in &mut self.slots {
             let Some(d) = &s.drive else { continue };
+            let was_open = d.fs().is_open_for_writing();
             if let Err(e) = d.fs().fall_asleep() {
                 crate::log!("{}: saving before standby failed: {e}", s.entry.key);
-                if s.entry.state == State::Ready(None) {
+                if was_open {
                     // Afterwards the drive is opened again, and nobody could see that something is missing.
                     self.shared.board.notice(Notice::LostData, &s.entry.label);
                     s.entry.state = State::Ready(Some(ReadOnly::WriteFailed));
@@ -1044,6 +1121,12 @@ impl Worker {
         if self.source.can_change() && checks.is_multiple_of(LOOK_AGAIN) {
             self.look_for_changes();
         }
+        for s in &mut self.slots {
+            let time = s.drive.as_ref().and_then(|d| d.fs().searching());
+            if time.is_some_and(|t| t >= LONG_SEARCH) && !std::mem::replace(&mut s.is_told, true) {
+                self.shared.board.notice(Notice::Searching, &s.entry.label);
+            }
+        }
         self.check_letters();
         for i in 0..self.slots.len() {
             let Some(d) = &self.slots[i].drive else { continue };
@@ -1080,12 +1163,14 @@ struct Disk {
     sender: Sender<Message>,
     thread: JoinHandle<()>,
     gone: Arc<AtomicBool>,
+    opening: Opening,
 }
 
 impl Disk {
     /// The thread has to let go of the disk, whatever it is doing right now.
     fn leave(&self) {
         self.gone.store(true, Ordering::Relaxed);
+        stop_opening(&self.opening);
         let _ = self.sender.send(Message::Gone);
     }
 }
@@ -1121,6 +1206,7 @@ impl Manager {
                 board: Board::default(),
                 letters: Mutex::default(),
                 settings,
+                damaged: Mutex::default(),
                 for_everyone,
             }),
             disks: Mutex::default(),
@@ -1161,9 +1247,9 @@ impl Manager {
             *n - 1
         };
         let (sender, messages) = mpsc::channel();
-        let gone = Arc::new(AtomicBool::new(false));
+        let (gone, opening) = (Arc::new(AtomicBool::new(false)), Opening::default());
         let before = lock(&self.leaving).remove(&name);
-        let (shared, own_sender, own_gone) = (self.shared.clone(), sender.clone(), gone.clone());
+        let (shared, own_sender, own_gone, own_opening) = (self.shared.clone(), sender.clone(), gone.clone(), opening.clone());
         let thread = std::thread::Builder::new().name(format!("disk {number}")).spawn(move || {
             if let Some(b) = before {
                 let _ = b.join();
@@ -1179,6 +1265,7 @@ impl Manager {
                 letters: 0,
                 watch: None,
                 gone: own_gone,
+                opening: own_opening,
                 sender: own_sender,
                 shared,
             };
@@ -1186,7 +1273,7 @@ impl Manager {
         });
         match thread {
             Ok(thread) => {
-                disks.insert(name, Disk { number, sender, thread, gone });
+                disks.insert(name, Disk { number, sender, thread, gone, opening });
             }
             Err(e) => crate::log!("no thread for a new disk: {e}"),
         }
@@ -1245,6 +1332,8 @@ impl Manager {
     }
 
     pub fn eject(&self, key: &str, force: bool) -> Reply {
+        let number = number_of(key);
+        lock(&self.disks).values().filter(|d| d.number == number).for_each(|d| stop_opening(&d.opening));
         self.ask(key, |reply| Message::Eject { key: key.into(), force, reply })
     }
 
@@ -1306,6 +1395,7 @@ impl Manager {
         *lock(&self.watch) = None;
         let disks: Vec<Disk> = lock(&self.disks).drain().map(|(_, d)| d).collect();
         for d in &disks {
+            stop_opening(&d.opening);
             let _ = d.sender.send(Message::Stop);
         }
         let leaving: Vec<JoinHandle<()>> = lock(&self.leaving).drain().map(|(_, t)| t).collect();

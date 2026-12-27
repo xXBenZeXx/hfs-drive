@@ -95,6 +95,8 @@ pub enum Notice {
     LostData,
     /// A Mac writes to the image while it is open here.
     Changed,
+    /// The list of files cannot be read completely, and it takes a while to find everything that is left.
+    Searching,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,8 +150,9 @@ words!(read_only: ReadOnly {
     ReadOnly::Unconfirmed => "unconfirmed",
     ReadOnly::OldFormat => "old-format",
     ReadOnly::OldDamaged => "old-damaged",
+    ReadOnly::ListDamaged => "list-damaged",
 });
-const READ_ONLY: [ReadOnly; 15] = [
+const READ_ONLY: [ReadOnly; 16] = [
     ReadOnly::Requested,
     ReadOnly::NotEjected,
     ReadOnly::JournalUnusable,
@@ -165,6 +168,7 @@ const READ_ONLY: [ReadOnly; 15] = [
     ReadOnly::Unconfirmed,
     ReadOnly::OldFormat,
     ReadOnly::OldDamaged,
+    ReadOnly::ListDamaged,
 ];
 
 words!(content: Content {
@@ -202,8 +206,9 @@ words!(notice: Notice {
     Notice::Unplugged => "unplugged",
     Notice::LostData => "lost-data",
     Notice::Changed => "changed",
+    Notice::Searching => "searching",
 });
-const NOTICE: [Notice; 3] = [Notice::Unplugged, Notice::LostData, Notice::Changed];
+const NOTICE: [Notice; 4] = [Notice::Unplugged, Notice::LostData, Notice::Changed, Notice::Searching];
 
 fn find<T: Copy>(all: &[T], word: impl Fn(T) -> &'static str, text: &str) -> Option<T> {
     all.iter().copied().find(|&v| word(v) == text)
@@ -212,7 +217,12 @@ fn find<T: Copy>(all: &[T], word: impl Fn(T) -> &'static str, text: &str) -> Opt
 impl State {
     /// The volume is open, but there is no way to change anything on it. The state says why.
     pub fn is_only_for_reading(self) -> bool {
-        matches!(self, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::OldFormat | ReadOnly::OldDamaged)))
+        matches!(self, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::OldFormat))) || self.has_gaps()
+    }
+
+    /// The list of files is damaged, so some of them can be missing.
+    pub fn has_gaps(self) -> bool {
+        matches!(self, State::Ready(Some(ReadOnly::OldDamaged | ReadOnly::ListDamaged)))
     }
 
     fn encode(self) -> String {

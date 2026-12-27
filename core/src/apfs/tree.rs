@@ -7,7 +7,7 @@ use super::blocks::{Block, Blocks, Vault, kind, lock};
 use super::writer::Writer;
 use crate::bytes::*;
 use crate::error::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -120,6 +120,8 @@ impl Record {
 #[derive(Clone)]
 pub struct Tree {
     blocks: Arc<Blocks>,
+    /// Without its root, nothing can be found in it.
+    pub(super) has_root: bool,
     pub(super) root: Node,
     pub(super) sizes: (usize, usize),
     /// Where the nodes are, unless they are found by position. And the number of the root.
@@ -127,6 +129,14 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// Takes the place of a tree whose root cannot be read.
+    pub(super) fn unusable(blocks: &Arc<Blocks>, map: &Arc<ObjectMap>) -> Tree {
+        let mut b = vec![0; blocks.size() as usize];
+        put_le16(&mut b, 32, ROOT | LEAF);
+        let root = Node::new(Block::own(b), true).expect("an empty node");
+        Tree { blocks: blocks.clone(), has_root: false, root, sizes: (0, 0), map: Some((map.clone(), 0)) }
+    }
+
     /// `map` and the number of the root are needed for trees whose nodes are not found by position.
     pub fn open(blocks: &Arc<Blocks>, root: Block, map: Option<(&Arc<ObjectMap>, u64)>) -> Result<Tree> {
         let info = root.len() - FOOTER;
@@ -145,7 +155,7 @@ impl Tree {
         if sizes.0 > limit || sizes.1 > limit || root.fixed && sizes.0 < 8 {
             return Err(damaged("impossible size of records"));
         }
-        Ok(Tree { blocks: blocks.clone(), root, sizes, map })
+        Ok(Tree { blocks: blocks.clone(), has_root: true, root, sizes, map })
     }
 
     /// Opens a tree that is found by position.
@@ -190,6 +200,11 @@ impl Tree {
             }
             node = self.child(&node, i)?;
         }
+    }
+
+    /// Goes through all records. After an error, it goes on behind the damaged node.
+    pub fn records(&self) -> Records<'_> {
+        Records { tree: self, path: vec![(self.root.clone(), 0)], left: self.blocks.count() }
     }
 
     /// Goes through the records, starting with the first one for which `skip` is not true.
@@ -291,6 +306,11 @@ impl ObjectMap {
         ObjectMap { xid, moved: Arc::default(), ..self.clone() }
     }
 
+    /// The map as it is on the disk now. Later changes do not get into this one.
+    pub(super) fn on_disk(&self) -> ObjectMap {
+        ObjectMap { moved: Arc::default(), ..self.clone() }
+    }
+
     /// Notes a new place, and returns what was noted before.
     pub(super) fn set_place(&self, oid: u64, place: Option<u64>) -> Option<Option<u64>> {
         lock(&self.moved).insert(oid, place)
@@ -318,7 +338,7 @@ impl ObjectMap {
         }
         let tree = self.tree.as_ref().ok_or_else(missing)?;
         let mut versions = tree.from(|k| le64(k, 0) < oid)?;
-        let r = versions.next()?.filter(|r| le64(r.key(), 0) == oid).ok_or_else(missing)?;
+        let r = versions.next()?.filter(|r| le64(r.key(), 0) == oid && r.value().len() >= 16).ok_or_else(missing)?;
         if versions.next()?.is_some_and(|r| le64(r.key(), 0) == oid) {
             return Err(damaged("an object has several versions, although there is no snapshot"));
         }
@@ -326,6 +346,48 @@ impl ObjectMap {
             return Err(damaged("unknown kind of object"));
         }
         Ok(le64(r.value(), 8))
+    }
+
+    /// Where an object is, as far as the map knows.
+    pub(super) fn place_of(&self, oid: u64) -> Option<u64> {
+        if let Some(place) = lock(&self.moved).get(&oid) {
+            return *place;
+        }
+        let r = self.tree.as_ref()?.last(|k| k.len() >= 16 && (le64(k, 0), le64(k, 8)) <= (oid, self.xid)).ok()??;
+        (le64(r.key(), 0) == oid && r.value().len() >= 16).then(|| le64(r.value(), 8))
+    }
+
+    /// The numbers of all objects, in the order of their places on the disk. If the map itself is damaged, some can
+    /// be missing.
+    pub(super) fn all(&self) -> Vec<u64> {
+        let mut newest = HashMap::<u64, (u64, Option<u64>)>::new();
+        let mut left = self.blocks.count();
+        if let Some(tree) = &self.tree {
+            let mut todo = vec![tree.root.clone()];
+            while let Some(node) = todo.pop() {
+                for i in 0..node.count {
+                    if node.level > 0 {
+                        // There cannot be more nodes than blocks.
+                        todo.extend(tree.child(&node, i).ok().filter(|_| left > 0));
+                        left = left.saturating_sub(1);
+                        continue;
+                    }
+                    let Ok((key, value)) = node.place(i, tree.sizes) else { continue };
+                    let (key, value) = (&node.block[key], &node.block[value]);
+                    if key.len() < 16 || value.len() < 16 {
+                        continue;
+                    }
+                    let (oid, xid) = (le64(key, 0), le64(key, 8));
+                    if xid <= self.xid && newest.get(&oid).is_none_or(|known| known.0 <= xid) {
+                        newest.insert(oid, (xid, (le32(value, 0) & DELETED == 0).then(|| le64(value, 8))));
+                    }
+                }
+            }
+        }
+        newest.extend(lock(&self.moved).iter().map(|(&oid, &place)| (oid, (u64::MAX, place))));
+        let mut places: Vec<(u64, u64)> = newest.into_iter().filter_map(|(oid, (_, place))| Some((place?, oid))).collect();
+        places.sort_unstable();
+        places.into_iter().map(|(_, oid)| oid).collect()
     }
 
     /// Whether something has several versions, as snapshots need them.

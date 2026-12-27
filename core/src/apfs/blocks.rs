@@ -8,6 +8,7 @@ use crate::crypt::{Cipher, Key, UNIT};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
 use crate::recent::Recent;
+use crate::rescue::BadPlaces;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -181,6 +182,8 @@ pub struct Blocks {
     recent: Mutex<Recent<Arc<Piece>>>,
     /// Pieces with bad spots. Trying to read them again can take many seconds.
     bad: Mutex<HashSet<u64>>,
+    /// How many searches are going on, and the single blocks that they could not read. They are not tried again later on.
+    unreadable: Mutex<(usize, BadPlaces)>,
     /// Blocks that were changed and are not on the disk yet.
     waiting: Mutex<HashMap<u64, Waiting>>,
     /// Blocks were written, so there may be single ones that are newer than their pieces.
@@ -197,6 +200,7 @@ impl Blocks {
             count,
             recent: Mutex::new(Recent::new(MEMORY)),
             bad: Mutex::default(),
+            unreadable: Mutex::default(),
             waiting: Mutex::default(),
             written: AtomicBool::new(false),
         }
@@ -245,9 +249,38 @@ impl Blocks {
         if let Some(piece) = lock(&self.recent).get(SINGLE | no) {
             return Ok(Block { piece, nth: 0, size });
         }
+        if lock(&self.unreadable).1.is_hopeless(no) {
+            return Err(Error::Io(std::io::Error::other("this block cannot be read")));
+        }
         let mut data = vec![0u8; size];
-        self.dev.read_at(no * bytes, &mut data)?;
+        let read = self.dev.read_at(no * bytes, &mut data);
+        let mut unreadable = lock(&self.unreadable);
+        match read {
+            Ok(()) => unreadable.1.forget(no),
+            Err(_) if unreadable.0 > 0 => unreadable.1.note(no),
+            Err(_) => {}
+        }
+        drop(unreadable);
+        read?;
         Ok(self.keep(SINGLE | no, Block::new(data, 0, self.size)))
+    }
+
+    /// Runs a search, which needs very many blocks. Those that cannot be read are not tried again and again. If it fails,
+    /// the disk was gone, and that says nothing about them.
+    pub(super) fn while_searching<T>(&self, search: impl FnOnce() -> Result<T>) -> Result<T> {
+        lock(&self.unreadable).0 += 1;
+        let result = search();
+        let mut unreadable = lock(&self.unreadable);
+        unreadable.0 -= 1;
+        if result.is_err() {
+            unreadable.1 = BadPlaces::default();
+        }
+        result
+    }
+
+    /// Unless there are too many of them, bad blocks can be tried once more now.
+    pub(super) fn begin_second_round(&self) {
+        lock(&self.unreadable).1.begin_second_round();
     }
 
     fn keep(&self, key: u64, block: Block) -> Block {

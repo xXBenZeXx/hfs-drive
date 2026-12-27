@@ -107,9 +107,20 @@ impl Volume {
             result = self.attempt(&mut f);
         }
         if let Err(Error::Corrupt(_)) = result {
-            self.mark_damaged();
+            if self.is_space_wrong {
+                self.mark_damaged();
+            } else if self.damage.is_none() {
+                // Other files that are open can still be finished.
+                self.announce_damage();
+                self.damage = Some(ReadOnly::MarkedDamaged);
+            }
         }
         result
+    }
+
+    /// Items can only come and go while the list of files is in order.
+    fn check_list(&self) -> Result<()> {
+        if self.read_only().is_some() { Err(Error::ReadOnly) } else { Ok(()) }
     }
 
     fn attempt<T>(&mut self, f: &mut impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
@@ -249,6 +260,14 @@ impl Volume {
             self.vh.set_attributes(self.vh.attributes() | ATTR_INCONSISTENT);
             let _ = self.write_header(false);
             self.read_only = Some(ReadOnly::MarkedDamaged);
+        }
+    }
+
+    /// The next Mac has to check the volume. If nothing was written up to now, that is no reason to begin with it.
+    pub(crate) fn announce_damage(&mut self) {
+        self.vh.set_attributes(self.vh.attributes() | ATTR_INCONSISTENT);
+        if self.in_use && self.commit().and_then(|()| self.write_header(false)).is_err() {
+            self.read_only = Some(ReadOnly::WriteFailed);
         }
     }
 
@@ -526,6 +545,7 @@ impl Volume {
 
     /// Creates an empty file or folder.
     pub fn create(&mut self, parent: u32, name: &[u16], folder: bool) -> Result<Item> {
+        self.check_list()?;
         self.check_place(parent)?;
         self.change(|v| {
             if !v.record(parent)?.1.is_folder() {
@@ -571,6 +591,7 @@ impl Volume {
 
     /// Deletes a file or an empty folder.
     pub fn remove(&mut self, parent: u32, name: &[u16]) -> Result<()> {
+        self.check_list()?;
         self.check_place(parent)?;
         let item = self.find(parent, name)?.ok_or(Error::NotFound)?;
         self.give_back_most(&item)?;
@@ -726,6 +747,7 @@ impl Volume {
     /// Moves and renames a file or folder. With `replace`, an existing target disappears in
     /// the same step, so there is never a moment without either of them.
     pub fn rename(&mut self, from: (u32, &[u16]), to: (u32, &[u16]), replace: bool) -> Result<()> {
+        self.check_list()?;
         self.check_place(from.0)?;
         self.check_place(to.0)?;
         let item = self.find(from.0, from.1)?.ok_or(Error::NotFound)?;

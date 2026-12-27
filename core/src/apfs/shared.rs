@@ -43,6 +43,8 @@ pub(super) struct State {
     promised: HashMap<(usize, u64), u64>,
     /// Writing failed, or the drive is gone. Nothing more is written.
     broken: bool,
+    /// So many searches for what is left of a damaged list of files are going on, see [`Shared::begin_search`].
+    searches: usize,
     last_change: Instant,
     last_commit: Instant,
 }
@@ -51,6 +53,8 @@ pub struct Shared {
     pub(super) dev: Arc<SameDisk>,
     pub(super) container: Arc<Container>,
     state: Mutex<State>,
+    /// One of the volumes is damaged. Files that were open before still get their contents, and nothing else is changed.
+    stopping: AtomicBool,
     /// The computer sleeps. Nothing may be changed until it is certain that the disk is still the same.
     asleep: AtomicBool,
     awake: Condvar,
@@ -122,7 +126,7 @@ impl State {
         if self.writer.blocks().waiting() as u64 > limit || self.writer.space.is_crowded() {
             self.commit()?;
             // On very large disks, not everything can become free in one step.
-            while self.writer.space.is_queue_half_full() && self.writer.space.has_waiting() {
+            while self.searches == 0 && self.writer.space.is_queue_half_full() && self.writer.space.has_waiting() {
                 self.recycle()?;
                 self.writer.mark_changed();
                 self.commit()?;
@@ -289,6 +293,7 @@ impl Shared {
             ahead: HashMap::new(),
             promised: HashMap::new(),
             broken: false,
+            searches: 0,
             last_change: Instant::now(),
             last_commit: Instant::now(),
         };
@@ -296,6 +301,7 @@ impl Shared {
             dev,
             container,
             state: Mutex::new(state),
+            stopping: AtomicBool::new(false),
             asleep: AtomicBool::new(false),
             awake: Condvar::new(),
             contents: RwLock::new(()),
@@ -321,6 +327,33 @@ impl Shared {
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         let s = self.lock_even_asleep();
         Self::usable(self.awake.wait_while(s, |_| self.asleep.load(Ordering::Relaxed)))
+    }
+
+    /// The same for everything that adds, moves or removes items.
+    pub(super) fn lock_list(&self) -> MutexGuard<'_, State> {
+        let s = self.lock_even_asleep();
+        Self::usable(self.awake.wait_while(s, |s| self.asleep.load(Ordering::Relaxed) || s.searches > 0))
+    }
+
+    /// Prepares a search for what is left of a damaged list of files. It can take minutes, so everything that was changed
+    /// up to now goes to the disk at once. As long as the result exists, this state stays there complete.
+    pub(super) fn begin_search(&self) -> Result<Held<'_>> {
+        let mut s = self.lock();
+        s.commit()?;
+        if s.searches == 0 {
+            s.writer.space.hold = Some(s.writer.xid);
+        }
+        s.searches += 1;
+        Ok(Held(self))
+    }
+
+    /// Something is damaged, so nothing new can be written from now on.
+    pub(super) fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     /// Writes contents of a file to blocks that were reserved for them. The caller must not hold the lock.
@@ -444,5 +477,19 @@ impl Shared {
         s.broken = true;
         self.asleep.store(false, Ordering::Relaxed);
         self.awake.notify_all();
+    }
+}
+
+/// For as long as this exists, nothing on the disk is overwritten that somebody could need who is searching.
+pub(super) struct Held<'a>(&'a Shared);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.lock_even_asleep();
+        s.searches -= 1;
+        if s.searches == 0 {
+            s.writer.space.hold = None;
+        }
+        self.0.awake.notify_all();
     }
 }

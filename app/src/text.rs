@@ -71,6 +71,7 @@ pub fn size(bytes: u64) -> String {
 pub fn state(e: &Entry) -> String {
     match e.state {
         State::Ready(None) => t!("Reading and writing", "Lesen und Schreiben"),
+        s if s.has_gaps() => t!("Damaged, read-only", "Beschädigt, nur Lesen"),
         State::Ready(Some(_)) => t!("Read-only", "Nur Lesen"),
         State::Opening => t!("Is being opened", "Wird geöffnet"),
         State::Encrypted => t!("Encrypted", "Verschlüsselt"),
@@ -87,6 +88,10 @@ pub fn summary(e: &Entry) -> String {
 /// The same as [`explanation`], where disk images need other words.
 fn about_image(e: &Entry) -> Option<String> {
     Some(match e.state {
+        State::Ready(Some(ReadOnly::ListDamaged)) => t!(
+            "The list of files in it is damaged. Some files may be missing, and everything else can still be copied. HFS Drive only reads images and backups, so nothing in them is ever changed.",
+            "Die Liste der Dateien darin ist beschädigt. Vielleicht fehlen einzelne Dateien, alles andere lässt sich noch kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
+        ),
         State::Ready(r) if r != Some(ReadOnly::OldDamaged) => t!(
             "Files can be copied from it. HFS Drive only reads images and backups, so nothing in them is ever changed.",
             "Dateien lassen sich daraus kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
@@ -202,6 +207,10 @@ pub fn explanation(e: &Entry) -> String {
                 "Files can be copied, but the list of files is damaged, so some of them may be missing.",
                 "Dateien lassen sich kopieren, aber die Liste der Dateien ist beschädigt. Deshalb fehlen vielleicht einige.",
             ),
+            ReadOnly::ListDamaged => t!(
+                "The list of files on this drive is damaged. Some files may be missing, and everything else can still be copied. It is best to choose “Copy everything” first. After that, First Aid in Disk Utility on a Mac can try to repair the drive.",
+                "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Vielleicht fehlen einzelne Dateien, alles andere lässt sich noch kopieren. Am besten zuerst „Alles sichern“ wählen. Danach kann „Erste Hilfe“ im Festplattendienstprogramm am Mac versuchen, das Laufwerk zu reparieren.",
+            ),
             ReadOnly::ApfsSpecial => t!(
                 "Files can be copied from this drive. HFS Drive cannot change anything on it. It belongs to a Mac or to Time Machine, or has something on it that HFS Drive does not know well enough.",
                 "Dateien lassen sich von diesem Laufwerk kopieren. Ändern kann HFS Drive darauf nichts. Es gehört zu einem Mac oder zu Time Machine, oder es enthält etwas, das HFS Drive nicht gut genug kennt.",
@@ -270,8 +279,8 @@ pub fn notice(kind: Notice, label: &str) -> (String, String) {
         Notice::LostData => (
             t!("Not everything was written to {label}", "Auf {label} wurde nicht alles geschrieben"),
             t!(
-                "The drive reported an error. Check the files that were copied last.",
-                "Das Laufwerk hat einen Fehler gemeldet. Bitte die zuletzt kopierten Dateien prüfen.",
+                "There was an error, so something is missing. Check the files that were copied last.",
+                "Es gab einen Fehler, deshalb fehlt etwas. Bitte die zuletzt kopierten Dateien prüfen.",
             ),
         ),
         Notice::Changed => (
@@ -279,6 +288,13 @@ pub fn notice(kind: Notice, label: &str) -> (String, String) {
             t!(
                 "A Mac is writing to this backup. Wait until it is done, then eject it here and open it again. Files that are copied until then may be damaged.",
                 "Ein Mac schreibt in dieses Backup. Bitte warten, bis er fertig ist, es dann hier auswerfen und neu öffnen. Was bis dahin kopiert wird, kann fehlerhaft sein.",
+            ),
+        ),
+        Notice::Searching => (
+            t!("{label} is being checked", "{label} wird durchsucht"),
+            t!(
+                "A part of the list of files cannot be read. HFS Drive is looking for everything that is left, and that can take some minutes.",
+                "Ein Teil der Liste der Dateien ist nicht lesbar. HFS Drive sucht alles, was noch da ist. Das kann einige Minuten dauern.",
             ),
         ),
     }

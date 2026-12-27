@@ -54,6 +54,7 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 
 - Deleted files do not go to the recycle bin.
 - If a drive has errors or was not ejected properly, it may open for reading only.
+- If the list of files on a drive is damaged, HFS Drive shows everything that is left and tells you that something may be missing. Choose "Copy everything" before you repair the drive on a Mac. More in the [details](DETAILS.md#damaged-drives).
 - While an encrypted drive is open, everyone who uses the PC can see its files. The password is never stored.
 - Files that are only in iCloud cannot be opened, because they are not on the drive.
 - When a Mac drive is connected, HFS Drive looks for a new version at github.com, at most once a day. You can switch this off in "About HFS Drive".
