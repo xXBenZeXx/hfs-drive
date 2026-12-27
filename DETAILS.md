@@ -73,6 +73,32 @@ hfsdrive mount IMAGE E:      opens a disk image or a backup on a NAS until it is
 hfsdrive report              shows the report about an error
 ```
 
+## What was tested
+
+HFS Drive has only run on one real PC so far, with Windows 11. The other Windows tests were in virtual machines.
+
+**Windows**
+
+- **Windows 11 (26H2), freshly installed, in a virtual machine, with 0.9.0:** Installing, reading and writing on HFS+ and APFS, ejecting and a restart worked without a problem. An encrypted drive was not opened there. With Smart App Control on, Windows blocked installing, updating and uninstalling. HFS Drive kept running if it was already installed.
+- **Windows 10 (22H2) in a virtual machine, with 0.9.0:** HFS+, APFS and encrypted APFS could be read and changed, and everything was still right after a restart.
+- **Power cuts, with 0.9.0:** The virtual machine with Windows 10 was switched off five times in the middle of writing to HFS+ and APFS. At most the last 3.5 seconds were lost, and no drive was damaged.
+- **Update from 0.8.0 to 0.9.0 in Windows 10:** All settings stayed the same.
+- **Hibernation and unplugging in the middle of a copy, with 0.8.0:** This was done with a USB stick on the real PC. Only the files that were being copied at that moment were cut off.
+
+**Macs**
+
+- **A USB stick and a MacBook with macOS 26:** HFS Drive read every file from the Mac correctly on HFS+, APFS and encrypted APFS. After writing with 0.7.0 (HFS+), 0.8.0 (APFS) and 0.9.0 (encrypted APFS), the Mac found nothing wrong with the drives.
+- **Virtual Macs with macOS 15 and 26, with 0.9.0:** Apple's own checker found nothing wrong after writing to APFS, with and without encryption. macOS read all files correctly, and Windows and macOS could take turns. This includes drives that a Mac has encrypted later or decrypted again.
+- **Disk images that were made on Macs, with 0.7.0:** They were read correctly.
+
+**Not tested yet**
+
+- a second real PC, and a real PC with Windows 10
+- Windows 10 before version 22H2
+- macOS 14 and older
+- Time Machine backups made by a real Mac
+- older Mac drives encrypted with FileVault
+
 ## Building
 
 Needed: Rust with the target `x86_64-pc-windows-gnu`, and Inno Setup 6.
