@@ -34,7 +34,7 @@ Download `HFS-Drive-Setup` from the [releases page](https://github.com/xXBenZeXx
 > [!WARNING]
 > If **Smart App Control** is on in Windows 11, Windows blocks the setup completely. You see a message about Smart App Control, or the setup stops with "Error 4551: An Application Control policy has blocked this file". Windows allows no exception for a single program, so HFS Drive can only be installed, updated or uninstalled while Smart App Control is off.
 >
-> The switch is in Windows Security under "App & browser control". Think twice before you turn it off: it protects the whole PC, and some versions of Windows cannot turn it on again without being reinstalled.
+> The switch is in Windows Security under "App & browser control". Think twice before you turn it off: Smart App Control checks every program you start, not only HFS Drive. Some versions of Windows cannot turn it on again without being reinstalled.
 
 ## Use
 
