@@ -97,6 +97,8 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 
 **Windows**
 
+- **Copy everything, with 0.10.0:** A USB stick with HFS+ and APFS was copied on the real PC, 3,654 and 7,378 files. Every copy was the same as the original. This also worked when it was stopped and continued, and when the stick was pulled out in the middle of a large file and plugged in again.
+- **Messages, with 0.10.0:** Clicks on them worked in Windows 10 and Windows 11, also later in the notification center.
 - **Windows 11 (26H2), freshly installed, in a virtual machine, with 0.9.0:** Installing, reading and writing on HFS+ and APFS, ejecting and a restart worked without a problem. An encrypted drive was not opened there. With Smart App Control on, Windows blocked installing, updating and uninstalling. HFS Drive kept running if it was already installed.
 - **Windows 10 (22H2) in a virtual machine, with 0.9.0:** HFS+, APFS and encrypted APFS could be read and changed, and everything was still right after a restart.
 - **Power cuts, with 0.9.0:** The virtual machine with Windows 10 was switched off five times in the middle of writing to HFS+ and APFS. At most the last 3.5 seconds were lost, and no drive was damaged.
@@ -108,6 +110,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - **A USB stick and a MacBook with macOS 26:** HFS Drive read every file from the Mac correctly on HFS+, APFS and encrypted APFS. After writing with 0.7.0 (HFS+), 0.8.0 (APFS) and 0.9.0 (encrypted APFS), the Mac found nothing wrong with the drives.
 - **Virtual Macs with macOS 15 and 26, with 0.9.0:** Apple's own checker found nothing wrong after writing to APFS, with and without encryption. macOS read all files correctly, and Windows and macOS could take turns. This includes drives that a Mac has encrypted later or decrypted again.
 - **Disk images that were made on Macs, with 0.7.0:** They were read correctly.
+- **Old HFS, with 0.10.0:** Only with disk images. 765 files on disks from a Mac, an Apple IIGS and Linux were the same as what another program reads from them.
 
 **Not tested yet**
 
@@ -116,6 +119,8 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - macOS 14 and older
 - Time Machine backups made by a real Mac
 - older Mac drives encrypted with FileVault
+- a real disk from before 1998
+- "Copy everything" from a drive that is really failing, and to a drive with FAT32 or exFAT
 
 ## Building
 
