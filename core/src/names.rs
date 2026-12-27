@@ -139,7 +139,7 @@ pub fn shortened(name: Vec<u16>) -> Vec<u16> {
 
 /// Puts something in front of the extension. Windows allows 255 units, so the first part may
 /// have to be shortened.
-fn marked(name: &[u16], mark: &[u16]) -> Vec<u16> {
+pub fn marked(name: &[u16], mark: &[u16]) -> Vec<u16> {
     const LONGEST_EXTENSION: usize = 32;
     let dot = name.iter().rposition(|&c| c == DOT).filter(|&p| p > 0 && name.len() - p <= LONGEST_EXTENSION);
     let (stem, extension) = name.split_at(dot.unwrap_or(name.len()));

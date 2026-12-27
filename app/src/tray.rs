@@ -7,7 +7,7 @@ use crate::manager::{Manager, number_of};
 use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
 use crate::update::{self, Memory, Version};
-use crate::{choose, password, pipe, report, t, text, toast};
+use crate::{choose, password, pipe, report, save, t, text, toast};
 use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
@@ -398,6 +398,9 @@ fn is_open_again(before: &[Entry], after: &[Entry]) -> bool {
 /// Shows all notices with a higher number than `last`. They wait until the user has seen them.
 fn show_notices(all: &[(u64, Notice, String)], last: u64) {
     for (number, kind, label) in all.iter().filter(|n| n.0 > last) {
+        if *kind == Notice::Changed {
+            save::on_change(label);
+        }
         let (title, body) = text::notice(*kind, label);
         tell(&format!("notice {}", number % 1_000_000), Click::Nothing, &title, &body, true);
     }
@@ -846,6 +849,7 @@ fn on_answer(a: Answer) {
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Open,
+    Save,
     Write,
     Eject,
     OpenAgain,
@@ -855,10 +859,10 @@ enum Action {
 
 fn actions(e: &Entry) -> Vec<Action> {
     match e.state {
-        State::Ready(_) if e.image => vec![Action::Open, Action::Eject],
+        State::Ready(_) if e.image => vec![Action::Open, Action::Save, Action::Eject],
         State::Encrypted if e.image => vec![Action::Unlock, Action::Eject],
-        s if s.is_only_for_reading() && !e.write => vec![Action::Open, Action::Eject],
-        State::Ready(_) => vec![Action::Open, Action::Write, Action::Eject],
+        s if s.is_only_for_reading() && !e.write => vec![Action::Open, Action::Save, Action::Eject],
+        State::Ready(_) => vec![Action::Open, Action::Save, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
         State::Encrypted => vec![Action::Unlock],
@@ -874,6 +878,7 @@ fn run_action(action: Action, e: &Entry) {
                 dialog::open(&format!("{l}:\\"));
             }
         }
+        Action::Save => save::start(e),
         Action::Write if e.write => perform(Request::Write { key, on: false, force: false }, e.clone()),
         Action::Write => {
             let name = text::name(e);
@@ -958,6 +963,7 @@ fn show_menu(x: i32, y: i32) {
                 let id = 16 + i * 8 + a as usize;
                 match a {
                     Action::Open => add(0, id, &t!("    Open", "    Öffnen")),
+                    Action::Save => add(0, id, &t!("    Copy everything …", "    Alles sichern …")),
                     Action::Write => {
                         let name = if e.apfs { t!("    Allow writing (experimental)", "    Schreiben erlauben (experimentell)") } else { t!("    Allow writing", "    Schreiben erlauben") };
                         add(if e.write { MF_CHECKED } else { 0 }, id, &name)
@@ -1084,6 +1090,10 @@ fn show_entry(e: &Entry) {
     for a in choices.iter().filter(|a| **a != Action::Explain) {
         let (name, note) = match a {
             Action::Open => (t!("Open", "Öffnen"), t!("Shows the files in the Explorer.", "Zeigt die Dateien im Explorer.")),
+            Action::Save => (
+                t!("Copy everything", "Alles sichern"),
+                t!("Copies all files to the PC and compares every copy.", "Kopiert alle Dateien auf den PC und vergleicht jede Kopie."),
+            ),
             Action::Write if e.write => {
                 (t!("Stop writing", "Schreiben ausschalten"), t!("Protects the drive against changes.", "Schützt das Laufwerk vor Änderungen."))
             }

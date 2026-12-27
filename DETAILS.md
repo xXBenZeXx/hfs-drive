@@ -53,6 +53,23 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - If the connection to the NAS is lost, the drive works again as soon as Windows finds the NAS.
 - If a Mac writes to a backup while it is open, HFS Drive tells you. Eject the backup, wait until the Mac is done and open it again.
 
+## Copying a whole drive
+
+"Copy everything" is in the menu of every open drive. It puts all files into a new folder on the PC. It only reads from the Mac drive.
+
+- HFS Drive reads every copy again from the disk and compares it with what came from the Mac drive. A copy only gets its name after that.
+- If something cannot be read, HFS Drive notes it and goes on with the next file. At the end, a report next to the folder lists everything that is missing or not complete.
+- Files that are hard to read come last. If a drive is failing, everything else is safe by then.
+- If only a part of a file cannot be read, the rest is saved with "(incomplete)" in its name. The missing part is filled with zeros.
+- If the drive loses its connection for a moment, HFS Drive waits up to a minute for it.
+- You can stop at any time. Until everything is done, the folder has "unfinished" in its name. Choose "Copy everything" and the same place again, and it goes on from there. This also works after the PC was switched off or the drive was unplugged. Of incomplete files, it only reads what is still missing.
+- If you change a copy before everything is done, your version stays, and the file from the Mac drive gets a number.
+- On a drive of Time Machine, you choose one of the backups. Each of them shows all files of that time, so a copy of all backups would need very much space. If there are other files next to the backups, you can also copy only those.
+- Mac drives can have two names in a folder that only differ in upper and lower case, such as "a.txt" and "A.txt". On the PC, one of them gets a number.
+- The copy is not encrypted, even if the Mac drive is.
+- The index that macOS makes for its search is left out. What the next section says about files applies to the copies as well.
+- If the list of files on the drive itself is damaged, whole files can be missing without a trace. HFS Drive tells you if it notices something like that.
+
 ## Files
 
 - Characters that Windows does not allow in names appear as similar wide characters, such as ？ for ?. The names on the drive stay the same.

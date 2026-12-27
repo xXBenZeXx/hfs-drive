@@ -34,6 +34,25 @@ pub fn name(e: &Entry) -> String {
     }
 }
 
+/// What Windows says about an error, without the number that Rust adds.
+pub fn error(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    text.split(" (os error").next().unwrap_or_default().trim_end().into()
+}
+
+/// A number with a sign after every three digits, as people write it.
+pub fn number(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(if german() { '.' } else { ',' });
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn size(bytes: u64) -> String {
     // Like the Explorer, which counts in steps of 1024.
     let units = ["KB", "MB", "GB", "TB"];

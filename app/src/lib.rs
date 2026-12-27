@@ -3,6 +3,7 @@
 #![cfg(windows)]
 
 pub mod choose;
+pub mod copy;
 pub mod dialog;
 pub mod disk;
 pub mod drive;
@@ -14,6 +15,7 @@ pub mod pipe;
 pub mod protocol;
 pub mod report;
 pub mod rights;
+pub mod save;
 pub mod service;
 pub mod settings;
 pub mod text;
