@@ -1,8 +1,7 @@
 //! Lets the user choose a file or a folder, with the window that all programs use for it.
 
-use crate::win::{self, wide};
+use crate::win::{self, Object, Pointer, wide};
 use crate::{dialog, t};
-use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
@@ -13,7 +12,6 @@ use windows_sys::core::{GUID, HRESULT};
 const OPEN_DIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
 
 // Places of the functions in the tables of the two objects.
-const RELEASE: usize = 2;
 const SHOW: usize = 3;
 const SET_FILE_TYPES: usize = 4;
 const SET_OPTIONS: usize = 9;
@@ -21,24 +19,6 @@ const GET_OPTIONS: usize = 10;
 const SET_TITLE: usize = 17;
 const GET_RESULT: usize = 20;
 const GET_DISPLAY_NAME: usize = 5;
-
-type Pointer = *mut c_void;
-
-/// An object that belongs to Windows.
-struct Object(Pointer);
-
-impl Object {
-    /// One of its functions. `F` has to be the right type for it.
-    unsafe fn function<F: Copy>(&self, place: usize) -> F {
-        unsafe { std::mem::transmute_copy(&*(*self.0.cast::<*const usize>()).add(place)) }
-    }
-}
-
-impl Drop for Object {
-    fn drop(&mut self) {
-        unsafe { self.function::<unsafe extern "system" fn(Pointer) -> u32>(RELEASE)(self.0) };
-    }
-}
 
 fn ok(r: HRESULT) -> Option<()> {
     (r >= 0).then_some(())

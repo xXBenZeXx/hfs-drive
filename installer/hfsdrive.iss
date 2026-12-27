@@ -77,6 +77,7 @@ Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
 Source: "..\DETAILS.md"; DestDir: "{app}"; DestName: "DETAILS.txt"; Flags: ignoreversion
+Source: "..\app\assets\hfsdrive.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#WinFsp}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWinFsp
 
 [Icons]
@@ -86,6 +87,19 @@ Name: "{autoprograms}\HFS Drive"; Filename: "{app}\hfsdrive-tray.exe"
 Root: HKLM; Subkey: "SOFTWARE\HFS Drive"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\HFS Drive"; Flags: dontcreatekey uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "HFS Drive"; ValueData: """{app}\hfsdrive-tray.exe"" --background"; Flags: uninsdeletevalue
+
+; Name and picture of the messages, which are made in toast.rs. Windows opens their links by itself, so the
+; number in CustomActivator belongs to nothing. Microsoft recommends one all the same, so that every version
+; of Windows keeps the messages in the notification center.
+Root: HKLM; Subkey: "SOFTWARE\Classes\AppUserModelId\HFSDrive.HFSDrive"; ValueType: string; ValueName: "DisplayName"; ValueData: "HFS Drive"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\AppUserModelId\HFSDrive.HFSDrive"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\hfsdrive.png"
+Root: HKLM; Subkey: "SOFTWARE\Classes\AppUserModelId\HFSDrive.HFSDrive"; ValueType: string; ValueName: "CustomActivator"; ValueData: "{{220EE99C-2BCE-42C4-99C4-1B5C887A49E5}"
+; Windows notes here when the last message came.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\HFSDrive.HFSDrive"; Flags: dontcreatekey uninsdeletekey
+; Links from messages about a drive lead back to the program.
+Root: HKLM; Subkey: "SOFTWARE\Classes\hfs-drive"; ValueType: string; ValueData: "URL:HFS Drive"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Classes\hfs-drive"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKLM; Subkey: "SOFTWARE\Classes\hfs-drive\shell\open\command"; ValueType: string; ValueData: """{app}\hfsdrive-tray.exe"" ""%1"""
 
 ; Disk images. If another program already opens them, it stays that way.
 Root: HKLM; Subkey: "SOFTWARE\Classes\HFSDrive.Image"; ValueType: string; ValueData: "{cm:DiskImage}"; Flags: uninsdeletekey

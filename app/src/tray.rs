@@ -7,7 +7,7 @@ use crate::manager::{Manager, number_of};
 use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
 use crate::update::{self, Memory, Version};
-use crate::{choose, password, pipe, report, t, text};
+use crate::{choose, password, pipe, report, t, text, toast};
 use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
@@ -36,6 +36,7 @@ const WM_SAVED: u32 = WM_APP + 5;
 const WM_IMAGES: u32 = WM_APP + 6;
 const WM_FOUND: u32 = WM_APP + 7;
 const WM_VERSION: u32 = WM_APP + 8;
+const WM_CLICKED: u32 = WM_APP + 9;
 /// Chosen with the keyboard. Missing in the Windows library for Rust.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// Time for the user to read a message although no drive is left.
@@ -56,6 +57,14 @@ const LINGER_TIMER: usize = 1;
 const LONG_TIMER: usize = 2;
 const UPDATE_TIMER: usize = 3;
 
+/// Tag of the messages about what is there right now. A new one takes the place of the last one, and they
+/// disappear together with the symbol.
+const NOW: &str = "now";
+/// Tag of the message about a new version of this program.
+const VERSION: &str = "version";
+/// Marks the number of a volume that comes from another copy of this program. A path has no mark.
+const CLICKED: usize = 1;
+
 /// What another program, usually the Explorer or the setup, wants from this one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
@@ -65,10 +74,15 @@ pub enum Call {
     Quit,
     /// Opens a disk image or a backup.
     Open(PathBuf),
+    /// Somebody clicked a message about this volume.
+    Clicked(String),
 }
 
 impl Call {
     pub fn parse(args: &[OsString]) -> Call {
+        if let [link] = args && let Some(call) = link.to_str().and_then(Call::from_link) {
+            return call;
+        }
         match args {
             [a] if a == "--background" => Call::Nothing,
             [a] if a == "--quit" => Call::Quit,
@@ -76,9 +90,19 @@ impl Call {
             _ => Call::Show,
         }
     }
+    /// Links usually come from messages of this program, but any web page can have one with anything in it.
+    fn from_link(link: &str) -> Option<Call> {
+        let start = link.get(..toast::SCHEME.len())?;
+        if !start.eq_ignore_ascii_case(toast::SCHEME) {
+            return None;
+        }
+        let key = &link[start.len()..];
+        let is_key = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        Some(if is_key { Call::Clicked(key.into()) } else { Call::Show })
+    }
     fn number(&self) -> usize {
         match self {
-            Call::Nothing | Call::Open(_) => 0,
+            Call::Nothing | Call::Open(_) | Call::Clicked(_) => 0,
             Call::Show => 1,
             Call::Quit => 2,
         }
@@ -88,6 +112,28 @@ impl Call {
             1 => Call::Show,
             2 => Call::Quit,
             _ => Call::Nothing,
+        }
+    }
+}
+
+/// What a click on a message does.
+#[derive(Debug, Default, PartialEq)]
+enum Click {
+    #[default]
+    Nothing,
+    /// Leads to these volumes.
+    Volumes(Vec<String>),
+    /// Opens the page with the new version.
+    Download,
+}
+
+impl Click {
+    /// The same as a link.
+    fn link(&self) -> Option<String> {
+        match self {
+            Click::Nothing => None,
+            Click::Volumes(keys) => Some(toast::SCHEME.to_owned() + if let [key] = &keys[..] { key } else { "all" }),
+            Click::Download => Some(update::page()),
         }
     }
 }
@@ -106,10 +152,8 @@ struct App {
     last_notice: u64,
     /// Drive letters at the last look.
     letters: u32,
-    /// Volumes that the message on the screen is about.
-    message_about: Vec<String>,
-    /// The message on the screen is about a new version.
-    about_version: bool,
+    /// What a click on the message of the symbol does.
+    click: Click,
     /// Volumes that have just appeared.
     announced: Vec<(Instant, String)>,
     /// Volume the window for the password is about.
@@ -187,6 +231,7 @@ fn update_icon() {
             DestroyIcon(d.hIcon);
         } else if was_visible {
             Shell_NotifyIconW(NIM_DELETE, &d);
+            let _ = toast::remove(NOW);
         }
     }
     app(|a| a.visible = visible);
@@ -199,15 +244,25 @@ fn message_icon() -> HICON {
     *ICON.get_or_init(|| dialog::program_icon(true) as usize) as HICON
 }
 
+/// Shows a message about these volumes, or about something else that is going on.
 fn message(about: &[Entry], title: &str, body: &str, warning: bool) {
+    let click = if about.is_empty() { Click::Nothing } else { Click::Volumes(about.iter().map(|e| e.key.clone()).collect()) };
+    tell(NOW, click, title, body, warning);
+}
+
+fn tell(tag: &str, click: Click, title: &str, body: &str, warning: bool) {
     let window = app(|a| {
-        a.message_about = about.iter().map(|e| e.key.clone()).collect();
-        a.about_version = false;
         a.lingering = true;
         a.window
     });
     unsafe { SetTimer(window, LINGER_TIMER, LINGER, None) };
     update_icon();
+    match toast::show(&toast::Message { tag, title, text: body, warning, link: click.link().as_deref() }) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => crate::log!("Windows did not take a message, so the symbol shows it: {e}"),
+    }
+    app(|a| a.click = click);
     let mut d = icon_data(window);
     d.uFlags = NIF_INFO;
     copy_text(&mut d.szInfoTitle, title);
@@ -311,6 +366,9 @@ fn on_news(new: Option<Snapshot>) {
     };
     tell_explorer(&old.entries, &new.entries);
     update_icon();
+    if is_open_again(&old.entries, &new.entries) {
+        let _ = toast::remove(NOW);
+    }
     look_for_version_soon(&old.entries, &new.entries);
     let last = app(|a| std::mem::replace(&mut a.last_notice, new.notices.last().map_or(0, |n| n.0)));
     if first {
@@ -331,11 +389,17 @@ fn on_news(new: Option<Snapshot>) {
     show_notices(&new.notices, last);
 }
 
-/// Shows all notices with a higher number than `last`.
+/// Messages stay in the list of Windows. "The drive can be unplugged now" must not still be there
+/// when the drive is in use again.
+fn is_open_again(before: &[Entry], after: &[Entry]) -> bool {
+    after.iter().any(|e| e.state != State::Ejected && before.iter().any(|o| o.key == e.key && o.state == State::Ejected))
+}
+
+/// Shows all notices with a higher number than `last`. They wait until the user has seen them.
 fn show_notices(all: &[(u64, Notice, String)], last: u64) {
-    for (_, kind, label) in all.iter().filter(|n| n.0 > last) {
+    for (number, kind, label) in all.iter().filter(|n| n.0 > last) {
         let (title, body) = text::notice(*kind, label);
-        message(&[], &title, &body, true);
+        tell(&format!("notice {}", number % 1_000_000), Click::Nothing, &title, &body, true);
     }
 }
 
@@ -376,13 +440,13 @@ fn tell_about_version() {
         unsafe { SetTimer(window, UPDATE_TIMER, SOON, None) };
         return;
     }
-    message(
-        &[],
+    tell(
+        VERSION,
+        Click::Download,
         &t!("HFS Drive {newest} is available", "HFS Drive {newest} ist verfügbar"),
         &t!("Click here to open the download page.", "Hier klicken, um die Download-Seite zu öffnen."),
         false,
     );
-    app(|a| a.about_version = true);
     memory.told(newest);
 }
 
@@ -1105,9 +1169,45 @@ fn on_call(call: Call) {
         Call::Nothing => {}
         Call::Show => show_all(),
         Call::Open(path) => open_image(path),
-        Call::Quit => unsafe {
-            DestroyWindow(app(|a| a.window));
-        },
+        Call::Clicked(key) => on_click(Click::Volumes(vec![key])),
+        Call::Quit => {
+            // The program is about to be updated or removed. Messages would only be wrong after that.
+            let _ = toast::clear();
+            unsafe { DestroyWindow(app(|a| a.window)) };
+        }
+    }
+}
+
+/// Carries out a call as soon as it is known which drives are there.
+fn on_call_in_time(call: Call) {
+    let ready = app(|a| {
+        let ready = a.started || call == Call::Quit;
+        if !ready {
+            a.waiting = Some(call.clone());
+        }
+        ready
+    });
+    if ready {
+        on_call(call);
+    }
+}
+
+fn on_click(click: Click) {
+    let keys = match click {
+        Click::Nothing => return,
+        Click::Download => return dialog::open(&update::page()),
+        Click::Volumes(keys) => keys,
+    };
+    let single = if let [key] = &keys[..] { entry(key) } else { None };
+    // Several volumes, or the message was older than the drives that are there now.
+    let Some(e) = single else {
+        return on_call(Call::Show);
+    };
+    let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs))) || e.image && e.letter.is_some();
+    if ready {
+        run_action(Action::Open, &e);
+    } else if !dialog::is_open() {
+        show_entry(&e);
     }
 }
 
@@ -1119,18 +1219,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT => {
                 show_menu(w as u16 as i16 as i32, (w >> 16) as u16 as i16 as i32);
             }
-            NIN_BALLOONUSERCLICK if app(|a| std::mem::take(&mut a.about_version)) => dialog::open(&update::page()),
-            NIN_BALLOONUSERCLICK => match &app(|a| std::mem::take(&mut a.message_about))[..] {
-                [] => {}
-                [key] => {
-                    if let Some(e) = entry(key) {
-                        let ready = matches!(e.state, State::Ready(None | Some(ReadOnly::Requested | ReadOnly::Apfs)))
-                            || e.image && e.letter.is_some();
-                        if ready { run_action(Action::Open, &e) } else if !dialog::is_open() { show_entry(&e) }
-                    }
-                }
-                _ => on_call(Call::Show),
-            },
+            NIN_BALLOONUSERCLICK => on_click(app(|a| std::mem::take(&mut a.click))),
             _ => {}
         },
         WM_NEWS => on_news(*unsafe { Box::from_raw(l as *mut Option<Snapshot>) }),
@@ -1142,27 +1231,16 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             tell_about_version();
         }
         WM_FOUND => on_found(*unsafe { Box::from_raw(l as *mut Vec<PathBuf>) }),
+        WM_CLICKED => on_call_in_time(Call::Clicked(*unsafe { Box::from_raw(l as *mut String) })),
         WM_COPYDATA => {
-            // Another copy of this program was started with a file. It waits until this returns.
+            // Another copy of this program was started with a file or a link. It waits until this returns.
             let data = unsafe { &*(l as *const COPYDATASTRUCT) };
             if !data.lpData.is_null() {
                 let chars = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2) };
-                open_image(win::path(chars));
+                if data.dwData == CLICKED { post(h as usize, WM_CLICKED, win::text(chars)) } else { open_image(win::path(chars)) }
             }
         }
-        WM_CALL => {
-            let call = Call::from_number(w);
-            let ready = app(|a| {
-                let ready = a.started || call == Call::Quit;
-                if !ready {
-                    a.waiting = Some(call.clone());
-                }
-                ready
-            });
-            if ready {
-                on_call(call);
-            }
-        }
+        WM_CALL => on_call_in_time(Call::from_number(w)),
         WM_TIMER if w == LONG_TIMER => {
             unsafe { KillTimer(h, w) };
             on_long_wait();
@@ -1186,6 +1264,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         },
         WM_DESTROY => {
             unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(h)) };
+            let _ = toast::remove(NOW);
             unsafe { PostQuitMessage(0) };
         }
         _ if msg != 0 && APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.taskbar_created == msg)) => {
@@ -1207,13 +1286,16 @@ fn forward(call: &Call) {
                 let mut process = 0;
                 GetWindowThreadProcessId(h, &mut process);
                 AllowSetForegroundWindow(process);
-                if let Call::Open(path) = call {
-                    let path = wide(path);
-                    let data = COPYDATASTRUCT { dwData: 0, cbData: path.len() as u32 * 2, lpData: path.as_ptr().cast_mut().cast() };
-                    SendMessageTimeoutW(h, WM_COPYDATA, 0, &raw const data as LPARAM, SMTO_ABORTIFHUNG, 10_000, null_mut());
-                } else {
-                    PostMessageW(h, WM_CALL, call.number(), 0);
-                }
+                let (mark, text) = match call {
+                    Call::Open(path) => (0, wide(path)),
+                    Call::Clicked(key) => (CLICKED, wide(key)),
+                    _ => {
+                        PostMessageW(h, WM_CALL, call.number(), 0);
+                        return;
+                    }
+                };
+                let data = COPYDATASTRUCT { dwData: mark, cbData: text.len() as u32 * 2, lpData: text.as_ptr().cast_mut().cast() };
+                SendMessageTimeoutW(h, WM_COPYDATA, 0, &raw const data as LPARAM, SMTO_ABORTIFHUNG, 10_000, null_mut());
                 return;
             }
         }
@@ -1263,8 +1345,7 @@ pub fn run(call: Call) -> io::Result<()> {
             lingering: false,
             last_notice: 0,
             letters: GetLogicalDrives(),
-            message_about: Vec::new(),
-            about_version: false,
+            click: Click::Nothing,
             announced: Vec::new(),
             asking: None,
             waiting: Some(call),
@@ -1285,4 +1366,59 @@ pub fn run(call: Call) -> io::Result<()> {
     }
     images.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arg: &str) -> Call {
+        Call::parse(&[arg.into()])
+    }
+
+    #[test]
+    fn a_click_leads_back_to_the_volume() {
+        let link = |keys: &[&str]| Click::Volumes(keys.iter().map(|k| k.to_string()).collect()).link().unwrap();
+        assert_eq!(parse(&link(&["1.2"])), Call::Clicked("1.2".into()));
+        assert_eq!(parse(&link(&["1000001.1"])), Call::Clicked("1000001.1".into()));
+        assert_eq!(parse(&link(&["1.2", "1.3"])), Call::Show);
+        assert_eq!(Click::Download.link(), Some(update::page()));
+        assert_eq!(Click::Nothing.link(), None);
+    }
+
+    /// Any web page can have a link like that. It may show what is there, but nothing else.
+    #[test]
+    fn strange_links_do_no_harm() {
+        for rest in ["", "//", "--quit", "1.2 --quit", "1.2\" \"--quit", "1.2/..", "\\\\server\\share\\a.dmg", "%31", "ä", "\u{661}"] {
+            assert_eq!(parse(&format!("hfs-drive:{rest}")), Call::Show, "{rest}");
+            assert_eq!(parse(&format!("HFS-Drive:{rest}")), Call::Show, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_drive_that_is_open_again_cannot_be_unplugged() {
+        let e = |key: &str, state| Entry {
+            key: key.into(), letter: None, label: String::new(), size: 0, image: false, external: true,
+            locked: false, write: false, apfs: false, state, hint: String::new(),
+        };
+        let (a, b) = (e("1.1", State::Ejected), e("1.2", State::Ejected));
+        assert!(is_open_again(&[a.clone(), b.clone()], &[a.clone(), e("1.2", State::Ready(None))]));
+        assert!(is_open_again(std::slice::from_ref(&a), &[e("1.1", State::Encrypted)]));
+        // Still ejected, unplugged, ejected just now, and another drive.
+        assert!(!is_open_again(std::slice::from_ref(&a), std::slice::from_ref(&a)));
+        assert!(!is_open_again(std::slice::from_ref(&a), &[]));
+        assert!(!is_open_again(&[e("1.1", State::Ready(None))], std::slice::from_ref(&a)));
+        assert!(!is_open_again(std::slice::from_ref(&a), &[a.clone(), e("2.1", State::Ready(None))]));
+    }
+
+    #[test]
+    fn everything_else_stays_as_it_was() {
+        assert_eq!(parse("--background"), Call::Nothing);
+        assert_eq!(parse("--quit"), Call::Quit);
+        for path in ["C:\\hfs-drive\\a.dmg", "C:\\a", "\\\\nas\\hfs-drive\\b.sparsebundle"] {
+            assert_eq!(parse(path), Call::Open(path.into()));
+        }
+        assert_eq!(Call::parse(&[]), Call::Show);
+        assert_eq!(Call::parse(&["hfs-drive:1.2".into(), "--quit".into()]), Call::Show);
+    }
 }

@@ -12,6 +12,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Time::*;
 use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
+use windows_sys::core::{GUID, HRESULT};
 
 /// Text with a zero at the end, as Windows expects it.
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -96,6 +97,39 @@ impl Drop for Owned {
 /// Turns the result of a function that returns 0 on failure into a proper result.
 pub fn ok(r: BOOL) -> io::Result<()> {
     if r == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// The same for functions that return a number below 0 on failure.
+pub fn check(r: HRESULT) -> io::Result<()> {
+    if r < 0 { Err(io::Error::from_raw_os_error(r)) } else { Ok(()) }
+}
+
+pub type Pointer = *mut c_void;
+
+/// An object that belongs to Windows. It starts with a pointer to a table of its functions.
+pub struct Object(pub Pointer);
+
+impl Object {
+    /// One of its functions.
+    ///
+    /// # Safety
+    /// The object must have so many functions, and `F` has to be the right type for this one.
+    pub unsafe fn function<F: Copy>(&self, place: usize) -> F {
+        unsafe { std::mem::transmute_copy(&*(*self.0.cast::<*const usize>()).add(place)) }
+    }
+    /// The same object, but with another table of functions.
+    pub fn with(&self, interface: &GUID) -> io::Result<Object> {
+        type Query = unsafe extern "system" fn(Pointer, *const GUID, *mut Pointer) -> HRESULT;
+        let mut other = null_mut();
+        check(unsafe { self.function::<Query>(0)(self.0, interface, &mut other) })?;
+        Ok(Object(other))
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { self.function::<unsafe extern "system" fn(Pointer) -> u32>(2)(self.0) };
+    }
 }
 
 /// Reads a text from the registry.
