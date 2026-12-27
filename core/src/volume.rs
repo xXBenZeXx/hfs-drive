@@ -373,10 +373,10 @@ impl Volume {
             if parent != folder {
                 return Ok(false);
             }
-            // One unreadable entry must not hide the rest of the folder.
-            if !name.is_empty()
-                && let Ok(rec) = Record::parse(data)
-            {
+            if !name.is_empty() {
+                // One unreadable entry must not hide the rest of the folder, but it must not be missing without
+                // a word either. No real file has the number 0.
+                let rec = Record::parse(data).unwrap_or_else(|_| Record::new(false, 0, 0));
                 out.push(Item { parent, name, rec, link: None });
             }
             Ok(true)
@@ -396,7 +396,8 @@ impl Volume {
         let Some(dir) = dir else { return Ok(item) };
         match self.find_text(dir, &name)? {
             Some(target) => Ok(Item { rec: target.rec, link: Some(item.rec), ..item }),
-            None => Ok(item),
+            // Otherwise it would look like an empty file.
+            None => Err(Error::corrupt("a hard link leads nowhere")),
         }
     }
 

@@ -270,6 +270,9 @@ impl State {
     /// Follows a link to a file. Links to folders are not followed, because copying a folder
     /// would never end if one of them leads back to it.
     fn follow(&mut self, entry: &Item) -> Result<(Record, Option<Vec<u8>>)> {
+        if entry.rec.id() == 0 {
+            return Err(Error::corrupt("an entry in a folder is unreadable"));
+        }
         if !entry.rec.is_symlink() {
             return Ok((self.vol.follow_hard_link(entry.clone())?.rec, None));
         }

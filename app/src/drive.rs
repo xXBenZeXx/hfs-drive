@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -68,9 +67,14 @@ impl Status {
         };
         match e {
             Error::Io(e) => match e.raw_os_error().map(|c| c as u32) {
-                Some(ERROR_DEVICE_NOT_CONNECTED | ERROR_NO_SUCH_DEVICE | ERROR_FILE_NOT_FOUND | ERROR_DEV_NOT_EXIST) => {
+                Some(ERROR_DEVICE_NOT_CONNECTED | ERROR_NO_SUCH_DEVICE | ERROR_DEV_NOT_EXIST | ERROR_DEVICE_REMOVED) => {
                     STATUS_NO_SUCH_DEVICE
                 }
+                // The same for the drive or the NAS with an image.
+                Some(
+                    ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_FILE_INVALID | ERROR_BAD_NETPATH | ERROR_BAD_NET_NAME
+                    | ERROR_NETNAME_DELETED | ERROR_UNEXP_NET_ERR | ERROR_NETWORK_UNREACHABLE | ERROR_HOST_UNREACHABLE,
+                ) => STATUS_NO_SUCH_DEVICE,
                 Some(ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE) => STATUS_NO_MEDIA_IN_DEVICE,
                 Some(ERROR_WRITE_PROTECT) => STATUS_MEDIA_WRITE_PROTECTED,
                 Some(ERROR_CRC) => STATUS_CRC_ERROR,
@@ -274,12 +278,6 @@ unsafe extern "system" fn get_security_by_name(
     })
 }
 
-/// Whether two names are the same for Windows, which only disregards upper and lower case.
-fn same_for_windows(a: &[u16], b: &[u16]) -> bool {
-    a.len() == b.len()
-        && unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) } == CSTR_EQUAL
-}
-
 /// Hands a new handle over to WinFsp. `name` is the path the program used.
 unsafe fn finish_open(
     s: &Shared,
@@ -293,7 +291,7 @@ unsafe fn finish_open(
     unsafe {
         (*out).info = file_info(info);
         let path = h.path();
-        let same = same_for_windows(name, path);
+        let same = win::same_name(name, path);
         let room = usize::from((*out).normalized_name_size) / 2;
         // WinFsp only accepts a name that differs in case.
         if same && !(*out).normalized_name.is_null() && path.len() <= room {
@@ -537,8 +535,10 @@ fn listing(s: &Shared, o: &Open) -> Result<Vec<Entry>, Error> {
     let mut list = s.fs.list(&o.handle)?;
     if o.handle.path().len() > 1 {
         let dots = |n: usize| vec![u16::from(b'.'); n];
-        list.push(Entry { name: dots(1), info: s.fs.info(&o.handle) });
-        list.push(Entry { name: dots(2), info: s.fs.parent_info(&o.handle)? });
+        let own = s.fs.info(&o.handle);
+        // If the folder above is damaged, that must not hide what is in this one.
+        let above = s.fs.parent_info(&o.handle).unwrap_or_else(|_| own.clone());
+        list.extend([Entry { name: dots(1), info: own }, Entry { name: dots(2), info: above }]);
     }
     Ok(list)
 }

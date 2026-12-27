@@ -9,6 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Time::*;
 use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
@@ -37,6 +38,12 @@ pub fn utc_of_local(local: u64) -> u64 {
 pub fn text(b: &[u16]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf16_lossy(&b[..end])
+}
+
+/// Whether two names are the same for Windows, which only disregards upper and lower case.
+pub fn same_name(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len()
+        && unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) } == CSTR_EQUAL
 }
 
 /// The characters of a zero-terminated string.
