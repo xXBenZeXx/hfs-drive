@@ -125,6 +125,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - **Virtual Macs with macOS 15 and 26, with 0.9.0:** Apple's own checker found nothing wrong after writing to APFS, with and without encryption. macOS read all files correctly, and Windows and macOS could take turns. This includes drives that a Mac has encrypted later or decrypted again.
 - **Disk images that were made on Macs, with 0.7.0:** They were read correctly.
 - **Old HFS, with 0.10.0:** Only with disk images. 765 files on disks from a Mac, an Apple IIGS and Linux were the same as what another program reads from them.
+- **Damaged drives, with 0.11.0:** Only with thousands of disk images that were broken on purpose. Files either had the right contents or led to an error. On a badly damaged HFS+ drive, files that were deleted earlier can appear again. 21 intact volumes, most of them made by Macs, were never called damaged.
 
 **Not tested yet**
 
@@ -134,7 +135,8 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - Time Machine backups made by a real Mac
 - older Mac drives encrypted with FileVault
 - a real disk from before 1998
-- "Copy everything" from a drive that is really failing, and to a drive with FAT32 or exFAT
+- a drive that is really damaged or failing
+- "Copy everything" to a drive with FAT32 or exFAT
 
 ## Building
 
