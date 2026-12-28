@@ -15,6 +15,7 @@
 //! * [`volume`]: folders, files, free space
 //! * [`rescue`]: takes over if the list of files is damaged
 //! * [`fs`]: paths, open files and Windows names on top of a volume
+//! * [`apple_double`]: the second part that some files on a Mac have, in the form of a file
 //! * [`apfs`]: the same for APFS, with layers of its own
 //! * [`old_hfs`]: the format from before 1998
 //! * [`any`]: one face for all formats
@@ -23,6 +24,7 @@
 
 pub mod any;
 pub mod apfs;
+pub mod apple_double;
 pub mod btree;
 pub mod bytes;
 pub mod cache;

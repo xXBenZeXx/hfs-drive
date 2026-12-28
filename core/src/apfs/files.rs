@@ -12,8 +12,9 @@ use super::container::Container;
 use super::names::{folded, shown};
 use super::shared::{Shared, State};
 use super::volume::{Child, Inode, Snapshot, Stream, Volume, has_troubles, take_troubles};
+use crate::apple_double::AppleDouble;
 use crate::crypt::Key;
-use crate::decmpfs::Compressed;
+use crate::decmpfs::{Compressed, Fork};
 use crate::device::{Claim, SameDisk};
 use crate::error::{Error, Result};
 use crate::fs::{BACKSLASH, Entry, Info, Listing, MAX_LINK_DEPTH, VolumeInfo, split};
@@ -123,6 +124,23 @@ impl File {
     /// A program has said how long the file is going to be, but not all of it was written yet.
     pub fn is_incomplete(&self) -> bool {
         self.body.try_read().map_or(true, |b| !b.deleted && b.valid < b.size)
+    }
+}
+
+/// The resource fork of an open file.
+struct ResourceFork {
+    file: Arc<File>,
+    fork: Box<dyn Fork>,
+}
+
+impl Fork for ResourceFork {
+    fn size(&self) -> u64 {
+        self.fork.size()
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        // As long as this is locked, nobody can delete the file, so nothing else gets its place on the disk.
+        let b = self.file.read();
+        if b.deleted { Err(Error::NotFound) } else { self.fork.read(at, buf) }
     }
 }
 
@@ -823,6 +841,51 @@ impl FileSystem {
                 return Ok(self.backup_info(m.nth));
             }
             Ok(info(&m, &self.inode(&m, id)?, false))
+        })
+    }
+
+    // ---- resource forks ----
+
+    /// Names of the files in a folder that have a resource fork, and the size of the file it becomes. No size means that
+    /// something is wrong with the file. Then only an attempt can tell whether there is one.
+    pub fn resource_forks(&self, h: &Handle) -> Result<Vec<(Vec<u16>, Option<u64>)>> {
+        if !h.info.folder {
+            return Err(Error::NotADirectory);
+        }
+        let has_answer = || self.container.is_on(&**self.dev.below()).unwrap_or(false);
+        let list = |is_first: bool| {
+            let m = self.moment(&h.file);
+            let folder = self.folder(&m, h.file.id)?;
+            let mut out = Vec::new();
+            // Files with neighbouring numbers are close to each other on the disk.
+            let mut files: Vec<&(Child, Vec<u16>)> = folder.items.iter().filter(|(c, _)| !c.folder).collect();
+            files.sort_unstable_by_key(|(c, _)| c.id);
+            for (c, name) in files {
+                let inode = self.inode(&m, c.id).and_then(|i| self.follow(&m, i, h.file.id));
+                match inode.and_then(|(inode, target)| if target.is_some() { Ok(0) } else { m.vol.resource_size(&inode) }) {
+                    Ok(0) => {}
+                    Ok(size) => out.push((name.clone(), AppleDouble::size_with(size))),
+                    // Nobody may think that this is all.
+                    Err(Error::Io(e)) if !has_answer() => return Err(Error::Io(e)),
+                    // Only this file is damaged.
+                    Err(_) => out.push((name.clone(), None)),
+                }
+                if is_first && has_troubles() {
+                    // Every further look at a bad place could take many seconds.
+                    return Err(Error::corrupt("a list of files is damaged"));
+                }
+            }
+            Ok(out)
+        };
+        self.reading_twice(|| list(true), || list(false))
+    }
+
+    /// The resource fork of a file, if it has one.
+    pub fn resource_fork(&self, h: &Handle) -> Result<Option<AppleDouble>> {
+        let inode = h.file.read().inode.clone();
+        self.reading(|| {
+            let Some(fork) = self.moment(&h.file).vol.resource_fork(&inode)? else { return Ok(None) };
+            AppleDouble::new(&inode.finder, Box::new(ResourceFork { file: h.file.clone(), fork })).map(Some)
         })
     }
 

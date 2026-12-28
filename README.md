@@ -53,6 +53,7 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 ## Good to know
 
 - Deleted files do not go to the recycle bin.
+- Old fonts and programs often look empty in Windows, because their contents are in a second part of the file. "Copy everything" saves that part as well. More in the [details](DETAILS.md#files).
 - If a drive has errors or was not ejected properly, it may open for reading only.
 - If the list of files on a drive is damaged, HFS Drive shows everything that is left and tells you that something may be missing. Choose "Copy everything" before you repair the drive on a Mac. More in the [details](DETAILS.md#damaged-drives).
 - While an encrypted drive is open, everyone who uses the PC can see its files. The password is never stored.

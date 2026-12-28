@@ -4,10 +4,11 @@
 //! Locks are always taken in the order volume, then file. Reading file contents only needs
 //! the lock of that file, so copying does not block browsing.
 
+use crate::apple_double::AppleDouble;
 use crate::btree::ForkMap;
 use crate::bytes::{be16, be32, be64};
 use crate::cache::PAGE;
-use crate::decmpfs::{self, Compressed};
+use crate::decmpfs::{self, Compressed, Fork};
 use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::*;
@@ -123,6 +124,59 @@ impl File {
     }
 }
 
+/// All that is needed to read contents of files from the disk.
+#[derive(Clone)]
+struct Contents {
+    dev: Arc<SameDisk>,
+    bs: u32,
+    /// Volumes inside an old wrapper do not start at the beginning of the partition.
+    base: u64,
+    /// Newer ones from the journal of a volume that may not be written to.
+    overlay: Arc<[(u64, Box<[u8]>)]>,
+}
+
+impl Contents {
+    fn read(&self, map: &ForkMap, off: u64, buf: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        for (pos, len) in map.locate(self.bs, off, buf.len() as u64)? {
+            let piece = &mut buf[done..done + len as usize];
+            self.dev.read_at(self.base + pos, piece)?;
+            self.apply_overlay(self.base + pos, piece);
+            done += len as usize;
+        }
+        Ok(())
+    }
+
+    /// Corrects contents read from disk where the journal knows better.
+    fn apply_overlay(&self, off: u64, buf: &mut [u8]) {
+        let end = off + buf.len() as u64;
+        let first = self.overlay.partition_point(|(at, page)| at + page.len() as u64 <= off);
+        for (at, page) in self.overlay[first..].iter().take_while(|(at, _)| *at < end) {
+            let (from, to) = (off.max(*at), end.min(at + page.len() as u64));
+            buf[(from - off) as usize..(to - off) as usize]
+                .copy_from_slice(&page[(from - at) as usize..(to - at) as usize]);
+        }
+    }
+}
+
+/// The resource fork of an open file.
+struct ResourceFork {
+    file: Arc<File>,
+    map: ForkMap,
+    contents: Contents,
+}
+
+impl Fork for ResourceFork {
+    fn size(&self) -> u64 {
+        self.map.size
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        // As long as this is locked, nobody can delete the file, so nothing else gets its place on the disk.
+        let b = self.file.read();
+        if b.deleted { Err(Error::NotFound) } else { self.contents.read(&self.map, at, buf) }
+    }
+}
+
 /// An open file or folder.
 pub struct Handle {
     file: Arc<File>,
@@ -149,14 +203,12 @@ struct State {
 pub struct FileSystem {
     dev: Arc<SameDisk>,
     bs: u32,
-    /// Volumes inside an old wrapper do not start at the beginning of the partition.
     base: u64,
+    contents: Contents,
     /// The header on the disk when the volume was opened.
     first_header: Option<[u8; VOLUME_HEADER_SIZE]>,
     state: Mutex<State>,
     awake: Condvar,
-    /// Newer contents from the journal of a volume that may not be written to.
-    overlay: Vec<(u64, Box<[u8]>)>,
     /// If that is no longer possible, something may be lost.
     was_writable: bool,
     /// File contents were written since the last commit.
@@ -462,12 +514,13 @@ fn basic_info(rec: &Record, dot: bool) -> Info {
 
 impl FileSystem {
     pub fn new(vol: Volume) -> Self {
+        let (dev, bs, base) = (vol.dev.clone(), vol.block_size(), vol.base);
         FileSystem {
             first_header: header_on_disk(&*vol.dev, vol.base).ok(),
-            dev: vol.dev.clone(),
-            bs: vol.block_size(),
-            base: vol.base,
-            overlay: vol.cache.overlay_pages(),
+            contents: Contents { dev: dev.clone(), bs, base, overlay: vol.cache.overlay_pages().into() },
+            dev,
+            bs,
+            base,
             was_writable: vol.read_only().is_none(),
             state: Mutex::new(State {
                 vol,
@@ -738,6 +791,45 @@ impl FileSystem {
         .1
     }
 
+    // ---- resource forks ----
+
+    /// Names of the files in a folder that have a resource fork, and the size of the file it becomes. No size means that
+    /// something is wrong with the file. Then only an attempt can tell whether there is one.
+    pub fn resource_forks(&self, h: &Handle) -> Result<Vec<(Vec<u16>, Option<u64>)>> {
+        if !h.file.folder {
+            return Err(Error::NotADirectory);
+        }
+        self.reading(|s| {
+            let mut out = Vec::new();
+            for (item, name) in s.entries(h.file.id)?.0 {
+                match s.follow(&item).map(|(rec, _)| rec.resource_size()) {
+                    Ok(0) => {}
+                    Ok(size) => out.push((name, AppleDouble::size_with(size))),
+                    // Nobody may think that this is all.
+                    Err(Error::Io(e)) if !s.vol.has_answer() => return Err(Error::Io(e)),
+                    // Only this file is damaged, or the place of a link.
+                    Err(_) => out.push((name, None)),
+                }
+            }
+            Ok(out)
+        })
+        .1
+    }
+
+    /// The resource fork of a file, if it has one.
+    pub fn resource_fork(&self, h: &Handle) -> Result<Option<AppleDouble>> {
+        self.reading(|s| {
+            let rec = h.file.read().rec.clone();
+            if rec.resource_size() == 0 {
+                return Ok(None);
+            }
+            let map = s.vol.known_map(rec.id(), ForkKind::Resource, &rec.fork(ForkKind::Resource))?;
+            let fork = ResourceFork { file: h.file.clone(), map, contents: self.contents.clone() };
+            AppleDouble::new(&rec.finder_info(), Box::new(fork)).map(Some)
+        })
+        .1
+    }
+
     // ---- contents ----
 
     /// Reads up to the end of the file and returns the number of bytes.
@@ -756,28 +848,11 @@ impl FileSystem {
             Source::Text(t) => buf.copy_from_slice(&t[off as usize..off as usize + n]),
             Source::Plain => {
                 let known = b.valid.saturating_sub(off).min(n as u64) as usize;
-                let mut done = 0;
-                for (pos, len) in b.map.locate(self.bs, off, known as u64)? {
-                    let piece = &mut buf[done..done + len as usize];
-                    self.dev.read_at(self.base + pos, piece)?;
-                    self.apply_overlay(self.base + pos, piece);
-                    done += len as usize;
-                }
+                self.contents.read(&b.map, off, &mut buf[..known])?;
                 buf[known..].fill(0);
             }
         }
         Ok(n)
-    }
-
-    /// Corrects contents read from disk where the journal knows better.
-    fn apply_overlay(&self, off: u64, buf: &mut [u8]) {
-        let end = off + buf.len() as u64;
-        let first = self.overlay.partition_point(|(at, page)| at + page.len() as u64 <= off);
-        for (at, page) in self.overlay[first..].iter().take_while(|(at, _)| *at < end) {
-            let (from, to) = (off.max(*at), end.min(at + page.len() as u64));
-            buf[(from - off) as usize..(to - off) as usize]
-                .copy_from_slice(&page[(from - at) as usize..(to - at) as usize]);
-        }
     }
 
     /// Writes contents to blocks the file already has. `vol` is needed for small blocks.

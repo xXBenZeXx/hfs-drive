@@ -612,6 +612,11 @@ impl Volume {
         Ok(list.into_iter().find(|i| i.rec.id() == ID_ROOT).map(|i| i.name).unwrap_or_default())
     }
 
+    /// Whether the disk is there. If it is not, an error says nothing about the place that somebody wanted to read.
+    pub(crate) fn has_answer(&self) -> bool {
+        disk_answers(&*self.dev, self.base + VOLUME_HEADER_OFFSET)
+    }
+
     // ---- when the list of files is damaged ----
 
     fn noted<T>(&mut self, r: Result<T>) -> Result<T> {

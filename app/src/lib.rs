@@ -7,6 +7,7 @@ pub mod copy;
 pub mod dialog;
 pub mod disk;
 pub mod drive;
+pub mod forks;
 pub mod log;
 pub mod manager;
 pub mod mountmgr;

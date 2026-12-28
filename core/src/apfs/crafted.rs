@@ -449,6 +449,28 @@ fn links_and_large_attributes() {
     c.judge(0);
 }
 
+/// Somebody deletes a file while its resource fork is being read. Other files can get its place on the disk then.
+#[test]
+fn the_resource_fork_of_a_deleted_file() {
+    let c = Crafted::new();
+    c.fs.put("\\Programm", b"Daten");
+    let (id, data) = (c.id("\\Programm"), Rng(3).bytes(100_000));
+    c.attribute(id, RESOURCE_FORK, &data, true, 0);
+    c.change(|v, w| {
+        let mut d = v.describe(id)?;
+        d.set_flags(NO_RESOURCE_FORK, HAS_RESOURCE_FORK);
+        v.save_description(w, &d)
+    });
+    let c = c.again();
+    let h = c.fs.at("\\Programm");
+    let (fork, mut part) = (c.fs.resource_fork(&h).unwrap().unwrap(), [0; 5000]);
+    assert!(fork.read(0, &mut part).unwrap() == 5000 && part[82..] == data[..4918]);
+    c.fs.rm("\\Programm");
+    c.fs.put("\\neu", &[9; 200_000]);
+    assert!(matches!(fork.read(0, &mut part), Err(Error::NotFound)));
+    c.fs.close(h).unwrap();
+}
+
 #[test]
 fn what_needs_more_care_is_left_alone() {
     let c = Crafted::new();
@@ -1681,8 +1703,16 @@ fn use_everything(disk: &Arc<Disk>, rng: &mut Rng) -> Result<()> {
     };
     let mut fs = open()?;
     let names: Vec<String> = fs.open(&w("\\")).and_then(|(h, _)| fs.list(&h))?.entries.iter().map(|e| s(&e.name)).collect();
+    if let Ok((h, _)) = fs.open(&w("\\")) {
+        let _ = fs.resource_forks(&h);
+        let _ = fs.close(h);
+    }
     for name in names {
         let path = w(&format!("\\{name}"));
+        if let Ok((h, _)) = fs.open(&path) {
+            let _ = fs.resource_fork(&h).map(|f| f.map(|f| f.read(0, &mut [0; 9000])));
+            let _ = fs.close(h);
+        }
         let is_renamed = rng.below(3) == 0;
         for step in 0..5 {
             let done = match step {

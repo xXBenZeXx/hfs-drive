@@ -523,6 +523,18 @@ fn is_plausible(b: &[u8], can_be_cut: bool, block_size: u32) -> bool {
     forks.iter().all(is_fork) && (has_something || !can_be_cut)
 }
 
+/// Notes that nobody knows whether a file has a resource fork, because the place that says so was overwritten. The impossible
+/// size leads to an error for everyone who asks. This record only exists in memory.
+fn doubt_resource_fork(record: &mut [u8]) {
+    let data = 2 + usize::from(be16(record, 0));
+    let Ok(mut rec) = Record::parse(&record[data..]) else { return };
+    // A link leads to another file, and compressed files are checked when somebody reads them.
+    if !rec.is_folder() && !rec.is_symlink() && !rec.is_compressed() && rec.resource_size() == 0 {
+        rec.set_fork(ForkKind::Resource, &ForkData { size: u64::MAX, ..ForkData::default() });
+        record[data..][..rec.raw().len()].copy_from_slice(rec.raw());
+    }
+}
+
 /// Whether the end of a name in this record was overwritten with zeros. If only something else in it is wrong, the item at
 /// least still has its name.
 fn is_cut((key, data): (&[u8], &[u8])) -> bool {
@@ -603,7 +615,18 @@ fn good_records(node: &Node, parts: &[bool], block_size: u32) -> (Vec<Vec<u8>>, 
     for (start, end) in found {
         if start >= end_of_last && is_good(&(start..end)) {
             end_of_last = end;
-            out.push(b[start..end].to_vec());
+            let mut record = b[start..end].to_vec();
+            // The size of the resource fork is so far in front of the end of a file. If it is in a part in which nothing
+            // begins and this record has only zeros, there may have been one.
+            let size = end.saturating_sub(FORK_SIZE).max(start)..end.saturating_sub(FORK_SIZE - 8).max(start);
+            let is_lost = |p: usize| {
+                let part = p * Node::PART..(p + 1) * Node::PART;
+                !good.contains(&p) && b[start.max(part.start)..end.min(part.end)].iter().all(|&b| b == 0)
+            };
+            if !is_known && parts_of(&size).any(is_lost) {
+                doubt_resource_fork(&mut record);
+            }
+            out.push(record);
         }
     }
     let is_whole = has_head && out.len() == count;

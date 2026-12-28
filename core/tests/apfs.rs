@@ -790,6 +790,8 @@ fn damaged_containers_do_no_harm() {
     }
     v.compressed("/klein", 3, b"klein");
     v.compressed("/groß", 4, &[3; 100_000]);
+    v.file("/Schrift", b"").attributes.push(("com.apple.ResourceFork", vec![4; 9000], true));
+    v.file("/Symbol", b"x").attributes.push(("com.apple.ResourceFork", vec![5; 90], false));
     v.link("/Verweis", "a/1");
     v.link("/Ordner", "a");
     let mut sealed = Volume::new("Versiegelt");
@@ -837,7 +839,9 @@ fn damaged_containers_do_no_harm() {
                     let Ok((h, _)) = fs.open(&path) else { continue };
                     let _ = fs.read(&h, 0, &mut [0; 6000]);
                     let _ = fs.read(&h, u64::MAX - 3, &mut [0; 10]);
+                    let _ = fs.resource_fork(&h).map(|f| f.map(|f| (f.read(0, &mut [0; 10_000]), f.read(u64::MAX - 3, &mut [0; 10]))));
                 }
+                let _ = fs.resource_forks(&h);
             }
         }
     }

@@ -6,6 +6,7 @@ mod support;
 
 use hfsdrive::copy::{End, Job, Outcome, Problem, Progress, Reason, SEGMENT, Status, describe, identity, run};
 use hfsdrive::drive::Drive;
+use hfsdrive::forks::{self, Forks};
 use hfsdrive::save::backups;
 use hfsdrive::win::wide;
 use hfsplus::any::FileSystem;
@@ -21,9 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use support::forks::{WithFork, apart, with_forks};
 use support::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 /// A folder that disappears after the test.
 struct Place(PathBuf);
@@ -174,6 +177,13 @@ struct Weak {
     deadly: Mutex<Range<u64>>,
 }
 
+impl Weak {
+    fn new(data: Vec<u8>) -> Arc<Weak> {
+        let (bad, wrong, deadly) = (Mutex::default(), Mutex::default(), Mutex::new(0..0));
+        Arc::new(Weak { dev: MemDevice::new(data), bad, gone: AtomicBool::new(false), read: AtomicU64::new(0), wrong, deadly })
+    }
+}
+
 impl BlockDevice for Weak {
     fn size(&self) -> u64 {
         self.dev.size()
@@ -221,10 +231,15 @@ struct Mac {
 
 impl Mac {
     fn new(data: Vec<u8>, write: bool) -> Mac {
-        let (bad, wrong, deadly) = (Mutex::default(), Mutex::default(), Mutex::new(0..0));
-        let dev = MemDevice::new(data);
-        let dev = Arc::new(Weak { dev, bad, gone: AtomicBool::new(false), read: AtomicU64::new(0), wrong, deadly });
+        let dev = Weak::new(data);
         Mac::of(FileSystem::open_volume(dev.clone(), write).unwrap(), Some(dev))
+    }
+    /// The same with APFS, which nobody may change.
+    fn with_apfs(blocks: usize, volume: support::apfs::Volume) -> Mac {
+        let dev = Weak::new(support::apfs::Container::with(blocks, vec![volume]).disk);
+        let part = &hfsplus::partition::scan(&*dev).unwrap()[0];
+        let container = hfsplus::any::Container::open(dev.clone(), part).unwrap();
+        Mac::of(container.open_volume(0, None, false).unwrap(), Some(dev))
     }
     fn of(fs: FileSystem, dev: Option<Arc<Weak>>) -> Mac {
         let mut drive = Drive::new(fs, 512).expect("WinFsp has to be installed");
@@ -756,16 +771,31 @@ fn a_hard_life(place: &Place, number: u64) {
     let to = place.folder(&number.to_string());
     let mut originals: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut files: Vec<(String, Vec<u8>)> = (0..4).map(|i| (format!("\\Ordner {i}\\"), vec![])).collect();
+    let mut resources: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..18 {
         let size = [0, 1, 4096, 5000, 70_000, 300_000, 1 << 20, 2_500_000, 5 << 20][rng.below(9)];
         let name = format!("Ordner {}\\{i:02}.bin", rng.below(4));
         originals.insert(name.clone(), rng.bytes(size));
         files.push((format!("\\{name}"), originals[&name].clone()));
+        if rng.below(2) == 0 {
+            let size = [1, 4014, 30_000, 70_000, 1_500_000][rng.below(5)];
+            resources.push((format!("\\{name}"), rng.bytes(size)));
+        }
     }
     let list: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (p.as_str(), &d[..])).collect();
-    let mac = Mac::with(&list);
+    let forks: Vec<WithFork> = resources.iter().map(|(p, d)| (p.as_str(), b"APPLttxt", &d[..])).collect();
+    let mac = Mac::new(with_forks(volume_with(image("journaled"), &list), 1000, &forks), false);
+    for (path, fork) in &resources {
+        originals.insert(file_for_fork(&path[1..]), double(b"APPLttxt", fork));
+    }
+    // Two of the lists go by the names of files, and the user reads something else about resource forks.
+    let shown = |name: &str| match name.split_once("\\._") {
+        Some((folder, name)) => format!("{folder}\\{name} (resource fork)"),
+        None => name.to_owned(),
+    };
     // Most of the trouble is in a few files, so that the attempts have to do with the same ones.
-    let places: Vec<Range<u64>> = originals.values().filter(|d| d.len() > 60_000).map(|d| mac.place_of(d)).collect();
+    let on_disk = files.iter().chain(&resources).map(|(_, d)| d);
+    let places: Vec<Range<u64>> = on_disk.filter(|d| d.len() > 60_000).map(|d| mac.place_of(d)).collect();
     let usual = || Job { patience: Duration::from_millis(400), segment: 1 << 20, ..job(&mac.root, &to) };
     let mut job = usual();
     let mut history = Vec::new();
@@ -839,11 +869,15 @@ fn a_hard_life(place: &Place, number: u64) {
             }
         }
         let is_done = matches!(o.end, End::Done);
-        if o.report.is_some() {
-            // Everything else is mentioned, exactly once.
+        if let Some(report) = &o.report {
+            // Everything else is mentioned, exactly once. If it has ended before the resource forks had their turn, one sentence is
+            // enough for them.
+            let is_open = fs::read_to_string(report).unwrap().contains("come after all the files");
+            assert!(!is_done || !is_open, "{number}: {history:#?}");
             for name in originals.keys() {
-                let known: Vec<&Problem> = o.problems.iter().filter(|p| p.path == *name).collect();
-                assert_eq!(known.len(), usize::from(!there.contains_key(name)), "{number}, {name}: {known:?} {history:#?}");
+                let known: Vec<&Problem> = o.problems.iter().filter(|p| p.path == shown(name)).collect();
+                let is_covered = is_open && name.contains("\\._") && known.is_empty();
+                assert!(known.len() == usize::from(!there.contains_key(name)) || is_covered, "{number}, {name}: {known:?} {history:#?}");
                 if let [Problem { reason: Reason::Incomplete { missing, saved_as, .. }, .. }] = known[..] {
                     let (path, really) = &incomplete[name];
                     assert!(path.ends_with(saved_as) && missing == really, "{number}, {name}: {missing} {really} {history:#?}");
@@ -920,9 +954,18 @@ fn a_drive_that_comes_back() {
 /// The same in the middle of a file. Windows never lets anybody read on in a file that was open.
 #[test]
 fn a_drive_that_comes_back_within_a_file() {
-    let place = Place::new("within");
+    comes_back_within(false);
+}
+
+#[test]
+fn a_drive_that_comes_back_within_a_resource_fork() {
+    comes_back_within(true);
+}
+
+fn comes_back_within(is_fork: bool) {
+    let place = Place::new(if is_fork { "within fork" } else { "within" });
     let data = contents(45_000_000, 10);
-    let mut mac = Mac::with(&[("\\film.mov", &data)]);
+    let mut mac = if is_fork { mac_with_forks("journaled", &[("\\film.mov", b"", &data)]) } else { Mac::with(&[("\\film.mov", &data)]) };
     let (letter, dev, mut drive) = (mac.root.to_str().unwrap().chars().next().unwrap(), mac.dev.clone().unwrap(), mac.drive.take());
     let (progress, job) = (Progress::default(), job(&mac.root, &place.folder("to")));
     let o = std::thread::scope(|s| {
@@ -932,7 +975,7 @@ fn a_drive_that_comes_back_within_a_file() {
         }
         let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         drop(drive.take());
-        assert!(progress.now().files == 0);
+        assert!(progress.now().bytes == 0);
         let mut new = Drive::new(FileSystem::open_volume(dev.clone(), false).unwrap(), 512).unwrap();
         new.assign(letter, false).unwrap();
         drive = Some(new);
@@ -940,7 +983,8 @@ fn a_drive_that_comes_back_within_a_file() {
     });
     assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
     assert!(!progress.now().again, "nothing was hard to read");
-    assert!(fs::read(o.folder.join("film.mov")).unwrap() == data);
+    let (name, wanted) = if is_fork { ("._film.mov", double(b"APPLttxt", &data)) } else { ("film.mov", data) };
+    assert!(fs::read(o.folder.join(name)).unwrap() == wanted);
 }
 
 /// The user pulls the drive out and plugs in another one, which gets the same letter. It has the same files, but
@@ -1242,7 +1286,10 @@ fn a_drive_with_special_things() {
     let unknown = o.problems.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
     let mut shown = tree_without(&mac.root, &unknown);
     shown.retain(|name, _| !unknown.contains(name));
-    assert!(tree(&o.folder) == shown && shown.len() > 20, "{o:?}");
+    // The drive itself does not show that this file has a second part.
+    let mut copies = tree(&o.folder);
+    assert_eq!(apart(&copies.remove("._Klassik").unwrap().unwrap()).1.len(), 20_000);
+    assert!(copies == shown && shown.len() > 20, "{o:?}");
     assert!(o.problems.iter().all(|p| p.reason == Reason::Unreadable(ERROR_NOT_SUPPORTED)), "{o:?}");
 }
 
@@ -1587,4 +1634,750 @@ fn a_file_with_lost_pieces() {
     lost.into_iter().for_each(|g| film[g].fill(0));
     assert!(fs::read(o.folder.join(saved_as)).unwrap() == film);
     assert_eq!(fs::read(o.folder.join("349")).unwrap(), b"x");
+}
+
+// ---- resource forks ----
+
+/// The path of the file for the resource fork of another one.
+fn file_for_fork(path: &str) -> String {
+    match path.rsplit_once('\\') {
+        Some((folder, name)) => format!("{folder}\\._{name}"),
+        None => format!("._{path}"),
+    }
+}
+
+/// A file as macOS makes it for a resource fork, put together without the help of the program.
+fn double(kind: &[u8; 8], fork: &[u8]) -> Vec<u8> {
+    let number = |n: usize| (n as u32).to_be_bytes();
+    let parts = [9, 50, 32, 2, 82, fork.len()].map(number).concat();
+    [&[0, 5, 0x16, 7, 0, 2, 0, 0][..], b"Mac OS X        \0\x02", &parts, kind, &[0; 24], fork].concat()
+}
+
+/// A drive with these files: path, contents, and the resource fork if it is not empty.
+fn mac_with_forks(kind: &str, files: &[(&str, &[u8], &[u8])]) -> Mac {
+    let plain: Vec<(&str, &[u8])> = files.iter().map(|f| (f.0, f.1)).collect();
+    let forks: Vec<WithFork> = files.iter().filter(|f| !f.2.is_empty()).map(|f| (f.0, b"APPLttxt", f.2)).collect();
+    Mac::new(with_forks(volume_with(image(kind), &plain), 1000, &forks), false)
+}
+
+fn is_hidden(path: &Path) -> bool {
+    fs::metadata(path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+/// The folder for the copies until everything is in it.
+fn unfinished_in(to: &Path, mac: &Mac) -> PathBuf {
+    let id = identity(&mac.root);
+    to.join(format!("Mac (unfinished {:04X}-{:04X})", id >> 16, id & 0xFFFF))
+}
+
+/// Makes a finished copy look like one that was stopped right before its end.
+fn unfinished(o: &Outcome, mac: &Mac) -> PathBuf {
+    let folder = unfinished_in(o.folder.parent().unwrap(), mac);
+    fs::rename(&o.folder, &folder).unwrap();
+    folder
+}
+
+/// Makes the first attempt to use a name like those of macOS for resource forks fail, as on many NAS. This folder is in its way.
+fn block_usual_names(to: &Path, mac: &Mac) -> String {
+    let folder = unfinished_in(to, mac);
+    let name = format!("._{}.tmp", folder.file_name().unwrap().to_str().unwrap());
+    fs::create_dir_all(folder.join(&name)).unwrap();
+    name
+}
+
+/// Copies a drive that disappears at a certain place, until it comes to its end. After each attempt, the user plugs it in
+/// again. Returns what each attempt had, and where the drive has disappeared.
+fn again_and_again(mac: &Mac, to: &Path, dangerous: &[&str]) -> (Vec<Outcome>, Vec<String>) {
+    let dangerous = dangerous.iter().map(|d| d.to_string()).collect();
+    let mut job = Job { patience: Duration::from_millis(300), dangerous, ..job(&mac.root, to) };
+    let mut ends = Vec::new();
+    loop {
+        let progress = Progress::default();
+        ends.push(run(&job, &progress));
+        match &ends[ends.len() - 1].end {
+            End::Done => return (ends, job.dangerous),
+            End::SourceGone if ends.len() < 6 => {}
+            _ => panic!("{ends:?}"),
+        }
+        job.dangerous.push(progress.now().current);
+        mac.dev().gone.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Everything that the copy of such a drive has to have.
+fn with_doubles(mac: &Mac, files: &[(&str, &[u8], &[u8])]) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut all = tree(&mac.root);
+    all.extend(files.iter().filter(|f| !f.2.is_empty()).map(|f| (file_for_fork(&f.0[1..]), Some(double(b"APPLttxt", f.2)))));
+    all
+}
+
+#[test]
+fn resource_forks_become_files() {
+    let place = Place::new("forks");
+    let to = place.folder("to");
+    let (font, program, code) = (contents(70_000, 1), contents(30_000, 2), contents(3_300_000, 3));
+    let files: [(&str, &[u8], &[u8]); 6] = [
+        ("\\Schriften\\", b"", b""),
+        ("\\Schriften\\Überschrift", b"", &font),
+        ("\\Programm.app", &program, &code),
+        ("\\Notiz.txt", b"nur Text", b""),
+        ("\\leer", b"", b""),
+        ("\\ein Byte", b"1", b"2"),
+    ];
+    let mac = mac_with_forks("journaled", &files);
+    let (progress, job) = (Progress::default(), job(&mac.root, &to));
+    let o = run(&job, &progress);
+    assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+    let all = with_doubles(&mac, &files);
+    assert!(all.len() == 9 && tree(&o.folder) == all, "{:?}", names(&o.folder));
+    assert_eq!(all.keys().filter(|n| n.contains("._")).collect::<Vec<_>>(), ["._Programm.app", "._ein Byte", "Schriften\\._Überschrift"]);
+    // Resource forks are not files of their own, but they need time and space like others.
+    let bytes = all.values().flatten().map(|d| d.len() as u64).sum::<u64>();
+    assert_eq!((o.files, o.forks, o.bytes), (5, Some(3), bytes));
+    let s = progress.now();
+    assert_eq!((s.files, s.forks, s.bytes, s.done), (s.all_files, s.all_forks, s.all_bytes, s.all));
+    // Nobody wants to see them all the time, and their dates are those of the files.
+    for (name, double) in [("Programm.app", "._Programm.app"), ("Schriften\\Überschrift", "Schriften\\._Überschrift")] {
+        let (a, b) = (o.folder.join(name), o.folder.join(double));
+        assert!(!is_hidden(&a) && is_hidden(&b), "{name}");
+        let dates = |p: &Path| { let m = fs::metadata(p).unwrap(); (m.modified().unwrap(), m.created().unwrap()) };
+        assert_eq!(dates(&a), dates(&b));
+        // They came last, but the folder does not look newer because of that.
+        assert!(!name.contains('\\') || dates(a.parent().unwrap()) == dates(mac.root.join(name).parent().unwrap()));
+    }
+    let report = fs::read_to_string(o.report.unwrap()).unwrap();
+    assert!(report.contains("Resource forks: 3.") && report.contains("5 files") && report.contains("Everything on the drive"), "{report}");
+    // The next copy has the same.
+    assert!(tree(&copy(&mac.root, &to).folder) == all);
+    // Without one of the files, its resource fork is not there either.
+    let o = run(&Job { without: Some("Programm.app".into()), ..self::job(&mac.root, &place.folder("less")) }, &Progress::default());
+    assert_eq!(names(&o.folder), ["._ein Byte", "Notiz.txt", "Schriften", "ein Byte", "leer"]);
+
+    // They need space, too.
+    let (large, small) = (mac_with_forks("journaled", &[("\\a", b"", &contents(9_000_000, 4))]), Mac::new(image("tiny"), true));
+    let o = copy(&large.root, &small.root);
+    assert!(matches!(o.end, End::NoRoom { needed: 9_000_000.., free: ..9_000_000 }), "{o:?}");
+
+    // If there are none, nobody has to read about them.
+    let without = Mac::with(&[("\\a.txt", b"a")]);
+    let o = copy(&without.root, &place.folder("without"));
+    assert!(o.forks == Some(0) && !fs::read_to_string(o.report.unwrap()).unwrap().to_lowercase().contains("resource"));
+    // Other drives do not know what that is.
+    let folder = place.folder("from");
+    fs::write(folder.join("a.txt"), "a").unwrap();
+    let o = copy(&folder, &place.folder("windows"));
+    assert!(o.forks.is_none() && fs::read_to_string(o.report.unwrap()).unwrap().contains("the resource fork, is not part of the copy"));
+}
+
+/// The same for the other two formats.
+#[test]
+fn resource_forks_on_apfs_and_old_hfs() {
+    let place = Place::new("forks elsewhere");
+    let (font, code) = (contents(2000, 1), contents(1_200_000, 2));
+    let mut v = support::apfs::Volume::new("Mac");
+    for (path, data, fork, is_large) in [("/Schrift", &b""[..], &font, false), ("/Programm", b"Daten", &code, true)] {
+        let f = v.file(path, data);
+        f.kind = *b"APPLttxt";
+        f.attributes.push(("com.apple.ResourceFork", fork.clone(), is_large));
+    }
+    // What a compressed file has there are its contents.
+    v.compressed("/gepackt", 4, &[7; 200_000]);
+    let mac = Mac::with_apfs(700, v);
+    let (progress, job) = (Progress::default(), job(&mac.root, &place.folder("apfs")));
+    let o = run(&job, &progress);
+    assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+    let s = progress.now();
+    assert_eq!((s.files, s.forks, s.bytes, s.done), (s.all_files, s.all_forks, s.all_bytes, s.all));
+    let mut wanted = tree(&mac.root);
+    wanted.extend([("._Schrift", &font), ("._Programm", &code)].map(|(n, f)| (n.to_owned(), Some(double(b"APPLttxt", f)))));
+    assert!(wanted.len() == 5 && tree(&o.folder) == wanted, "{:?}", names(&o.folder));
+
+    let mac = Mac::new(image("forks"), false);
+    let o = copy(&mac.root, &place.folder("hfs"));
+    assert!(matches!(o.end, End::Done) && o.problems.is_empty() && o.forks == Some(4), "{o:?}");
+    let all = tree(&o.folder);
+    let fork = |name: &str| { let d = all[name].as_ref().unwrap(); let (finder, fork) = apart(d); (s8(finder), fork.len()) };
+    fn s8(finder: &[u8]) -> String { String::from_utf8(finder[..8].to_vec()).unwrap() }
+    assert_eq!(fork("Fonts\\._Font"), ("FFILDMOV".into(), 5000));
+    assert_eq!(fork("Fonts\\._Program"), ("APPLttxt".into(), 40_000));
+    assert_eq!(fork("._In many pieces"), ("APPLMANY".into(), 60_000));
+    assert_eq!(all.len(), tree(&mac.root).len() + 4);
+}
+
+/// Resource forks come after all the files. Whoever goes on with a copy gets those that are missing, also if an older version of
+/// HFS Drive has begun it.
+#[test]
+fn resource_forks_after_a_stop() {
+    let place = Place::new("forks stop");
+    let data: Vec<(Vec<u8>, Vec<u8>)> = (0..40).map(|i| (contents(200_000, i), contents(100_000, 100 + i))).collect();
+    let paths: Vec<String> = (0..40).map(|i| format!("\\{i:02}.bin")).collect();
+    let files: Vec<(&str, &[u8], &[u8])> = paths.iter().zip(&data).map(|(p, (d, f))| (p.as_str(), &d[..], &f[..])).collect();
+    let mac = mac_with_forks("journaled", &files);
+    let all = with_doubles(&mac, &files);
+    for in_files in [true, false] {
+        let to = place.folder(if in_files { "files" } else { "forks" });
+        let is_time = |p: &Progress| if in_files { p.now().files >= 15 } else { p.now().forks >= 15 };
+        let o = interrupted(&mac.root, &to, is_time, Progress::stop);
+        assert!(matches!(o.end, End::Stopped), "{o:?}");
+        assert!(if in_files { o.files < 40 && o.forks == Some(0) } else { o.files == 40 && o.forks < Some(40) }, "{o:?}");
+        let there = names(&o.folder);
+        assert!(there.iter().all(|n| fs::read(o.folder.join(n)).unwrap() == *all[n].as_ref().unwrap()), "{there:?}");
+        let before: Vec<u64> = there.iter().map(|n| number(&o.folder.join(n))).collect();
+        let progress = Progress::default();
+        let o = run(&job(&mac.root, &to), &progress);
+        assert!(matches!(o.end, End::Done) && o.problems.is_empty() && tree(&o.folder) == all, "{o:?}");
+        let after: Vec<u64> = there.iter().map(|n| number(&o.folder.join(n))).collect();
+        assert!(before == after && before.len() >= 15, "nothing was copied twice");
+        let s = progress.now();
+        assert_eq!((o.files, o.forks, s.bytes, s.done), (40, Some(40), s.all_bytes, s.all));
+    }
+}
+
+/// Both parts of a file are on their own. If one of them cannot be read, the other one is still there.
+#[test]
+fn resource_forks_on_bad_places() {
+    let place = Place::new("forks bad");
+    let to = place.folder("to");
+    let data: Vec<Vec<u8>> = (0..6).map(|i| contents(if i == 3 { 2_000_000 } else { 60_000 }, 40 + i)).collect();
+    let files: [(&str, &[u8], &[u8]); 4] = [
+        ("\\Bild.jpg", &data[0], &data[1]),
+        ("\\Programm", &data[2], &data[3]),
+        ("\\Schrift.dfont", &data[4], &data[5]),
+        ("\\Text.txt", b"Text", b""),
+    ];
+    let mac = mac_with_forks("journaled", &files);
+    mac.scratch(&data[0]);
+    mac.scratch(&data[3][1_000_000..1_000_010]);
+    mac.scratch(&data[5]);
+    let first = interrupted(&mac.root, &to, |p| p.now().problems > 0, Progress::stop);
+    assert!(matches!(first.end, End::Stopped | End::Done), "{first:?}");
+    let o = copy(&mac.root, &to);
+    assert!(matches!(o.end, End::Done), "{o:?}");
+    let mut problems = o.problems.clone();
+    problems.sort_by_key(|p| p.path.clone());
+    let [picture, program, font] = &problems[..] else { panic!("{o:?}") };
+    let lost = |path: &str| Problem { path: path.into(), folder: false, reason: Reason::Unreadable(ERROR_CRC) };
+    assert_eq!((picture, font), (&lost("Bild.jpg"), &lost("Schrift.dfont (resource fork)")));
+    // Its pages do not begin where those of the disk do, so one bad place can be in two of them.
+    let Reason::Incomplete { missing: missing @ (4096 | 8192), size: 2_000_082, saved_as } = &program.reason else { panic!("{o:?}") };
+    assert_eq!((program.path.as_str(), saved_as.as_str()), ("Programm (resource fork)", "._Programm (incomplete)"));
+    assert_eq!(missing_in(&fs::read(o.folder.join(saved_as)).unwrap(), &double(b"APPLttxt", &data[3])), *missing);
+    assert!(is_hidden(&o.folder.join(saved_as)));
+    assert_eq!(names(&o.folder), ["._Bild.jpg", "._Programm (incomplete)", "Programm", "Schrift.dfont", "Text.txt"]);
+    assert!(fs::read(o.folder.join("._Bild.jpg")).unwrap() == double(b"APPLttxt", &data[1]) && (o.files, o.forks) == (3, Some(1)));
+    let report = fs::read_to_string(o.report.unwrap()).unwrap();
+    assert!(report.contains("- Schrift.dfont (resource fork): not copied") && report.contains("Resource forks: 1."), "{report}");
+
+    // Another attempt adds the rest.
+    let to = place.folder("later");
+    let half = interrupted(&mac.root, &to, |p| p.now().problems > 1, Progress::stop);
+    if let End::Stopped = half.end {
+        mac.heal();
+        let o = copy(&mac.root, &to);
+        assert!(matches!(o.end, End::Done) && o.problems.is_empty() && tree(&o.folder) == with_doubles(&mac, &files), "{o:?}");
+    }
+}
+
+/// The drive disappears whenever a certain resource fork is read. All the others have to arrive.
+#[test]
+fn a_resource_fork_that_makes_the_drive_disappear() {
+    let place = Place::new("forks deadly");
+    let to = place.folder("to");
+    let data: Vec<Vec<u8>> = (0..8).map(|i| contents(90_000, 60 + i)).collect();
+    let paths = ["\\0", "\\1", "\\2", "\\3"];
+    let files: Vec<(&str, &[u8], &[u8])> = paths.iter().enumerate().map(|(i, p)| (*p, &data[i][..], &data[i + 4][..])).collect();
+    let mac = mac_with_forks("journaled", &files);
+    *mac.dev().deadly.lock().unwrap() = mac.place_of(&data[5]);
+    let (ends, dangerous) = again_and_again(&mac, &to, &[]);
+    let o = &ends[3];
+    assert_eq!(dangerous, ["1 (resource fork)"; 3]);
+    assert_eq!(o.problems, [Problem { path: "1 (resource fork)".into(), folder: false, reason: Reason::Unreadable(ERROR_NO_SUCH_DEVICE) }]);
+    assert_eq!(ends.iter().map(|o| (o.files, o.forks)).collect::<Vec<_>>(), [(4, Some(1)), (4, Some(3)), (4, Some(3)), (4, Some(3))]);
+    let mut all = with_doubles(&mac, &files);
+    all.remove("._1");
+    assert!(tree(&o.folder) == all);
+}
+
+/// macOS finds a resource fork by the name of the file, so both have to fit together, whatever becomes of the name. If that is
+/// not possible, it must not look as if the resource fork belonged to another file. And nothing may take the place of a real
+/// file with such a name.
+#[test]
+fn names_of_resource_forks() {
+    let place = Place::new("forks names");
+    let long = format!("\\{}.txt", "x".repeat(251));
+    let big = |n: u64| contents(80_000, 80 + n);
+    let (small, large) = (big(0), big(1));
+    let files: [(&str, &[u8], &[u8]); 10] = [
+        ("\\a.txt", &small, b"von a"),
+        ("\\A.txt", &large, b"von A"),
+        ("\\b.txt", b"klein b", b""),
+        ("\\B.txt", b"gross B", b"von B"),
+        ("\\C.txt", b"gross C", b""),
+        ("\\c.txt", b"klein c", b"von c"),
+        ("\\Bild", b"Bild", b"vom Bild"),
+        ("\\._BILD", b"eine richtige Datei", b""),
+        ("\\._Bild", b"noch eine", b""),
+        (&long, b"lang", b"vom langen"),
+    ];
+    let mac = mac_with_forks("sensitive", &files);
+    let check = |o: &Outcome, what: &str| {
+        let all = tree(&o.folder);
+        for (path, data, fork) in files {
+            let copies: Vec<&String> = all.iter().filter(|(_, d)| d.as_deref() == Some(data)).map(|(n, _)| n).collect();
+            assert_eq!(copies.len(), 1, "{what}: {path} {copies:?}");
+            let its_own = all.get(&format!("._{}", copies[0])).and_then(|d| d.as_deref()).filter(|d| d.len() > 82 && d[1] == 5).map(|d| apart(d).1);
+            match path {
+                // The real files come first, and there is no room for two more characters in the long name.
+                "\\Bild" => assert_eq!(all["Bild (resource fork)"].as_deref(), Some(&double(b"APPLttxt", fork)[..]), "{what}"),
+                p if p == long => {
+                    let name = format!("{} (resource fork).txt", "x".repeat(235));
+                    assert_eq!(all[&name].as_deref(), Some(&double(b"APPLttxt", fork)[..]), "{what}")
+                }
+                _ => assert_eq!(its_own.unwrap_or_default(), fork, "{what}: {path} is {}", copies[0]),
+            }
+        }
+        assert_eq!(all.len(), files.len() + 6, "{what}: {:?}", all.keys());
+    };
+    let o = copy(&mac.root, &place.folder("to"));
+    assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+    check(&o, "at once");
+    // One of two such files has to wait, because a part of it cannot be read at first. Then the other one gets the name.
+    for (n, contents) in [&small, &large].into_iter().enumerate() {
+        let to = place.folder(&n.to_string());
+        mac.scratch(&contents[40_000..40_010]);
+        let o = interrupted(&mac.root, &to, |p| p.now().again, |_| mac.heal());
+        assert!(matches!(o.end, End::Done), "{o:?}");
+        mac.heal();
+        // It can be faster than the test.
+        if o.problems.is_empty() {
+            check(&o, &format!("later {n}"));
+        }
+        // Now that place stays unreadable, so the copy of that file has another name.
+        mac.scratch(&contents[40_000..40_010]);
+        let o = copy(&mac.root, &place.folder(&format!("never {n}")));
+        mac.heal();
+        assert!(matches!(&o.problems[..], [Problem { reason: Reason::Incomplete { missing: 4096, .. }, .. }]), "{o:?}");
+        let all = tree(&o.folder);
+        let is_one = |d: &[u8]| d.starts_with(&[0, 5, 0x16, 7]);
+        let forks: Vec<(&str, &[u8])> = all.iter().filter_map(|(n, d)| Some((n.strip_prefix("._")?, d.as_deref().filter(|d| is_one(d))?))).collect();
+        assert_eq!((forks.len(), all.values().flatten().filter(|d| is_one(d)).count()), (4, 6), "never {n}: {:?}", all.keys());
+        for (name, double) in forks {
+            let fork = apart(double).1;
+            // No resource fork is next to the copy of another file.
+            let neighbour = all.iter().find(|(n, _)| n.to_lowercase() == name.to_lowercase()).and_then(|(_, d)| d.as_deref());
+            assert!(neighbour.is_none_or(|d| files.iter().any(|f| f.1 == d && f.2 == fork)), "never {n}: {name} in {:?}", all.keys());
+        }
+        assert!([0, 1].into_iter().all(|i| all.values().flatten().filter(|d| is_one(d) && apart(d).1 == files[i].2).count() == 1));
+    }
+
+    // The contents of the first one are only in iCloud, so it never gets a copy.
+    let mut v = support::apfs::Volume::new("Mac");
+    v.features = support::apfs::HASHED;
+    for (path, marks) in [("/A.txt", support::apfs::DATALESS), ("/a.txt", 0)] {
+        let f = v.file(path, b"Daten");
+        f.marks = marks;
+        f.attributes.push(("com.apple.ResourceFork", path.as_bytes().to_vec(), false));
+    }
+    let mac = Mac::with_apfs(300, v);
+    let o = copy(&mac.root, &place.folder("cloud"));
+    assert_eq!(o.problems, [Problem { path: "A.txt".into(), folder: false, reason: Reason::Unreadable(ERROR_FILE_OFFLINE) }]);
+    let all = tree(&o.folder);
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["._A⁽2⁾.txt", "._a.txt", "a.txt"]);
+    assert_eq!((apart(all["._A⁽2⁾.txt"].as_ref().unwrap()).1, apart(all["._a.txt"].as_ref().unwrap()).1), (&b"/A.txt"[..], &b"/a.txt"[..]));
+}
+
+/// Only HFS Drive itself knows about the resource forks. For all other programs, nothing is different.
+#[test]
+fn nobody_else_sees_resource_forks() {
+    let place = Place::new("forks unseen");
+    let paths: Vec<String> = (0..700).map(|i| format!("\\Datei mit einem etwas längeren Namen und der Nummer {i:03}")).collect();
+    let files: Vec<(&str, &[u8], &[u8])> = paths.iter().enumerate().map(|(i, p)| (p.as_str(), &b"Daten"[..], &[7; 300][..i % 7 * 50])).collect();
+    let mac = mac_with_forks("journaled", &files);
+    assert_eq!(names(&mac.root).len(), 700);
+    assert_eq!(code(fs::read(mac.root.join("._Datei mit einem etwas längeren Namen und der Nummer 003"))), ERROR_FILE_NOT_FOUND);
+    // The answer has many parts.
+    let found: BTreeMap<String, u64> = forks::list(&mac.root).unwrap().into_iter().map(|(n, size)| (s(&n), size)).collect();
+    let wanted: BTreeMap<String, u64> = files.iter().filter(|f| !f.2.is_empty()).map(|f| (f.0[1..].to_owned(), f.2.len() as u64 + 82)).collect();
+    assert!(found == wanted && found.len() == 600, "{}", found.len());
+    let open = |i: usize| File::open(mac.root.join(&paths[i][1..])).unwrap();
+    assert_eq!((forks::size(&open(0)).unwrap(), forks::size(&open(3)).unwrap()), (0, 232));
+    let (f, mut buf) = (open(3), [0xEE; 500]);
+    assert_eq!((forks::read(&f, 100, &mut buf).unwrap(), forks::read(&f, 232, &mut buf).unwrap()), (132, 0));
+    assert!(buf[..132] == [7; 132] && buf[132..] == [0xEE; 368] && forks::read(&open(0), 0, &mut buf).unwrap() == 0);
+
+    // Only the lists of files on HFS+ and old HFS say which of them have one.
+    let mut v = support::apfs::Volume::new("Mac");
+    v.file("/a", b"a");
+    let other = Mac::with_apfs(300, v);
+    let known = [&mac.root, &other.root, &place.0].map(|folder| forks::what_is_known(folder).unwrap());
+    assert_eq!(known, [Forks::Listed, Forks::Elsewhere, Forks::Unknown]);
+    assert_eq!(code(forks::what_is_known(&place.0.join("fehlt"))), ERROR_FILE_NOT_FOUND);
+    // Other requests get the same answer as before.
+    let send = |request: u32| {
+        let mut n = 0;
+        let r = unsafe { DeviceIoControl(f.as_raw_handle(), request, std::ptr::null(), 0, buf.as_ptr().cast_mut().cast(), 100, &mut n, std::ptr::null_mut()) };
+        if r == 0 { io::Error::last_os_error().raw_os_error().unwrap() as u32 } else { 0 }
+    };
+    assert_eq!([send(0xC853 << 16 | 1 << 14 | 0x900 << 2), send(0xC000 << 16 | 0x800 << 2)], [ERROR_INVALID_FUNCTION; 2]);
+}
+
+/// Many NAS keep names like those of macOS for resource forks to themselves. Then they get others, which do not look as if they
+/// belonged to another file.
+#[test]
+fn a_place_without_such_names() {
+    let place = Place::new("forks nas");
+    let to = place.folder("to");
+    let files: [(&str, &[u8], &[u8]); 4] = [
+        ("\\Bild.jpg", b"Bild", b"vom Bild"),
+        ("\\Ordner\\", b"", b""),
+        ("\\Ordner\\Schrift", b"", b"von der Schrift"),
+        ("\\Ordner\\Schrift (resource fork)", b"eine richtige Datei", b""),
+    ];
+    let mac = mac_with_forks("journaled", &files);
+    let mut all = tree(&mac.root);
+    all.insert(block_usual_names(&to, &mac), None);
+    let names = [("Bild (resource fork).jpg", files[0].2), ("Ordner\\Schrift (resource fork)⁽2⁾", files[2].2)];
+    all.extend(names.map(|(n, fork)| (n.to_owned(), Some(double(b"APPLttxt", fork)))));
+    let mut before = Vec::new();
+    for _ in 0..2 {
+        let o = copy(&mac.root, &to);
+        assert!(matches!(o.end, End::Done) && o.problems.is_empty() && o.forks == Some(2), "{o:?}");
+        assert!(tree(&o.folder) == all, "{:?}", tree(&o.folder).keys());
+        assert!(names.iter().all(|n| is_hidden(&o.folder.join(n.0))));
+        let report = fs::read_to_string(o.report.as_ref().unwrap()).unwrap();
+        assert!(report.contains("it is called \"Font (resource fork)\". macOS only finds it under the name \"._Font\"."), "{report}");
+        // The next attempt finds them again.
+        before.push(names.map(|n| number(&o.folder.join(n.0))));
+        unfinished(&o, &mac);
+    }
+    assert_eq!(before[0], before[1]);
+
+    // What is left of a resource fork must not be next to a real file either.
+    let fork = contents(60_000, 1);
+    let mac = mac_with_forks("journaled", &[("\\Bild.jpg", b"Bild", &fork), ("\\Bild (incomplete).jpg", b"eine richtige Datei", b"")]);
+    mac.scratch(&fork[30_000..30_010]);
+    let o = copy(&mac.root, &place.folder("rest"));
+    let [Problem { reason: Reason::Incomplete { saved_as, .. }, .. }] = &o.problems[..] else { panic!("{o:?}") };
+    assert_eq!(saved_as, "Bild (resource fork) (incomplete).jpg");
+}
+
+/// Somebody works with the drive between two attempts. The resource fork of an old version of a file must not be next to the
+/// new version, which has none. Everything else stays.
+#[test]
+fn a_resource_fork_that_is_gone() {
+    let place = Place::new("forks gone");
+    let day = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * n);
+    let is_from = |path: &Path, date: u64| File::options().write(true).open(path).unwrap().set_modified(day(date)).unwrap();
+    let real = double(b"APPLttxt", b"eine richtige Datei");
+    let files: [(&str, &[u8], &[u8]); 11] = [
+        ("\\neu", b"alte Fassung", b"alter Fork"),
+        // A real file has the name for its resource fork.
+        ("\\beide", b"alte Fassung", b"alter Fork"),
+        ("\\._beide", &real, b""),
+        // Nothing else in this folder has one.
+        ("\\Ordner\\", b"", b""),
+        ("\\Ordner\\neu", b"alte Fassung", b"alter Fork"),
+        ("\\gleich", b"gleich", b"Fork"),
+        ("\\Datum", b"alte Fassung", b"alter Fork"),
+        ("\\meine", b"alte Fassung", b"alter Fork"),
+        ("\\fremd", b"alte Fassung", b""),
+        ("\\echt", b"alte Fassung", b""),
+        ("\\._echt", &real, b""),
+    ];
+    // From a Mac, with more space for the notes of the Finder.
+    let mut strange = double(b"APPLttxt", b"vom Mac");
+    strange[37] = 0xB0;
+    let plain: Vec<(&str, &[u8])> = files.iter().map(|f| (f.0, f.1)).collect();
+    let forks: Vec<WithFork> = files.iter().filter(|f| !f.2.is_empty()).map(|f| (f.0, b"APPLttxt", f.2)).collect();
+    let volume = with_forks(volume_with(image("journaled"), &plain), 1000, &forks);
+    // Also if the file has to wait, or the question which files have a resource fork. Without an answer, or without the new
+    // version, the old one stays. The last one is about a place that does not take the usual names.
+    let cases = [vec![], vec!["neu"], vec!["(resource forks)"], vec!["(resource forks)"; 3], vec!["neu"; 3], vec![]];
+    for (n, dangerous) in cases.into_iter().enumerate() {
+        let (mac, to, is_usual) = (Mac::new(volume.clone(), true), place.folder(&n.to_string()), n < 5);
+        let fork_of = |name: &str| if is_usual { format!("._{name}") } else { format!("{name} (resource fork)") };
+        if !is_usual {
+            block_usual_names(&to, &mac);
+        }
+        files.iter().filter(|f| !f.0.ends_with('\\')).for_each(|f| is_from(&mac.root.join(&f.0[1..]), 10_000));
+        let folder = unfinished(&copy(&mac.root, &to), &mac);
+        fs::write(folder.join(fork_of("fremd")), &strange).unwrap();
+        is_from(&folder.join(fork_of("fremd")), 9_000);
+        unsafe { SetFileAttributesW(wide(folder.join(fork_of("meine"))).as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        let mut mine = double(b"APPLttxt", b"alter Fork");
+        mine[60] = 1;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(folder.join(fork_of("meine")), &mine).unwrap();
+        for name in ["neu", "beide", "Ordner\\neu", "meine", "fremd", "echt"] {
+            fs::remove_file(mac.root.join(name)).unwrap();
+            fs::write(mac.root.join(name), "neue Fassung").unwrap();
+            is_from(&mac.root.join(name), 11_000);
+        }
+        // The drive says that this one has none, but nothing else about the file is different. It may be damaged.
+        fs::remove_file(mac.root.join("Datum")).unwrap();
+        fs::write(mac.root.join("Datum"), "alte Fassung").unwrap();
+        is_from(&mac.root.join("Datum"), 10_000);
+        let mut all = tree(&mac.root);
+        let old = double(b"APPLttxt", b"alter Fork");
+        let others = [("gleich", double(b"APPLttxt", b"Fork")), ("Datum", old.clone()), ("meine", mine), ("fremd", strange.clone())];
+        all.extend(others.map(|(n, d)| (fork_of(n), Some(d))));
+        if dangerous.len() == 3 {
+            all.insert(fork_of("neu"), Some(old.clone()));
+        }
+        if dangerous == ["(resource forks)"; 3] {
+            all.insert("beide (resource fork)".into(), Some(old));
+        }
+        if !is_usual {
+            all.insert(block_usual_names(&to, &mac), None);
+        }
+        if dangerous == ["neu"; 3] {
+            all.insert("neu".into(), Some(b"alte Fassung".to_vec()));
+        }
+        let (job, progress) = (Job { dangerous: dangerous.iter().map(|d| d.to_string()).collect(), ..job(&mac.root, &to) }, Progress::default());
+        let o = run(&job, &progress);
+        assert!(matches!(o.end, End::Done) && o.problems.len() == dangerous.len() / 3, "{dangerous:?}: {o:?}");
+        // After a loss, nobody asks before the files are safe, not even to count them.
+        assert_eq!(progress.now().all_forks, u64::from(!dangerous.contains(&"(resource forks)")));
+        assert!(tree(&o.folder) == all, "{dangerous:?}: {:?}", names(&o.folder));
+    }
+}
+
+/// A file gets another date after its folder was listed, so its copy has another name than it looked like at first. Its resource
+/// fork has to be next to that.
+#[test]
+fn a_file_that_changes_before_its_turn() {
+    let place = Place::new("forks turn");
+    let to = place.folder("to");
+    let volume = volume_with(image("journaled"), &[("\\X", b"Daten"), ("\\Y", b"Daten")]);
+    let mac = Mac::new(with_forks(volume, 1000, &[("\\X", b"APPLttxt", b"Fork"), ("\\Y", b"APPLttxt", b"Fork")]), true);
+    let day = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * n);
+    let are_from = |x: u64, y: u64| {
+        for (name, date) in [("X", x), ("Y", y)] {
+            File::options().write(true).open(mac.root.join(name)).unwrap().set_modified(day(date)).unwrap();
+        }
+    };
+    are_from(10_000, 10_000);
+    unfinished(&copy(&mac.root, &to), &mac);
+    // If the file is older than the copy, it looks as if somebody had changed the copy.
+    are_from(9_000, 11_000);
+    fs::write(mac.root.join("0"), contents(40_000_000, 1)).unwrap();
+    let o = interrupted(&mac.root, &to, |p| p.now().part > 0, |_| are_from(11_000, 9_000));
+    assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+    assert_eq!(names(&o.folder), ["._X", "._Y", "._Y⁽2⁾", "0", "X", "Y", "Y⁽2⁾"]);
+    let is_from = |name: &str, date: u64| fs::metadata(o.folder.join(name)).unwrap().modified().unwrap() == day(date);
+    assert!([("X", 11_000), ("Y", 10_000), ("Y⁽2⁾", 9_000)].iter().all(|(n, d)| is_from(n, *d) && is_from(&format!("._{n}"), *d)));
+}
+
+/// The question which files have a resource fork can be too much for a drive that is dying. None of the files may be missing
+/// because of that.
+#[test]
+fn a_question_that_makes_the_drive_disappear() {
+    const NAME: &str = "com.apple.ResourceFork";
+    let place = Place::new("forks question");
+    for folder in ["", "Ordner"] {
+        let mut v = support::apfs::Volume::new("Mac");
+        v.folder("/Zuletzt");
+        for name in ["/Zuletzt/d", "/Zuletzt/e"] {
+            v.file(name, &name.as_bytes()[9..]).attributes.push((NAME, b"x".to_vec(), false));
+        }
+        if !folder.is_empty() {
+            v.folder("/Ordner");
+        }
+        let path = |name: &str| format!("{folder}/{name}").trim_start_matches('/').to_owned();
+        let fork = contents(3500, 1);
+        for name in ["a", "b", "c"] {
+            let f = v.file(&format!("/{}", path(name)), name.as_bytes());
+            f.attributes.push((NAME, if name == "b" { fork.clone() } else { b"x".to_vec() }, false));
+            if name == "b" {
+                // With so many other notes around it, nothing else is near it on the disk.
+                let notes = |start: &str| -> Vec<_> { (0..40).map(|i| (&*format!("{start}{i:02}").leak(), vec![7; 3500], false)).collect() };
+                f.attributes = [notes("a"), std::mem::take(&mut f.attributes), notes("z")].concat();
+            }
+        }
+        let mac = Mac::with_apfs(600, v);
+        *mac.dev().deadly.lock().unwrap() = mac.place_of(&fork);
+        // One of the folders and one of the resource forks have to wait.
+        let earlier = ["Zuletzt", "Zuletzt\\e (resource fork)"];
+        let (ends, dangerous) = again_and_again(&mac, &place.folder(&format!("to {folder}")), &earlier);
+        let question = format!("{folder} (resource forks)").trim_start().to_owned();
+        assert_eq!(dangerous, [&earlier[..], &[&question[..]; 3]].concat());
+        // All files are safe before anybody asks. The next time, all other resource forks come first.
+        let numbers = ends.iter().map(|o| (o.files, o.forks)).collect::<Vec<_>>();
+        assert_eq!(numbers, [(5, Some(0)), (5, Some(2)), (5, Some(2)), (5, Some(2))]);
+        let report = |i: usize| fs::read_to_string(ends[i].report.as_ref().unwrap()).unwrap();
+        assert!(report(0).contains("If there are any, they come after all the files."), "{}", report(0));
+        assert!(report(1).contains("Resource forks: 2. They come after all the files, so some may still be missing."), "{}", report(1));
+        assert!(report(3).contains("Resource forks: 2. That is"), "{}", report(3));
+        assert_eq!(ends[3].problems, [Problem { path: question, folder: true, reason: Reason::Unreadable(ERROR_NO_SUCH_DEVICE) }]);
+        let there: BTreeMap<_, _> = tree(&ends[3].folder).into_iter().filter(|(_, d)| d.is_some()).collect();
+        let mut wanted = BTreeMap::from(["a", "b", "c"].map(|n| (path(n).replace('/', "\\"), Some(n.as_bytes().to_vec()))));
+        for name in ["d", "e"] {
+            wanted.insert(format!("Zuletzt\\{name}"), Some(name.as_bytes().to_vec()));
+            wanted.insert(format!("Zuletzt\\._{name}"), Some(double(&[0; 8], b"x")));
+        }
+        assert_eq!(there, wanted);
+    }
+}
+
+/// On a damaged drive, it can be unknown whether a file has a resource fork. Nobody may take that for a no.
+#[test]
+fn a_resource_fork_nobody_knows_about() {
+    let place = Place::new("forks unknown");
+    let paths: Vec<String> = (0..80).map(|i| format!("\\Datei Nummer {i:02}")).collect();
+    let data: Vec<Vec<u8>> = (0..80).map(|i| contents(20_000, 300 + i)).collect();
+    let files: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), p.as_bytes())).collect();
+    let forks: Vec<WithFork> = paths.iter().zip(&data).map(|(p, d)| (p.as_str(), b"APPLttxt", &d[..])).collect();
+    // Without a journal, every entry is only in one place.
+    let whole = with_forks(volume_with(image("plain"), &files), 1000, &forks);
+    let is_unknown = |disk: &[u8], path: &str| {
+        let (_, fs) = mount(disk.to_vec(), false);
+        fs.resource_forks(&fs.at("\\")).unwrap().contains(&(w(&path[1..]), None))
+    };
+    // Zeros in place of a sector, in which the second half of the entry of a file was.
+    let (mut broken, mut unknown) = (whole.clone(), Vec::new());
+    for (i, path) in paths.iter().enumerate() {
+        let entry = [utf16(&path[1..]), vec![0, 2]].concat();
+        let at = whole.windows(entry.len()).position(|x| x == entry).unwrap() + entry.len() - 2;
+        let sector = (at + 168) / 512 * 512;
+        if sector > at + 112 && at + 248 <= sector + 512 && unknown.len() < 2 {
+            let mut disk = broken.clone();
+            disk[sector..sector + 512].fill(0);
+            if is_unknown(&disk, path) {
+                (broken, unknown) = (disk, [&unknown[..], &[i]].concat());
+            }
+        }
+    }
+    let [a, b] = unknown[..] else { panic!("{unknown:?}") };
+    assert!(is_unknown(&broken, &paths[a]) && is_unknown(&broken, &paths[b]));
+    let about = |o: &Outcome, i: usize| {
+        assert_eq!(fs::read(o.folder.join(&paths[i][1..])).unwrap(), paths[i].as_bytes());
+        o.problems.iter().filter(|p| p.path.starts_with(&paths[i][1..])).cloned().collect::<Vec<_>>()
+    };
+    let to = place.folder("to");
+    let before = Mac::new(whole, false);
+    before.scratch(&data[a][10_000..10_010]);
+    let first = copy(&before.root, &to);
+    let known = about(&first, a);
+    assert!(matches!(known[..], [Problem { reason: Reason::Incomplete { size: 20_082, .. }, .. }]) && first.problems.len() == 1, "{first:?}");
+    unfinished(&first, &before);
+    drop(before);
+
+    // What an earlier attempt could read of them stays.
+    let mac = Mac::new(broken, false);
+    let o = copy(&mac.root, &to);
+    assert_eq!((about(&o, a), about(&o, b)), (known, vec![]));
+    let name = |i: usize, mark: &str| o.folder.join(format!("._{}{mark}", &paths[i][1..]));
+    assert!(fs::read(name(b, "")).unwrap() == double(b"APPLttxt", &data[b]));
+    assert!(missing_in(&fs::read(name(a, " (incomplete)")).unwrap(), &double(b"APPLttxt", &data[a])) > 0);
+    // Without one, there is nothing but a note.
+    let o = copy(&mac.root, &place.folder("new"));
+    for i in [a, b] {
+        let path = format!("{} (resource fork)", &paths[i][1..]);
+        assert_eq!(about(&o, i), [Problem { path, folder: false, reason: Reason::Unreadable(ERROR_FILE_CORRUPT) }]);
+    }
+
+    // Nobody knows where this link leads to. One note about that is enough.
+    let mac = Mac::new(image("special"), false);
+    mac.scratch(b"../Ordnerlink/Ziel.txt");
+    let o = copy(&mac.root, &place.folder("link"));
+    let about: Vec<&Problem> = o.problems.iter().filter(|p| p.path.contains("durch Ordnerlink")).collect();
+    assert_eq!(about, [&Problem { path: "Dokumente\\durch Ordnerlink".into(), folder: false, reason: Reason::Unreadable(ERROR_CRC) }]);
+    mac.heal();
+    let all = names(&copy(&mac.root, &place.folder("healthy")).folder.join("Dokumente"));
+    // Later it can be read, and it has none. That is before its turn, or when it had to wait. A large file gives us time.
+    for has_to_wait in [false, true] {
+        let large = contents(30_000_000, 2);
+        let mac = Mac::new(volume_with(image("special"), &[("\\0", &large)]), false);
+        mac.scratch(b"../Ordnerlink/Ziel.txt");
+        if has_to_wait {
+            mac.scratch(&large[5000..5010]);
+        }
+        let is_time = |p: &Progress| if has_to_wait { p.now().again } else { p.now().part > 0 };
+        let o = interrupted(&mac.root, &place.folder(&format!("healed {has_to_wait}")), is_time, |_| mac.heal());
+        assert!(!o.problems.iter().any(|p| p.path.contains("durch Ordnerlink")), "{o:?}");
+        assert_eq!(names(&o.folder.join("Dokumente")), all);
+    }
+}
+
+/// A program replaces a file after somebody has asked which files have a resource fork. The new one has none, so an old one from an
+/// earlier attempt does not belong there any more.
+#[test]
+fn a_resource_fork_that_disappears_meanwhile() {
+    let place = Place::new("forks meanwhile");
+    let day = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * n);
+    let large = contents(30_000_000, 1);
+    let volume = volume_with(image("journaled"), &[("\\0", b"Daten"), ("\\X", b"Daten")]);
+    let volume = with_forks(volume, 1000, &[("\\0", b"APPLttxt", &large), ("\\X", b"APPLttxt", b"Fork")]);
+    // Right away, or when it had to wait.
+    for has_to_wait in [false, true] {
+        let (mac, to) = (Mac::new(volume.clone(), true), place.folder(&has_to_wait.to_string()));
+        let is_from = |name: &str, date: u64| File::options().write(true).open(mac.root.join(name)).unwrap().set_modified(day(date)).unwrap();
+        ["0", "X"].iter().for_each(|n| is_from(n, 10_000));
+        unfinished(&copy(&mac.root, &to), &mac);
+        // Both have to be copied again.
+        ["0", "X"].iter().for_each(|n| is_from(n, 11_000));
+        let (progress, mut job) = (Progress::default(), job(&mac.root, &to));
+        if has_to_wait {
+            job.dangerous.push("X (resource fork)".into());
+        }
+        let o = std::thread::scope(|s| {
+            let work = s.spawn(|| run(&job, &progress));
+            while !(progress.now().files == 2 && progress.now().part > 0) && !work.is_finished() {
+                std::thread::yield_now();
+            }
+            fs::remove_file(mac.root.join("X")).unwrap();
+            fs::write(mac.root.join("X"), "neu").unwrap();
+            work.join().unwrap()
+        });
+        assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+        assert_eq!((names(&o.folder), o.forks), (vec!["._0".to_owned(), "0".into(), "X".into()], Some(1)), "{has_to_wait}");
+    }
+}
+
+/// Some Mac drives have files that look exactly like ours for resource forks, for example from an archive. Nothing may happen to
+/// their copies, not even if nobody can find these files any more.
+#[test]
+fn files_that_look_like_ours() {
+    let place = Place::new("forks real");
+    let real: Vec<Vec<u8>> = (0..4).map(|i| double(b"APPLttxt", format!("eine richtige Datei {i}").as_bytes())).collect();
+
+    // Nobody notices any difference between "a" and "A" on the PC, so one of each gets a number.
+    let files: [(&str, &[u8]); 4] = [("\\._A", &real[0]), ("\\._a", &real[1]), ("\\A", b"gross"), ("\\a", b"klein")];
+    let volume = dated(volume_with(image("sensitive"), &files), &[("\\._A", 9_000), ("\\._a", 9_100), ("\\A", 10_000), ("\\a", 10_100)]);
+    let (mac, to) = (Mac::new(volume, false), place.folder("case"));
+    let first = copy(&mac.root, &to);
+    let all = tree(&first.folder);
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["._A", "._a⁽2⁾", "A", "a⁽2⁾"]);
+    let folder = unfinished(&first, &mac);
+    let numbers = |folder: &Path| all.keys().map(|n| number(&folder.join(n))).collect::<Vec<_>>();
+    let before = numbers(&folder);
+    let o = copy(&mac.root, &to);
+    assert!(tree(&o.folder) == all && numbers(&o.folder) == before, "{:?}", names(&o.folder));
+
+    // The part of the list with two of them gets lost. Many others keep "mit" and "ohne" away from there.
+    let others: Vec<String> = (0..300).map(|i| format!("\\{} mit der Nummer {i:03}", if i < 150 { "Datei" } else { "Zuletzt" })).collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("\\._mit", &real[2]), ("\\._ohne", &real[3])];
+    files.extend(others.iter().map(|n| (n.as_str(), &b"x"[..])));
+    files.extend([("\\mit", &b"Daten"[..]), ("\\ohne", b"Daten")]);
+    let volume = dated(volume_with(image("plain"), &files), &[("\\._mit", 9_000), ("\\._ohne", 9_000), ("\\mit", 10_000), ("\\ohne", 10_000)]);
+    let whole = with_forks(volume, 1, &[("\\mit", b"APPLttxt", b"Fork")]);
+    let mut broken = whole.clone();
+    let name = utf16("._mit");
+    let places: Vec<usize> = whole.windows(name.len()).enumerate().filter(|(_, x)| *x == name).map(|(i, _)| i / 4096 * 4096).collect();
+    assert!(!places.is_empty());
+    places.into_iter().for_each(|at| broken[at..at + 4096].fill(0));
+    let to = place.folder("lost");
+    let mac = Mac::new(whole, false);
+    let first = copy(&mac.root, &to);
+    let all = tree(&first.folder);
+    assert!(all["._mit"].as_ref() == Some(&real[2]) && all["._ohne"].as_ref() == Some(&real[3]) && first.problems.is_empty());
+    assert_eq!(all["mit (resource fork)"], Some(double(b"APPLttxt", b"Fork")));
+    fs::remove_file(unfinished(&first, &mac).join("mit (resource fork)")).unwrap();
+    drop(mac);
+    let mac = Mac::new(broken, false);
+    let o = copy(&mac.root, &to);
+    let there: Vec<String> = fs::read_dir(&mac.root).unwrap().map_while(|e| e.ok()?.file_name().into_string().ok()).collect();
+    assert!(!there.contains(&"._mit".into()) && !there.contains(&"._ohne".into()) && there.contains(&"mit".into()), "{there:?}");
+    assert!(o.problems.contains(&Problem { path: "".into(), folder: true, reason: Reason::Gaps }), "{o:?}");
+    assert!(tree(&o.folder) == all, "{:?}", names(&o.folder));
 }

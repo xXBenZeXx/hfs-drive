@@ -3,7 +3,9 @@
 //! Such a volume has at most 65,535 blocks, so its list of files is small. It is read completely when the
 //! volume is opened, and nothing is ever changed. The structures are described in "Inside Macintosh: Files".
 
+use crate::apple_double::{AppleDouble, FinderInfo};
 use crate::bytes::*;
+use crate::decmpfs::Fork;
 use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::{ID_CATALOG, ID_ROOT, ID_ROOT_PARENT, SIG_HFS_PLUS, SIG_HFS_STANDARD, windows_date};
@@ -64,6 +66,9 @@ struct Item {
     info: Info,
     /// The first pieces of a file. If there are more, they are in a list of their own.
     runs: [Run; 3],
+    /// The same for its resource fork, with the size and the space it takes up.
+    fork: (u64, u64, [Run; 3]),
+    finder: FinderInfo,
     /// Numbers of everything in a folder, and how many there should be, if that is known.
     children: Vec<u32>,
     count: Option<u16>,
@@ -75,7 +80,8 @@ impl Item {
     /// An item of which only the name is known.
     fn named(id: u32, folder: bool, parent: u32, name: Vec<u16>) -> Item {
         let info = Info { id: id.into(), folder, ..Info::default() };
-        Item { parent, name, info, runs: Default::default(), children: Vec::new(), count: None, is_lost: !folder }
+        let (runs, fork) = Default::default();
+        Item { parent, name, info, runs, fork, finder: [0; 32], children: Vec::new(), count: None, is_lost: !folder }
     }
 }
 
@@ -91,8 +97,8 @@ pub struct FileSystem {
     items: HashMap<u32, Item>,
     /// Items by their folder and their name, for comparisons.
     names: HashMap<(u32, Vec<u16>), u32>,
-    /// More pieces of files, by the number of the file and the position in it.
-    more: BTreeMap<(u32, u16), [Run; 3]>,
+    /// More pieces of files, by the number of the file and the position in it. True is for its resource fork.
+    more: BTreeMap<(u32, bool, u16), [Run; 3]>,
     /// Some of them are lost.
     has_lost_pieces: bool,
     /// Something in the lists does not fit together, so files may be missing.
@@ -105,6 +111,43 @@ pub struct Handle {
     pieces: Vec<Piece>,
     /// Path as it is written on the drive.
     pub path: Vec<u16>,
+}
+
+/// The resource fork of a file.
+struct ResourceFork {
+    dev: Arc<SameDisk>,
+    base: u64,
+    bs: u32,
+    pieces: Vec<Piece>,
+    size: u64,
+}
+
+impl Fork for ResourceFork {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read(&self, at: u64, buf: &mut [u8]) -> Result<()> {
+        if read_pieces(&self.dev, self.base, self.bs, &self.pieces, at, buf)? {
+            return Ok(());
+        }
+        Err(damaged("pieces of a resource fork are missing"))
+    }
+}
+
+/// Returns whether all of it has a place. The rest is not touched.
+fn read_pieces(dev: &SameDisk, base: u64, bs: u32, pieces: &[Piece], off: u64, buf: &mut [u8]) -> Result<bool> {
+    let (bs, end) = (u64::from(bs), off + buf.len() as u64);
+    let mut covered = 0;
+    for &(at, (start, count)) in pieces {
+        let (at, len) = (u64::from(at) * bs, u64::from(count) * bs);
+        let (from, to) = (off.max(at), end.min(at + len));
+        if from < to {
+            let place = base + u64::from(start) * bs + (from - at);
+            dev.read_at(place, &mut buf[(from - off) as usize..(to - off) as usize])?;
+            covered += to - from;
+        }
+    }
+    Ok(covered == buf.len() as u64)
 }
 
 fn runs(b: &[u8]) -> [Run; 3] {
@@ -255,7 +298,7 @@ impl FileSystem {
         }
         let mut out = vec![0; size as usize];
         // Without some of its pieces, everything in the others is still there.
-        let (pieces, is_all) = self.known_pieces(id, runs(&b[4..]), size, size / u64::from(self.bs));
+        let (pieces, is_all) = self.known_pieces(id.map(|id| (id, false)), runs(&b[4..]), size, size / u64::from(self.bs));
         self.is_damaged |= !is_all;
         if self.read_pieces(&pieces, 0, &mut out).is_err() {
             // Only what is on the bad places is missing then, as long as the disk is still there.
@@ -291,13 +334,13 @@ impl FileSystem {
         for (key, data) in records(list, &mut self.has_lost_pieces) {
             if key.len() < 7 || data.len() < 12 {
                 self.has_lost_pieces = true;
-            } else if key[0] == 0 {
-                // Only the contents, not what old Macs called the resource fork.
-                self.more.insert((be32(key, 1), be16(key, 5)), runs(data));
+            } else {
+                self.more.insert((be32(key, 1), key[0] != 0, be16(key, 5)), runs(data));
             }
         }
         let mut both = self.more.iter().zip(self.more.keys().skip(1));
-        let contradicts = both.any(|((place, runs), next)| place.0 == next.0 && end_of(place.1, runs) != next.1.into());
+        let is_same = |a: &(u32, bool, u16), b: &(u32, bool, u16)| (a.0, a.1) == (b.0, b.1);
+        let contradicts = both.any(|((place, runs), next)| is_same(place, next) && end_of(place.2, runs) != next.2.into());
         self.is_damaged |= self.has_lost_pieces || contradicts;
     }
 
@@ -316,6 +359,7 @@ impl FileSystem {
             };
             let date = |at: usize| windows_date(be32(data, at));
             let mut count = None;
+            let (mut fork, mut finder) = (Default::default(), [0; 32]);
             let (id, info, runs) = match data.first() {
                 Some(&FOLDER) if data.len() >= 70 => {
                     count = Some(be16(data, 4));
@@ -325,6 +369,9 @@ impl FileSystem {
                 Some(&FILE) if data.len() >= 102 => {
                     let info = Info { created: date(44), modified: date(48), hidden: be16(data, 12) & INVISIBLE != 0, ..Info::default() };
                     let (size, allocated) = (be32(data, 26).into(), be32(data, 30).into());
+                    fork = (be32(data, 36).into(), be32(data, 40).into(), runs(&data[86..]));
+                    finder[..16].copy_from_slice(&data[4..20]);
+                    finder[16..].copy_from_slice(&data[56..72]);
                     (be32(data, 20), Info { size, allocated, read_only: data[2] & LOCKED != 0, ..info }, runs(&data[74..]))
                 }
                 Some(&(FOLDER_THREAD | FILE_THREAD)) => {
@@ -343,7 +390,7 @@ impl FileSystem {
                 self.is_damaged = true;
                 continue;
             }
-            self.items.insert(id, Item { parent, name, info, runs, children: Vec::new(), count, is_lost: false });
+            self.items.insert(id, Item { parent, name, info, runs, fork, finder, children: Vec::new(), count, is_lost: false });
             order.push(id);
         }
         if order.is_empty() {
@@ -487,7 +534,7 @@ impl FileSystem {
             return Err(damaged("only the name of a file is left"));
         }
         // If some of its pieces are lost, the others can still be read.
-        let pieces = self.known_pieces(Some(id), item.runs, item.info.size, item.info.allocated / u64::from(self.bs)).0;
+        let pieces = self.known_pieces(Some((id, false)), item.runs, item.info.size, item.info.allocated / u64::from(self.bs)).0;
         if pieces.is_empty() && item.info.size > 0 {
             return Err(damaged("nothing is left of a file"));
         }
@@ -525,16 +572,39 @@ impl FileSystem {
         Ok(self.item(self.item(h.id).parent.max(ID_ROOT)).info.clone())
     }
 
+    // ---- resource forks ----
+
+    /// Names of the files in a folder that have a resource fork, and the size of the file it becomes.
+    pub fn resource_forks(&self, h: &Handle) -> Result<Vec<(Vec<u16>, Option<u64>)>> {
+        let items = self.folder(h)?.children.iter().map(|&id| self.item(id)).filter(|i| i.fork.0 > 0);
+        Ok(items.map(|i| (i.name.clone(), AppleDouble::size_with(i.fork.0))).collect())
+    }
+
+    /// The resource fork of a file, if it has one.
+    pub fn resource_fork(&self, h: &Handle) -> Result<Option<AppleDouble>> {
+        let item = self.item(h.id);
+        let (size, allocated, first) = item.fork;
+        if size == 0 {
+            return Ok(None);
+        }
+        let pieces = self.known_pieces(Some((h.id, true)), first, size, allocated / u64::from(self.bs)).0;
+        if pieces.is_empty() {
+            return Err(damaged("nothing is left of a resource fork"));
+        }
+        let fork = ResourceFork { dev: self.dev.clone(), base: self.base, bs: self.bs, pieces, size };
+        AppleDouble::new(&item.finder, Box::new(fork)).map(Some)
+    }
+
     // ---- contents ----
 
     /// The pieces of a file with a certain size, as far as they are known, and whether that is all of them. `total` is the number
-    /// of its blocks. Without a number, there can only be the first three.
-    fn known_pieces(&self, id: Option<u32>, first: [Run; 3], size: u64, total: u64) -> (Vec<Piece>, bool) {
+    /// of its blocks. Without a number, there can only be the first three. True after the number means its resource fork.
+    fn known_pieces(&self, id: Option<(u32, bool)>, first: [Run; 3], size: u64, total: u64) -> (Vec<Piece>, bool) {
         let needed = u32::try_from(size.div_ceil(self.bs.into())).unwrap_or(u32::MAX);
         let (mut out, mut known, mut is_all) = (Vec::new(), 0u32, true);
         // Every entry says where in the file it belongs, so what is behind a gap still has its place.
-        let more = id.into_iter().flat_map(|id| self.more.range((id, 1)..=(id, u16::MAX)));
-        let mut entries = std::iter::once((0, first)).chain(more.map(|(place, runs)| (place.1, *runs))).peekable();
+        let more = id.into_iter().flat_map(|(id, fork)| self.more.range((id, fork, 1)..=(id, fork, u16::MAX)));
+        let mut entries = std::iter::once((0, first)).chain(more.map(|(place, runs)| (place.2, *runs))).peekable();
         while let Some((at, runs)) = entries.next().filter(|_| known < needed) {
             let used = || runs.into_iter().take_while(|r| r.1 != 0);
             // Between two entries, nothing is missing unless a part of the list is lost, or the last pieces of the first one. If the
@@ -555,20 +625,8 @@ impl FileSystem {
         (out, is_all && known >= needed)
     }
 
-    /// Returns whether all of it has a place. The rest is not touched.
     fn read_pieces(&self, pieces: &[Piece], off: u64, buf: &mut [u8]) -> Result<bool> {
-        let (bs, end) = (u64::from(self.bs), off + buf.len() as u64);
-        let mut covered = 0;
-        for &(at, (start, count)) in pieces {
-            let (at, len) = (u64::from(at) * bs, u64::from(count) * bs);
-            let (from, to) = (off.max(at), end.min(at + len));
-            if from < to {
-                let place = self.base + u64::from(start) * bs + (from - at);
-                self.dev.read_at(place, &mut buf[(from - off) as usize..(to - off) as usize])?;
-                covered += to - from;
-            }
-        }
-        Ok(covered == buf.len() as u64)
+        read_pieces(&self.dev, self.base, self.bs, pieces, off, buf)
     }
 
     /// Reads up to the end of the file and returns the number of bytes.

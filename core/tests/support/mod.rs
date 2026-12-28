@@ -8,6 +8,7 @@ pub mod check;
 pub mod corestorage;
 pub mod crypt;
 pub mod damage;
+pub mod forks;
 pub mod image;
 pub mod trouble;
 pub mod work;

@@ -7,9 +7,14 @@
 //! A drive that is failing may not last much longer. Files that are hard to read therefore have to wait
 //! until all the others are safe. Their copies have a mark in their names, and each attempt adds what it can
 //! read.
+//!
+//! The resource fork of a file becomes a file of its own next to the copy, see [`forks`]. Everything is done with them as
+//! with any other file, but not before all files are safe. Until then, nothing is read from the drive because of them.
 
+use crate::forks::{self, Forks};
 use crate::win::{self, same_name, wide};
 use crate::{log, t, text};
+use hfsplus::apple_double::AppleDouble;
 use hfsplus::names;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -62,6 +67,10 @@ const LOST: &str = "lost+found";
 const UNFINISHED: [&str; 2] = ["unfinished", "nicht fertig"];
 /// Marks a copy in which something is missing, because it could not be read or not yet.
 const INCOMPLETE: [&str; 2] = [" (incomplete)", " (unvollständig)"];
+/// Files for resource forks have the names of the others with this in front, because macOS looks for them there.
+const FORK: &str = "._";
+/// If such a name is not possible, this is a part of it instead. Then it cannot be next to a file it does not belong to.
+const FORK_MARK: [&str; 2] = [" (resource fork)", " (Resource Fork)"];
 
 pub struct Job {
     /// The root of a drive, or a folder on it.
@@ -91,8 +100,11 @@ pub struct Status {
     /// It is not known yet how much there is.
     pub counting: bool,
     pub files: u64,
+    /// Resource forks that are there. They do not count as files.
+    pub forks: u64,
     pub bytes: u64,
     pub all_files: u64,
+    pub all_forks: u64,
     pub all_bytes: u64,
     /// Files and folders that could not be copied as they are.
     pub problems: u64,
@@ -199,6 +211,8 @@ pub struct Outcome {
     pub doubt: Option<String>,
     /// Files that are complete, also from earlier attempts.
     pub files: u64,
+    /// The same for resource forks. Nothing if nobody knows whether there are any.
+    pub forks: Option<u64>,
     pub bytes: u64,
     pub problems: Vec<Problem>,
 }
@@ -206,7 +220,7 @@ pub struct Outcome {
 impl Outcome {
     /// It ended before anything was copied.
     pub fn new(end: End, folder: PathBuf) -> Outcome {
-        Outcome { end, folder, report: None, doubt: None, files: 0, bytes: 0, problems: Vec::new() }
+        Outcome { end, folder, report: None, doubt: None, files: 0, forks: None, bytes: 0, problems: Vec::new() }
     }
 }
 
@@ -358,6 +372,8 @@ struct Target {
     keeps_dates: bool,
     /// When it was made. A later date comes from the original, or from somebody who has changed a copy.
     since: u64,
+    /// Names that begin like those of macOS for resource forks are possible.
+    takes_forks: bool,
 }
 
 /// A folder on the PC.
@@ -370,29 +386,39 @@ struct Folder {
     originals: HashSet<Vec<u16>>,
     /// The names that copies have got this time, and the names of their originals. Nothing else may take them.
     taken: RefCell<HashMap<Vec<u16>, Vec<u16>>>,
+    /// No original is missing in the list.
+    is_whole: bool,
 }
 
 impl Folder {
-    fn new(path: &Path, target: Target, dates: Option<(u64, u64)>, list: &[Item]) -> Folder {
+    fn new(path: &Path, target: Target, dates: Option<(u64, u64)>, list: &[Item], is_whole: bool) -> Folder {
         let originals = list.iter().map(|i| i.name.clone()).collect();
-        Folder { path: path.into(), target, dates, originals, taken: RefCell::default() }
+        Folder { path: path.into(), target, dates, originals, taken: RefCell::default(), is_whole }
     }
 
     fn take(&self, name: Vec<u16>, original: &[u16]) {
         self.taken.borrow_mut().insert(name, original.to_vec());
     }
 
-    /// The place for the copy of something with this name. `mark` becomes a part of the new name. `file` has the
-    /// size and the date of a file, without them it is a folder. If something else has the name, the copy gets a
-    /// number: "a⁽2⁾.txt".
-    fn place(&self, original: &[u16], mark: &str, file: Option<(u64, u64)>) -> Place {
-        let marked = names::marked(original, &mark.encode_utf16().collect::<Vec<_>>());
-        let mut n = 0;
-        loop {
-            n += 1;
-            let name = if n == 1 { marked.clone() } else { names::numbered(&marked, n) };
-            let is_its_own = n == 1 && mark.is_empty();
-            if !is_its_own && self.originals.contains(&name) || self.taken.borrow().get(&name).is_some_and(|o| o != original) {
+    /// The names for the copy of something, the best one first. `mark` becomes a part of them.
+    fn names(&self, item: &Item, mark: &str) -> impl Iterator<Item = Vec<u16>> + use<> {
+        let marked = |mark: &str| names::marked(&item.name, &mark.encode_utf16().collect::<Vec<_>>());
+        let (mut first, mut usual) = (None, marked(mark));
+        if item.is_fork {
+            let is_possible = self.target.takes_forks && usual.len() + FORK.len() <= names::MAX_NAME;
+            // It would be next to that file then.
+            let is_next_to_another = !mark.is_empty() && self.originals.contains(&usual);
+            first = (is_possible && !is_next_to_another).then(|| FORK.encode_utf16().chain(usual).collect());
+            usual = marked(&format!("{}{mark}", FORK_MARK[usize::from(text::german())]));
+        }
+        first.into_iter().chain((1..).map(move |n| if n == 1 { usual.clone() } else { names::numbered(&usual, n) }))
+    }
+
+    /// The place for the copy of something. `mark` becomes a part of the new name. `file` has the size and the date
+    /// of a file, without them it is a folder. If something else has the name, the copy gets a number: "a⁽2⁾.txt".
+    fn place(&self, item: &Item, mark: &str, file: Option<(u64, u64)>) -> Place {
+        for name in self.names(item, mark) {
+            if name != item.name && self.originals.contains(&name) || self.taken.borrow().get(&name).is_some_and(|o| *o != item.name) {
                 continue;
             }
             let path = self.path.join(OsString::from_wide(&name));
@@ -401,11 +427,39 @@ impl Folder {
                 continue;
             }
             let Some((size, date)) = file else { return Place { path, name, exists: true, is_same: true } };
-            let is_same = f.size == size && (f.has_date(date) || !self.target.keeps_dates);
+            // Nobody may know the size of a resource fork. Then the date has to be enough.
+            let is_right_size = f.size == size || item.is_fork && size == 0;
+            let is_same = is_right_size && (f.has_date(date) || !self.target.keeps_dates);
             // Somebody may have changed a copy in the meantime and wants to keep that.
             let is_changed = !self.target.keeps_dates || !f.has_date(date) && (f.modified > date || f.modified > self.target.since);
-            if is_same || !is_changed {
+            if is_same || !is_changed && (!item.is_fork || self.is_ours(&path)) {
                 return Place { path, name, exists: true, is_same };
+            }
+        }
+        unreachable!("there are enough numbers")
+    }
+
+    /// Whether this is a resource fork from an earlier attempt. If something is missing in the list, it can also be the copy of a
+    /// file that looks the same, and nobody knows whether that file can be read again.
+    fn is_ours(&self, path: &Path) -> bool {
+        let mut start = [0; 64];
+        self.is_whole && File::open(path).and_then(|f| f.seek_read(&mut start, 0)).is_ok_and(|n| AppleDouble::is_from_here(&start[..n]))
+    }
+
+    /// If a file had a resource fork in an earlier attempt and has none any more, the old one must not stay next to the new copy.
+    /// All files have their places when this is called.
+    fn drop_old_fork(&self, item: &Item) {
+        let path = |name: &[u16]| self.path.join(OsString::from_wide(name));
+        let is_there = find(&path(&item.name), &item.name).is_some_and(|f| !f.is_other && f.has_date(item.modified));
+        // One with the same date belongs to this version of the file. A later one is from somebody else.
+        let is_old = |f: Found| !f.is_other && !f.folder && !f.has_date(item.modified) && f.modified <= self.target.since;
+        for name in self.names(item, "").take(2).filter(|_| is_there) {
+            let is_free = !self.taken.borrow().contains_key(&name);
+            let path = path(&name);
+            if is_free && find(&path, &name).is_some_and(is_old) && self.is_ours(&path) {
+                log!("a file has no resource fork any more");
+                set_attributes(&path, 0);
+                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -454,8 +508,12 @@ impl Samples {
 /// Something in a folder on the Mac drive.
 struct Item {
     path: PathBuf,
+    /// What its copy should be called. For a resource fork, this is the name of the copy of the file.
     name: Vec<u16>,
     folder: bool,
+    /// This is not about the file itself, but about its resource fork. For a folder, it means those of all files in it.
+    is_fork: bool,
+    /// For a resource fork, the size of the file for it, or 0 if nobody knows that.
     size: u64,
     modified: u64,
     created: u64,
@@ -465,6 +523,22 @@ struct Item {
 impl Item {
     fn is_offline(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_OFFLINE != 0
+    }
+
+    /// The size and date that a complete copy has.
+    fn file(&self) -> (u64, u64) {
+        (self.size, self.modified)
+    }
+
+    /// The resource fork of this file. `copy` is the name of the copy of the file, because both belong together.
+    fn fork(self, copy: Vec<u16>, size: u64) -> Item {
+        Item { name: copy, is_fork: true, size, ..self }
+    }
+
+    /// The resource forks of all files in a folder.
+    fn all_forks(folder: &Path) -> Item {
+        let (path, name) = (folder.into(), Vec::new());
+        Item { path, name, folder: true, is_fork: true, size: 0, modified: 0, created: 0, attributes: 0 }
     }
 }
 
@@ -495,6 +569,7 @@ fn items(folder: &Path, list: &mut Vec<Item>) -> io::Result<()> {
                 path: folder.join(OsString::from_wide(&name)),
                 name,
                 folder: d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+                is_fork: false,
                 size: joined(d.nFileSizeHigh, d.nFileSizeLow),
                 modified: time(&d.ftLastWriteTime),
                 created: time(&d.ftCreationTime),
@@ -515,7 +590,7 @@ fn lost_folders(top: &Path) -> Option<Item> {
     let about = fs::metadata(&path).ok().filter(|m| m.is_dir() && top.parent().is_none())?;
     let (created, modified) = (about.creation_time(), about.last_write_time());
     let name = LOST.encode_utf16().collect();
-    Some(Item { path, name, folder: true, size: 0, modified, created, attributes: about.file_attributes() })
+    Some(Item { path, name, folder: true, is_fork: false, size: 0, modified, created, attributes: about.file_attributes() })
 }
 
 fn has_lost_folders(list: &[Item]) -> bool {
@@ -583,46 +658,70 @@ fn read_direct(f: &File, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
     Ok(done)
 }
 
-/// An open file on the Mac drive.
-struct Original {
-    path: PathBuf,
-    file: File,
-    about: fs::Metadata,
+/// What the copy of a file gets from it besides its contents.
+#[derive(Clone)]
+struct About {
+    size: u64,
+    modified: u64,
+    created: u64,
+    attributes: u32,
     /// The number of the drive it is on.
     drive: u32,
 }
 
+/// An open file on the Mac drive, or its resource fork.
+struct Original {
+    path: PathBuf,
+    is_fork: bool,
+    file: File,
+    about: About,
+}
+
 impl Original {
-    fn open(path: &Path) -> io::Result<Original> {
+    fn open(path: &Path, is_fork: bool) -> io::Result<Original> {
         let file = open_direct(path)?;
-        let (about, mut i) = (file.metadata()?, unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() });
-        win::ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) })?;
-        Ok(Original { path: path.into(), file, about, drive: i.dwVolumeSerialNumber })
+        let about = Original::about(&file, is_fork)?;
+        Ok(Original { path: path.into(), is_fork, file, about })
     }
 
-    fn state(about: &fs::Metadata) -> (u64, u64) {
-        (about.len(), about.last_write_time())
+    fn about(file: &File, is_fork: bool) -> io::Result<About> {
+        let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        win::ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) })?;
+        let (mut size, mut attributes) = (joined(i.nFileSizeHigh, i.nFileSizeLow), i.dwFileAttributes);
+        if is_fork {
+            (size, attributes) = (forks::size(file)?, FILE_ATTRIBUTE_HIDDEN);
+        }
+        let (modified, created) = (time(&i.ftLastWriteTime), time(&i.ftCreationTime));
+        Ok(About { size, modified, created, attributes, drive: i.dwVolumeSerialNumber })
+    }
+
+    /// If this is different, it is another file or another version of it. Other drives can have a file with the same path.
+    fn state(about: &About) -> (u64, u64, u32) {
+        (about.size, about.modified, about.drive)
+    }
+
+    fn read_once(&self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if self.is_fork { forks::read(&self.file, pos, buf) } else { read_direct(&self.file, pos, buf) }
     }
 
     /// Fills the buffer as far as the file goes.
     fn read(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let e = match read_direct(&self.file, pos, buf) {
+        let e = match self.read_once(pos, buf) {
             Err(e) if is_away(code(&e)) => e,
             r => return r,
         };
         // If the drive was away and is back, only a file that is opened again works.
-        let new = Original::open(&self.path)?;
-        // Another drive can have a file with the same path.
-        if new.drive != self.drive || Original::state(&new.about) != Original::state(&self.about) {
+        let new = Original::open(&self.path, self.is_fork)?;
+        if Original::state(&new.about) != Original::state(&self.about) {
             return Err(e);
         }
         *self = new;
-        read_direct(&self.file, pos, buf)
+        self.read_once(pos, buf)
     }
 
     /// Somebody has written to it since it was opened, so what was read may not fit together.
     fn has_changed(&self) -> bool {
-        self.file.metadata().is_ok_and(|now| Original::state(&now) != Original::state(&self.about))
+        Original::about(&self.file, self.is_fork).is_ok_and(|now| Original::state(&now) != Original::state(&self.about))
     }
 }
 
@@ -703,6 +802,15 @@ struct Late {
     known: u64,
 }
 
+/// A folder whose files had their turn. What is left are their resource forks.
+struct Seen {
+    from: PathBuf,
+    to: PathBuf,
+    dates: Option<(u64, u64)>,
+    /// All of its files could be listed.
+    is_whole: bool,
+}
+
 struct Copier<'a> {
     job: &'a Job,
     progress: &'a Progress,
@@ -726,6 +834,12 @@ struct Copier<'a> {
     late: Vec<Late>,
     problems: Vec<Problem>,
     left_out: bool,
+    /// Nothing in the folder for the copies is from an earlier attempt.
+    is_new: bool,
+    /// What the drive knows about resource forks.
+    forks: Forks,
+    /// Folders with files, as long as nobody has asked about their resource forks.
+    seen: Vec<Seen>,
 }
 
 type Step = Result<(), End>;
@@ -748,13 +862,29 @@ impl Copier<'_> {
         path.strip_prefix(&self.from).unwrap_or(path).to_string_lossy().into_owned()
     }
 
+    /// What the user knows it as.
+    fn name_of(&self, item: &Item) -> String {
+        let path = self.shown(&item.path);
+        match (item.is_fork, item.folder) {
+            (false, _) => path,
+            (true, false) => path + FORK_MARK[usize::from(text::german())],
+            (true, true) => t!("{path} (resource forks)", "{path} (Resource Forks)").trim_start().into(),
+        }
+    }
+
     fn add(&mut self, p: Problem) {
         self.problems.push(p);
         self.progress.status().problems += 1;
     }
 
     fn note(&mut self, item: &Item, reason: Reason) -> Tried {
-        self.add(Problem { path: self.shown(&item.path), folder: item.folder, reason });
+        // If nobody knows whether a file has a resource fork, it is enough to hear once that the file cannot be read.
+        let is_unknown = item.is_fork && !item.folder && item.size == 0;
+        let file = self.shown(&item.path);
+        let is_same = |p: &Problem| p.path == file && matches!(p.reason, Reason::Unreadable(_));
+        if !is_unknown || !self.problems.iter().any(is_same) {
+            self.add(Problem { path: self.name_of(item), folder: item.folder, reason });
+        }
         Tried::Done
     }
 
@@ -869,6 +999,15 @@ impl Copier<'_> {
         let name: Vec<u16> = self.draft.file_name().unwrap_or_default().encode_wide().collect();
         self.target.keeps_dates = find(&self.draft, &name).is_some_and(|f| f.has_date(date));
         self.target.since = fs::metadata(&self.to).map_or(u64::MAX, |m| m.creation_time());
+        if self.forks != Forks::Unknown {
+            // Many NAS keep such names to themselves, because they use them for the resource forks of Macs.
+            let test = self.to.join(OsString::from_wide(&FORK.encode_utf16().chain(name).collect::<Vec<_>>()));
+            let is_there = patiently(|| fs::rename(&self.draft, &test)).is_ok() && fs::metadata(&test).is_ok();
+            self.target.takes_forks = is_there && patiently(|| fs::rename(&test, &self.draft)).is_ok();
+            if !self.target.takes_forks {
+                let _ = fs::remove_file(&test);
+            }
+        }
         Ok(())
     }
 
@@ -889,8 +1028,12 @@ impl Copier<'_> {
         self.progress.status().current = path;
         let (mut needed, mut list) = (0u64, Vec::new());
         // What cannot be listed is noted later.
-        let _ = self.ask(|| items(from, &mut list))?;
-        let to = to.map(|t| Folder::new(t, self.target, None, &list));
+        let is_whole = self.ask(|| items(from, &mut list))?.is_ok();
+        let to = to.map(|t| Folder::new(t, self.target, None, &list, is_whole));
+        let mut forks = HashMap::new();
+        if self.forks == Forks::Listed && list.iter().any(|i| !i.folder) && self.losses(&self.question(from)) == 0 {
+            forks = self.forks_in(from)?.unwrap_or_default();
+        }
         let is_known = depth > 0 || has_lost_folders(&list);
         for item in list {
             self.go_on()?;
@@ -898,7 +1041,7 @@ impl Copier<'_> {
                 continue;
             }
             if item.folder {
-                let there = to.as_ref().map(|t| t.place(&item.name, "", None)).filter(|p| p.exists);
+                let there = to.as_ref().map(|t| t.place(&item, "", None)).filter(|p| p.exists);
                 needed = needed.saturating_add(self.count(&item.path, there.as_ref().map(|p| &*p.path), unit, depth + 1)?);
                 continue;
             }
@@ -906,31 +1049,48 @@ impl Copier<'_> {
                 let samples = if item.size < PIECE as u64 { &mut self.small } else { &mut self.samples };
                 samples.add(&item.path);
             }
-            let file = (item.size, item.modified);
-            let is_done = to.as_ref().is_some_and(|t| t.place(&item.name, "", Some(file)).is_same);
-            // One wrong size must not look as if there was no space for all the others.
-            let size = if item.size > self.capacity { 0 } else { item.size };
-            if !is_done && to.as_ref().is_none_or(|t| self.incomplete(&item, t, file).is_none()) {
-                needed = needed.saturating_add(size.next_multiple_of(unit));
+            let (copy, space) = self.expect(&item, to.as_ref(), unit);
+            needed = needed.saturating_add(space);
+            if let Some(&size) = forks.get(&item.name) {
+                needed = needed.saturating_add(self.expect(&item.fork(copy, size), to.as_ref(), unit).1);
             }
-            let work = if is_done { 0 } else { self.work(item.size) };
-            let mut s = self.progress.status();
-            s.all_files += 1;
-            s.all_bytes = s.all_bytes.saturating_add(size);
-            s.all = s.all.saturating_add(work);
         }
         if let Some(folder) = if is_known { None } else { lost_folders(from) } {
-            let there = to.as_ref().map(|t| t.place(&folder.name, "", None)).filter(|p| p.exists);
+            let there = to.as_ref().map(|t| t.place(&folder, "", None)).filter(|p| p.exists);
             needed = needed.saturating_add(self.count(&folder.path, there.as_ref().map(|p| &*p.path), unit, 1)?);
         }
         Ok(needed)
     }
 
+    /// Adds a file to what there is to do. Returns the name of its copy and the space it still needs.
+    fn expect(&self, item: &Item, to: Option<&Folder>, unit: u64) -> (Vec<u16>, u64) {
+        let there = to.map(|t| t.place(item, "", Some(item.file())));
+        let is_done = there.as_ref().is_some_and(|p| p.is_same);
+        let has_space = is_done || to.is_some_and(|t| self.incomplete(item, t, item.file()).is_some());
+        // One wrong size must not look as if there was no space for all the others.
+        let size = if item.size > self.capacity { 0 } else { item.size };
+        let work = if is_done { 0 } else { self.work(item.size) };
+        let mut s = self.progress.status();
+        *if item.is_fork { &mut s.all_forks } else { &mut s.all_files } += 1;
+        s.all_bytes = s.all_bytes.saturating_add(size);
+        s.all = s.all.saturating_add(work);
+        (there.map_or(item.name.clone(), |p| p.name), if has_space { 0 } else { size.next_multiple_of(unit) })
+    }
+
     // ---- folders ----
 
+    fn folder(&self, path: &Path, dates: Option<(u64, u64)>, list: &[Item], is_whole: bool) -> Rc<Folder> {
+        let folder = Folder::new(path, self.target, dates, list, is_whole);
+        if *path == self.to {
+            folder.take(self.draft.file_name().unwrap_or_default().encode_wide().collect(), &[]);
+        }
+        Rc::new(folder)
+    }
+
     fn copy_folder(&mut self, from: &Path, to: &Path, dates: Option<(u64, u64)>, depth: usize) -> Step {
-        let mut list = Vec::new();
+        let (mut list, mut is_whole) = (Vec::new(), true);
         if let Err(e) = self.ask(|| items(from, &mut list))? {
+            is_whole = false;
             if depth == 0 && list.is_empty() {
                 return Err(End::Unreadable(e));
             }
@@ -938,10 +1098,10 @@ impl Copier<'_> {
             let reason = if has_gaps { Reason::Gaps } else { Reason::Unreadable(code(&e)) };
             self.add(Problem { path: self.shown(from), folder: true, reason });
         }
-        let to = Rc::new(Folder::new(to, self.target, dates, &list));
-        if depth == 0 {
-            to.take(self.draft.file_name().unwrap_or_default().encode_wide().collect(), &[]);
+        if self.forks != Forks::Unknown && list.iter().any(|i| !i.folder) {
+            self.seen.push(Seen { from: from.into(), to: to.into(), dates, is_whole });
         }
+        let to = self.folder(to, dates, &list, is_whole);
         let is_known = depth > 0 || has_lost_folders(&list);
         for item in list {
             self.go_on()?;
@@ -971,7 +1131,7 @@ impl Copier<'_> {
             return Ok(Tried::Later(0));
         }
         self.progress.status().current = path;
-        let place = to.place(&item.name, "", None);
+        let place = to.place(item, "", None);
         if !place.exists
             && let Err(e) = fs::create_dir(&place.path)
         {
@@ -1024,25 +1184,24 @@ impl Copier<'_> {
     /// Copies a file from its beginning to its end. If that does not work, it has to wait. When it is its turn
     /// again, `known` says how much of its copy is right, and everything is tried to read the rest.
     fn copy_file(&mut self, item: &Item, to: &Folder, known: Option<u64>) -> Result<Tried, End> {
-        let path = self.shown(&item.path);
+        let path = self.name_of(item);
         let losses = self.losses(&path);
         let before = {
             let mut s = self.progress.status();
             s.current = path;
             s.done
         };
-        let file = (item.size, item.modified);
-        let there = to.place(&item.name, "", Some(file));
+        let there = to.place(item, "", Some(item.file()));
         let tried = if there.is_same {
             // It was compared when it got its name.
             to.take(there.name, &item.name);
-            self.count_file(item.size);
+            self.count_file(item, item.size);
             Tried::Known
         } else if losses >= MOST_LOSSES {
             self.unreadable(item, to, ERROR_NO_SUCH_DEVICE)?
         } else if let Some(known) = known {
             self.complete(item, to, known)?
-        } else if losses > 0 || item.size > self.capacity || self.incomplete(item, to, file).is_some() {
+        } else if losses > 0 || item.size > self.capacity || self.incomplete(item, to, item.file()).is_some() {
             Tried::Later(0)
         } else {
             self.copy_through(item, to)?
@@ -1055,24 +1214,26 @@ impl Copier<'_> {
         Ok(tried)
     }
 
-    fn count_file(&self, size: u64) {
+    fn count_file(&self, item: &Item, size: u64) {
         let mut s = self.progress.status();
-        s.files += 1;
+        *if item.is_fork { &mut s.forks } else { &mut s.files } += 1;
         (s.bytes, s.part) = (s.bytes + size, 0);
     }
 
     /// What earlier attempts could read of a file.
     fn incomplete(&self, item: &Item, to: &Folder, file: (u64, u64)) -> Option<Place> {
-        INCOMPLETE.iter().map(|mark| to.place(&item.name, mark, Some(file))).find(|p| p.is_same)
+        INCOMPLETE.iter().map(|mark| to.place(item, mark, Some(file))).find(|p| p.is_same)
     }
 
     /// Notes that a file cannot be read any more.
     fn unreadable(&mut self, item: &Item, to: &Folder, code: u32) -> Result<Tried, End> {
-        let Some(copy) = self.incomplete(item, to, (item.size, item.modified)) else {
+        let Some(copy) = self.incomplete(item, to, item.file()) else {
             return Ok(self.note(item, Reason::Unreadable(code)));
         };
-        let (size, mut pos, mut missing) = (item.size, 0, 0);
         let f = File::open(&copy.path);
+        // It has the size of the original, also if nobody knows that any more.
+        let size = f.as_ref().ok().and_then(|f| f.metadata().ok()).map_or(item.size, |m| m.len());
+        let (mut pos, mut missing) = (0, 0);
         while pos < size {
             self.go_on()?;
             let buf = self.buffer.bytes();
@@ -1107,29 +1268,34 @@ impl Copier<'_> {
     }
 
     /// Gives a copy its final name. Returns whether that worked.
-    fn rename(&mut self, item: &Item, old: &Path, about: &fs::Metadata, place: Place, to: &Folder) -> Result<bool, End> {
+    fn rename(&mut self, item: &Item, old: &Path, about: &About, place: Place, to: &Folder) -> Result<bool, End> {
         let path = place.path.clone();
         if let Err(e) = self.put(item, old, place, to) {
             self.check_target(code(&e), 0)?;
             self.note(item, Reason::NotWritten(code(&e)));
             return Ok(false);
         }
-        if about.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY) != 0 {
-            set_attributes(&path, about.file_attributes());
+        if about.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY) != 0 {
+            set_attributes(&path, about.attributes);
         }
         Ok(true)
     }
 
     fn copy_through(&mut self, item: &Item, to: &Folder) -> Result<Tried, End> {
         // Damaged files appear in their folder as well, so only opening them tells the truth.
-        let mut original = match self.ask(|| Original::open(&item.path))? {
+        let mut original = match self.ask(|| Original::open(&item.path, item.is_fork))? {
             Ok(o) => o,
             // Another attempt would not change this.
             Err(e) if is_about_the_file(code(&e)) || code(&e) == ERROR_FILE_CORRUPT => return self.unreadable(item, to, code(&e)),
             Err(_) => return Ok(Tried::Later(0)),
         };
         let about = original.about.clone();
-        let (size, date) = (about.len(), about.last_write_time());
+        let (size, date) = (about.size, about.modified);
+        if item.is_fork && size == 0 {
+            // There is none, or not any more.
+            to.drop_old_fork(item);
+            return Ok(Tried::Done);
+        }
         let draft = match patiently(|| File::create(&self.draft)).and_then(|f| f.set_len(size).map(|()| f)) {
             Ok(f) => f,
             Err(e) => return self.not_written(item, size, &e),
@@ -1142,11 +1308,11 @@ impl Copier<'_> {
             // Only what was compared may stay. The rest becomes zeros.
             is_kept = draft.set_len(right).and_then(|()| draft.set_len(size)).is_ok();
         }
-        set_dates(&draft, about.creation_time(), date);
+        set_dates(&draft, about.created, date);
         drop(draft);
         let draft = self.draft.clone();
         if is_kept {
-            let place = to.place(&item.name, INCOMPLETE[usize::from(text::german())], Some((size, date)));
+            let place = to.place(item, INCOMPLETE[usize::from(text::german())], Some((size, date)));
             is_kept = self.put(item, &draft, place, to).is_ok();
         }
         match how {
@@ -1158,12 +1324,12 @@ impl Copier<'_> {
             How::Different => return Ok(self.note(item, Reason::Different)),
             How::End(end) => return Err(end),
         }
-        let place = to.place(&item.name, "", Some((size, date)));
+        let place = to.place(item, "", Some((size, date)));
         if self.rename(item, &draft, &about, place, to)? {
-            if size >= PIECE as u64 || self.samples.list.is_empty() && size > 0 {
+            if !item.is_fork && (size >= PIECE as u64 || self.samples.list.is_empty() && size > 0) {
                 self.good = Some(item.path.clone());
             }
-            self.count_file(size);
+            self.count_file(item, size);
         }
         Ok(Tried::Done)
     }
@@ -1171,7 +1337,7 @@ impl Copier<'_> {
     /// Copies the contents into the draft and reads them again, one segment after the other. Also returns how much
     /// was compared.
     fn transfer(&mut self, from: &mut Original, to: &File, buffer: &mut [u8]) -> (u64, How) {
-        let (size, mut right, mut is_second) = (from.about.len(), 0, false);
+        let (size, mut right, mut is_second) = (from.about.size, 0, false);
         let check = match open_direct(&self.draft) {
             Ok(f) => f,
             Err(e) => return (0, How::NotWritten(e)),
@@ -1233,14 +1399,18 @@ impl Copier<'_> {
     /// Reads what is missing in the copy of a file. It has a mark in its name until it is complete, and at any
     /// time everything is in it that could be read so far.
     fn complete(&mut self, item: &Item, to: &Folder, known: u64) -> Result<Tried, End> {
-        let mut original = match self.ask(|| Original::open(&item.path))? {
+        let mut original = match self.ask(|| Original::open(&item.path, item.is_fork))? {
             Ok(o) => o,
             Err(e) => return self.unreadable(item, to, code(&e)),
         };
         let about = original.about.clone();
-        let (size, date) = (about.len(), about.last_write_time());
+        let (size, date) = (about.size, about.modified);
+        if item.is_fork && size == 0 {
+            to.drop_old_fork(item);
+            return Ok(Tried::Done);
+        }
         let mark = INCOMPLETE[usize::from(text::german())];
-        let copy = self.incomplete(item, to, (size, date)).unwrap_or_else(|| to.place(&item.name, mark, Some((size, date))));
+        let copy = self.incomplete(item, to, (size, date)).unwrap_or_else(|| to.place(item, mark, Some((size, date))));
         to.take(copy.name.clone(), &item.name);
         if copy.exists {
             set_attributes(&copy.path, 0);
@@ -1258,11 +1428,11 @@ impl Copier<'_> {
                 return self.not_written(item, size, &e);
             }
         };
-        set_dates(&f, about.creation_time(), date);
+        set_dates(&f, about.created, date);
         let mut missing = 0;
         let mut buffers = [Buffer::new(CHUNK), Buffer::new(CHUNK)];
         let how = self.patch(&mut original, &f, &copy.path, if copy.is_same { known } else { 0 }, &mut missing, &mut buffers);
-        set_dates(&f, about.creation_time(), date);
+        set_dates(&f, about.created, date);
         drop(f);
         let reason = match how {
             How::End(end) => return Err(end),
@@ -1272,14 +1442,14 @@ impl Copier<'_> {
             How::Complete if original.has_changed() => Reason::Unreadable(ERROR_SHARING_VIOLATION),
             How::Complete if missing == size && size > 0 => Reason::Unreadable(self.last_error),
             How::Complete if missing > 0 => {
-                set_attributes(&copy.path, about.file_attributes());
+                set_attributes(&copy.path, about.attributes);
                 let saved_as = String::from_utf16_lossy(&copy.name);
                 return Ok(self.note(item, Reason::Incomplete { missing, size, saved_as }));
             }
             How::Complete => {
-                let place = to.place(&item.name, "", Some((size, date)));
+                let place = to.place(item, "", Some((size, date)));
                 if self.rename(item, &copy.path, &about, place, to)? {
-                    self.count_file(size);
+                    self.count_file(item, size);
                 }
                 return Ok(Tried::Done);
             }
@@ -1290,7 +1460,7 @@ impl Copier<'_> {
 
     /// Fills the gaps in the copy of a file. What is missing in it is zeros.
     fn patch(&mut self, from: &mut Original, to: &File, path: &Path, known: u64, missing: &mut u64, buffers: &mut [Buffer; 2]) -> How {
-        let (size, mut pos) = (from.about.len(), known);
+        let (size, mut pos) = (from.about.size, known);
         // Parts in a row of which nothing could be read, how many of them are really on bad places, and how many are left out
         // because of that. If nobody knows where a part of the file is, that is certain at once. Only bad places take long.
         let (mut lost, mut slow, mut left_out) = (0u64, 0u64, 0u64);
@@ -1368,7 +1538,7 @@ impl Copier<'_> {
     /// Reads a part of a file and notes which pages could be read. If there is a bad place in it, smaller and
     /// smaller parts are tried. What cannot be read becomes zeros.
     fn read_part(&mut self, from: &mut Original, pos: u64, buf: &mut [u8], is_read: &mut [bool]) -> Result<io::Result<()>, End> {
-        let rest = (from.about.len() - pos).min(buf.len() as u64) as usize;
+        let rest = (from.about.size - pos).min(buf.len() as u64) as usize;
         let e = match self.read(from, pos, buf)? {
             Ok(n) if n >= rest => {
                 is_read.fill(true);
@@ -1410,6 +1580,94 @@ impl Copier<'_> {
             };
         }
         Ok(Ok(()))
+    }
+}
+
+/// Everything about resource forks. This comes after the files, because nothing is as important as the files themselves.
+impl Copier<'_> {
+    /// What it is called if the drive disappears over the question which files in a folder have a resource fork.
+    fn question(&self, folder: &Path) -> String {
+        self.name_of(&Item::all_forks(folder))
+    }
+
+    /// Asks that question. The answer also says how large the files for the resource forks are, or 0 if nobody knows that.
+    fn forks_in(&mut self, folder: &Path) -> Result<io::Result<HashMap<Vec<u16>, u64>>, End> {
+        self.progress.status().current = self.question(folder);
+        Ok(self.ask(|| forks::list(folder))?.map(|list| list.into_iter().collect()))
+    }
+
+    /// Copies the resource forks of all files.
+    fn copy_forks(&mut self) -> Step {
+        let seen = std::mem::take(&mut self.seen);
+        // If the drive has disappeared over such a question before, it has to wait again.
+        let is_dangerous = |f: &Seen| self.losses(&self.question(&f.from)) > 0;
+        let (last, first): (Vec<_>, Vec<_>) = seen.into_iter().partition(is_dangerous);
+        for list in [first, last] {
+            for folder in list {
+                self.go_on()?;
+                self.copy_forks_in(&folder)?;
+            }
+            self.copy_late_ones()?;
+        }
+        Ok(())
+    }
+
+    fn copy_forks_in(&mut self, folder: &Seen) -> Step {
+        let all = Item::all_forks(&folder.from);
+        if self.losses(&self.question(&folder.from)) >= MOST_LOSSES {
+            self.note(&all, Reason::Unreadable(ERROR_NO_SUCH_DEVICE));
+            return Ok(());
+        }
+        let forks = match self.forks_in(&folder.from)? {
+            Ok(forks) => forks,
+            Err(e) => {
+                self.note(&all, Reason::Unreadable(code(&e)));
+                return Ok(());
+            }
+        };
+        // Those from an earlier attempt may be out of date.
+        let is_there = |names: String| find(&folder.to.join(names), &[]).is_some();
+        if forks.is_empty() && (self.is_new || !is_there(format!("{FORK}*")) && !is_there(format!("*{}*", FORK_MARK[0]))) {
+            return Ok(());
+        }
+        let mut list = Vec::new();
+        let result = self.ask(|| items(&folder.from, &mut list))?;
+        if let Err(e) = &result
+            && folder.is_whole
+        {
+            // Otherwise, there is a note about this folder already.
+            self.note(&all, Reason::Unreadable(code(e)));
+        }
+        let to = self.folder(&folder.to, folder.dates, &list, result.is_ok());
+        let mut files = Vec::new();
+        // All files have their names now. What is at the place of a file or folder belongs to it.
+        for item in list {
+            if folder.from == self.from && self.is_unwanted(&item.name) {
+                continue;
+            }
+            let copy = to.place(&item, "", (!item.folder).then(|| item.file())).name;
+            to.take(copy.clone(), &item.name);
+            if !item.folder {
+                files.push((item, copy));
+            }
+        }
+        for (item, copy) in files {
+            self.go_on()?;
+            let size = forks.get(&item.name).copied();
+            let fork = item.fork(copy, size.unwrap_or(0));
+            if size.is_none() {
+                to.drop_old_fork(&fork);
+                continue;
+            }
+            if self.forks != Forks::Listed {
+                self.expect(&fork, Some(&to), 1);
+            }
+            if let Tried::Later(known) = self.copy_file(&fork, &to, None)? {
+                self.late.push(Late { item: fork, to: to.clone(), depth: 0, known });
+            }
+        }
+        to.set_dates();
+        Ok(())
     }
 }
 
@@ -1505,7 +1763,7 @@ fn carry_out(job: &Job, progress: &Progress) -> Outcome {
         to: folder.clone(),
         draft: folder.join(draft),
         capacity: capacity(&job.from),
-        target: Target { keeps_dates: true, since: u64::MAX },
+        target: Target { keeps_dates: true, since: u64::MAX, takes_forks: true },
         buffer: Buffer::new(CHUNK),
         good: None,
         samples: Samples::new(),
@@ -1515,15 +1773,19 @@ fn carry_out(job: &Job, progress: &Progress) -> Outcome {
         late: Vec::new(),
         problems: Vec::new(),
         left_out: false,
+        is_new,
+        forks: Forks::Unknown,
+        seen: Vec::new(),
     };
     *progress.status() = Status { counting: true, ..Status::default() };
     let end = if to.starts_with(&from) { End::Inside } else { all_steps(&mut c, &to, is_new).err().unwrap_or(End::Done) };
     let _ = patiently(|| fs::remove_file(&c.draft));
-    let (problems, left_out) = (c.problems, c.left_out);
-    let status = progress.now();
-    log!("copied {} files of {}, {} problems, {end:?}", status.files, status.all_files, problems.len());
-    let (doubt, files, bytes) = (progress.why_doubt(), status.files, status.bytes);
-    let mut outcome = Outcome { doubt, files, bytes, problems, ..Outcome::new(end, short(&folder)) };
+    let (problems, status) = (std::mem::take(&mut c.problems), progress.now());
+    let (files, forks) = (status.files, status.forks);
+    log!("copied {files} files of {} and {forks} resource forks, {} problems, {end:?}", status.all_files, problems.len());
+    let forks = (c.forks != Forks::Unknown).then_some(forks);
+    let (doubt, bytes) = (progress.why_doubt(), status.bytes);
+    let mut outcome = Outcome { doubt, files, forks, bytes, problems, ..Outcome::new(end, short(&folder)) };
     let is_done = matches!(outcome.end, End::Done);
     let mut name = job.name.clone();
     if is_done {
@@ -1539,7 +1801,7 @@ fn carry_out(job: &Job, progress: &Progress) -> Outcome {
         }
     }
     if is_done || status.again {
-        let text = report(job, &outcome, &status, &began, left_out);
+        let text = report(&c, &outcome, &status, &began);
         // On the system drive, people may only store files in folders of their own.
         for place in [&to, &long(&outcome.folder)] {
             let file = free_name(place, |n| t!("{name} (report{n}).txt", "{name} (Bericht{n}).txt"));
@@ -1562,10 +1824,11 @@ fn all_steps(c: &mut Copier, to: &Path, is_new: bool) -> Step {
     if let Err(e) = fs::read_dir(&c.from) {
         return Err(End::Unreadable(e));
     }
+    let (from, folder) = (c.from.clone(), c.to.clone());
+    c.forks = c.ask(|| forks::what_is_known(&from))?.unwrap_or(Forks::Elsewhere);
     if !is_new {
         c.prepare()?;
     }
-    let (from, folder) = (c.from.clone(), c.to.clone());
     let (_, unit) = space(to).unwrap_or((0, PAGE as u64));
     let needed = c.count(&from, (!is_new).then_some(&folder), unit, 0)?;
     if let Some((free, _)) = space(to)
@@ -1582,7 +1845,8 @@ fn all_steps(c: &mut Copier, to: &Path, is_new: bool) -> Step {
         (s.counting, s.current) = (false, String::new());
     }
     c.copy_folder(&from, &folder, None, 0)?;
-    c.copy_late_ones()
+    c.copy_late_ones()?;
+    c.copy_forks()
 }
 
 // ---- the report ----
@@ -1648,7 +1912,44 @@ pub fn files(n: u64) -> String {
     if n == 1 { t!("1 file", "1 Datei") } else { let n = text::number(n); t!("{n} files", "{n} Dateien") }
 }
 
-fn report(job: &Job, o: &Outcome, s: &Status, began: &str, left_out: bool) -> String {
+/// What the user should know about resource forks, if there are any.
+fn about_forks(c: &Copier, o: &Outcome, s: &Status) -> String {
+    let is_done = matches!(o.end, End::Done);
+    let is_about_them = |p: &Problem| p.path.contains(&t!("(resource fork", "(Resource Fork"));
+    if c.forks == Forks::Unknown {
+        return t!(
+            "- The second part of some old Mac files, the resource fork, is not part of the copy.\n",
+            "- Der zweite Teil mancher alten Mac-Dateien, der Resource Fork, gehört nicht zur Kopie.\n",
+        );
+    }
+    if s.all_forks.max(s.forks) == 0 && !o.problems.iter().any(is_about_them) {
+        // Not every drive knows before the end whether there are any.
+        return match c.forks {
+            Forks::Elsewhere if !is_done => t!(
+                "- Some old Mac files have a second part, the resource fork. If there are any, they come after all the files.\n",
+                "- Manche alten Mac-Dateien haben einen zweiten Teil, den Resource Fork. Falls es welche gibt, kommen sie nach allen Dateien.\n",
+            ),
+            _ => String::new(),
+        };
+    }
+    let n = text::number(s.forks);
+    let name = t!("Font", "Schrift");
+    let right = format!("{FORK}{name}");
+    let (name, hint) = if c.target.takes_forks {
+        (right, String::new())
+    } else {
+        let name = name + FORK_MARK[usize::from(text::german())];
+        (name, t!(" macOS only finds it under the name \"{right}\".", " macOS findet ihn nur unter dem Namen „{right}“."))
+    };
+    let rest = if is_done { String::new() } else { t!(" They come after all the files, so some may still be missing.", " Sie kommen nach allen Dateien, deshalb fehlen vielleicht noch welche.") };
+    t!(
+        "- Resource forks: {n}.{rest} That is a second part of a file. Old Macs kept a lot in it, for example all of a font. So the file itself can be empty. The resource fork is a hidden file next to the copy. For \"Font\", it is called \"{name}\".{hint} Always keep both together.\n",
+        "- Resource Forks: {n}.{rest} Das ist ein zweiter Teil einer Datei. Alte Macs haben viel darin gespeichert, zum Beispiel ganze Schriften. Die Datei selbst kann deshalb leer sein. Der Resource Fork liegt als versteckte Datei neben der Kopie. Bei „Schrift“ heißt sie „{name}“.{hint} Beide gehören immer zusammen.\n",
+    )
+}
+
+fn report(c: &Copier, o: &Outcome, s: &Status, began: &str) -> String {
+    let job = c.job;
     let (from, folder, now) = (job.from.display(), o.folder.display(), log::now());
     let (name, copied, bytes) = (&job.name, files(o.files), text::size(o.bytes));
     let mut out = t!(
@@ -1676,9 +1977,10 @@ fn report(job: &Job, o: &Outcome, s: &Status, began: &str, left_out: bool) -> St
     if let Some(remark) = &job.remark {
         out += &format!("- {remark}\n");
     }
+    out += &about_forks(c, o, s);
     out += &t!(
-        "- Owners, permissions and tags of the Mac are not part of the copy. Neither is the second part of some old Mac files, the resource fork.\n",
-        "- Besitzer, Rechte und Etiketten vom Mac gehören nicht zur Kopie, und auch nicht der zweite Teil mancher alten Mac-Dateien, der Resource Fork.\n",
+        "- Owners, permissions and tags of the Mac are not part of the copy.\n",
+        "- Besitzer, Rechte und Etiketten vom Mac gehören nicht zur Kopie.\n",
     );
     if o.doubt.is_some() && o.folder.join(LOST).is_dir() {
         out += &t!(
@@ -1686,7 +1988,7 @@ fn report(job: &Job, o: &Outcome, s: &Status, began: &str, left_out: bool) -> St
             "- In „{LOST}“ liegen Ordner, die ihren Namen und ihren Platz verloren haben.\n",
         );
     }
-    if left_out {
+    if c.left_out {
         out += &t!(
             "- The index that macOS makes for its search was left out.\n",
             "- Das Verzeichnis, das macOS für seine Suche anlegt, wurde weggelassen.\n",
@@ -1734,15 +2036,16 @@ mod tests {
             path: name.into(),
             name: name.encode_utf16().collect(),
             folder: false,
+            is_fork: false,
             size: 1,
             modified: OLDEST,
             created: 0,
             attributes: 0,
         };
         let list = ["Bild.jpg", "Bild (damaged).jpg", "Bild⁽2⁾.jpg"].map(item);
-        let target = Target { keeps_dates: true, since: 0 };
-        let folder = Folder::new(Path::new("C:\\gibt es nicht"), target, None, &list);
-        let name = |mark: &str| String::from_utf16(&folder.place(&list[0].name, mark, Some((1, OLDEST))).name).unwrap();
+        let target = Target { keeps_dates: true, since: 0, takes_forks: true };
+        let folder = Folder::new(Path::new("C:\\gibt es nicht"), target, None, &list, true);
+        let name = |mark: &str| String::from_utf16(&folder.place(&list[0], mark, Some((1, OLDEST))).name).unwrap();
         assert_eq!((name(""), name(" (damaged)"), name(" (x)")), ("Bild.jpg".into(), "Bild (damaged)⁽2⁾.jpg".into(), "Bild (x).jpg".into()));
         // What belongs to one file is not for the next one.
         folder.take("Bild (x).jpg".encode_utf16().collect(), &list[1].name);

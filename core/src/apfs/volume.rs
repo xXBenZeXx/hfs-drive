@@ -5,6 +5,7 @@ use super::container::{Container, Header, date};
 use super::names::LENGTH_BITS;
 use super::rescue::Rescue;
 use super::tree::{ObjectMap, Record, Tree};
+use crate::apple_double::FinderInfo;
 use crate::bytes::*;
 use crate::crypt::{Key, UNIT};
 use crate::decmpfs::{self, Compressed, Fork};
@@ -49,6 +50,8 @@ pub(super) const PREVIOUS_SIZE: u8 = 5;
 /// The same for a file that became shorter: some of what is behind its end may still be there.
 pub(super) const BEING_SHORTENED: u64 = 0x80;
 
+pub(super) const HAS_RESOURCE_FORK: u64 = 0x4000;
+pub(super) const NO_RESOURCE_FORK: u64 = 0x8000;
 pub(super) const UNCOMPRESSED_SIZE_KNOWN: u64 = 0x40000;
 
 // Marks from the Mac, as in its <sys/stat.h>.
@@ -122,7 +125,9 @@ pub struct Inode {
     pub accessed: u64,
     mode: u16,
     marks: u32,
-    finder: u16,
+    pub(super) finder: FinderInfo,
+    /// Whether it has a resource fork, if somebody has noted that.
+    has_fork: Option<bool>,
     /// Size of the contents, and of the space they take up.
     pub size: u64,
     pub allocated: u64,
@@ -146,7 +151,7 @@ impl Inode {
         self.mode & 0o170000 == 0o120000
     }
     pub fn is_hidden(&self) -> bool {
-        self.marks & HIDDEN != 0 || self.finder & INVISIBLE != 0
+        self.marks & HIDDEN != 0 || be16(&self.finder, 8) & INVISIBLE != 0
     }
     /// Must not be changed.
     pub fn is_locked(&self) -> bool {
@@ -175,6 +180,7 @@ impl Inode {
         if v.len() < 92 {
             return Err(damaged("impossible description of a file"));
         }
+        let flags = le64(v, 48);
         let mut inode = Inode {
             id,
             parent: le64(v, 0),
@@ -185,11 +191,12 @@ impl Inode {
             accessed: date(le64(v, 40)),
             mode: le16(v, 80),
             marks: le32(v, 68),
-            finder: 0,
+            finder: [0; 32],
+            has_fork: if flags & NO_RESOURCE_FORK != 0 { Some(false) } else { (flags & HAS_RESOURCE_FORK != 0).then_some(true) },
             size: 0,
             allocated: 0,
-            is_unfinished: le64(v, 48) & BEING_SHORTENED != 0,
-            unpacked: (le64(v, 48) & UNCOMPRESSED_SIZE_KNOWN != 0).then(|| le64(v, 84)),
+            is_unfinished: flags & BEING_SHORTENED != 0,
+            unpacked: (flags & UNCOMPRESSED_SIZE_KNOWN != 0).then(|| le64(v, 84)),
             names: le32(v, 56),
         };
         if v.len() < 96 {
@@ -205,7 +212,7 @@ impl Inode {
             let Some(field) = v.get(at..at + len) else { return Err(damaged("impossible field")) };
             match e[0] {
                 CONTENTS if len >= 16 => (inode.size, inode.allocated) = (le64(field, 0), le64(field, 8)),
-                FINDER_INFO if len >= 10 => inode.finder = be16(field, 8),
+                FINDER_INFO => inode.finder.iter_mut().zip(field).for_each(|(to, from)| *to = *from),
                 PREVIOUS_SIZE if len >= 8 => previous = Some(le64(field, 0)),
                 _ => {}
             }
@@ -341,6 +348,13 @@ pub enum Attribute {
 }
 
 impl Attribute {
+    pub(super) fn into_fork(self) -> Box<dyn Fork> {
+        match self {
+            Attribute::Small(b) => Box::new(b),
+            Attribute::Large(s) => Box::new(s),
+        }
+    }
+
     fn bytes(self) -> Result<Vec<u8>> {
         match self {
             Attribute::Small(b) => Ok(b),
@@ -701,7 +715,9 @@ impl Volume {
         Ok((out, is_whole))
     }
 
-    pub fn attribute(&self, id: u64, name: &str) -> Result<Option<Attribute>> {
+    /// What the tree has under the name of an attribute: whether its contents are somewhere else, and then the contents or
+    /// where to find them.
+    fn description(&self, id: u64, name: &str) -> Result<Option<(bool, Vec<u8>)>> {
         const LARGE: u16 = 1;
         let mut found = None;
         let can_be_missing = self.each(id, ATTRIBUTE, |k, v| {
@@ -713,15 +729,40 @@ impl Volume {
             }
             Ok(())
         })?;
-        Ok(match found {
-            None if can_be_missing => return Err(damaged("an attribute can be missing")),
+        match found {
+            None if can_be_missing => Err(damaged("an attribute can be missing")),
+            Some((true, data)) if data.len() < 16 => Err(damaged("impossible attribute")),
+            found => Ok(found),
+        }
+    }
+
+    pub fn attribute(&self, id: u64, name: &str) -> Result<Option<Attribute>> {
+        Ok(match self.description(id, name)? {
             None => None,
             Some((false, data)) => Some(Attribute::Small(data)),
-            Some((true, data)) if data.len() >= 16 => {
-                Some(Attribute::Large(self.stream(le64(&data, 0), le64(&data, 8))?))
-            }
-            Some(_) => return Err(damaged("impossible attribute")),
+            Some((true, data)) => Some(Attribute::Large(self.stream(le64(&data, 0), le64(&data, 8))?)),
         })
+    }
+
+    /// The size of the resource fork of a file, or 0 if it has none. macOS also puts the contents of compressed files there, but
+    /// that is not one. This does not look for the contents, which can be anywhere on the disk.
+    pub fn resource_size(&self, inode: &Inode) -> Result<u64> {
+        if !inode.is_ordinary_file() || inode.marks & COMPRESSED != 0 || inode.has_fork == Some(false) {
+            return Ok(0);
+        }
+        Ok(match self.description(inode.id, RESOURCE_FORK) {
+            // Something is missing in the tree. The file still knows whether that can have been a resource fork.
+            Ok(None) | Err(Error::Corrupt(_)) if self.rescue.is_some() && inode.has_fork == Some(true) => {
+                return Err(damaged("a resource fork is lost"));
+            }
+            Err(Error::Corrupt(_)) if self.rescue.is_some() => 0,
+            found => found?.map_or(0, |(is_large, data)| if is_large { le64(&data, 8) } else { data.len() as u64 }),
+        })
+    }
+
+    /// The resource fork of a file, if it has one.
+    pub fn resource_fork(&self, inode: &Inode) -> Result<Option<Box<dyn Fork>>> {
+        if self.resource_size(inode)? == 0 { Ok(None) } else { Ok(self.attribute(inode.id, RESOURCE_FORK)?.map(Attribute::into_fork)) }
     }
 
     /// Reads where a part of some contents is.
@@ -788,10 +829,9 @@ impl Volume {
     }
 
     pub fn unpacked(&self, inode: &Inode) -> Result<Compressed> {
-        Compressed::new(&self.compression(inode.id)?, || match self.attribute(inode.id, RESOURCE_FORK)? {
-            Some(Attribute::Large(s)) => Ok(Box::new(s)),
-            Some(Attribute::Small(b)) => Ok(Box::new(b)),
-            None => Err(damaged("the contents of a compressed file are missing")),
+        Compressed::new(&self.compression(inode.id)?, || {
+            let fork = self.attribute(inode.id, RESOURCE_FORK)?;
+            Ok(fork.ok_or_else(|| damaged("the contents of a compressed file are missing"))?.into_fork())
         })
     }
 }

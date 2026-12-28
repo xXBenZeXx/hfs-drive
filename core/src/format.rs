@@ -3,6 +3,7 @@
 //! Records are kept as raw bytes with accessors on top. That way fields this program
 //! does not know survive a change untouched.
 
+use crate::apple_double::FinderInfo;
 use crate::bytes::*;
 use crate::error::{Error, Result};
 
@@ -424,6 +425,9 @@ impl Record {
     pub fn set_finder_flags(&mut self, v: u16) {
         put_be16(&mut self.raw, 56, v)
     }
+    pub fn finder_info(&self) -> FinderInfo {
+        std::array::from_fn(|i| self.raw[48 + i])
+    }
     /// Number of subfolders, only kept if [`FLAG_HAS_FOLDER_COUNT`] is set.
     pub fn folder_count(&self) -> u32 {
         be32(&self.raw, 84)
@@ -441,6 +445,11 @@ impl Record {
     pub fn set_fork(&mut self, kind: ForkKind, d: &ForkData) {
         let o = fork_offset(kind);
         d.write(&mut self.raw[o..o + FORK_SIZE])
+    }
+
+    /// Size of the resource fork. macOS also puts the contents of compressed files there, but that is not one.
+    pub fn resource_size(&self) -> u64 {
+        if self.is_compressed() { 0 } else { self.fork(ForkKind::Resource).size }
     }
 
     pub fn is_hidden(&self) -> bool {

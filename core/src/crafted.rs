@@ -361,6 +361,7 @@ fn special_things_can_be_changed_safely() {
 fn use_everything(fs: &FileSystem, folder: &str, depth: u32) {
     let Ok((h, _)) = fs.open(&w(&format!("{folder}\\"))) else { return };
     let list = fs.list(&h).map(|l| l.entries).unwrap_or_default();
+    let _ = fs.resource_forks(&h);
     let _ = fs.close(h);
     for e in list.iter().take(300) {
         let path = format!("{folder}\\{}", s(&e.name));
@@ -370,6 +371,7 @@ fn use_everything(fs: &FileSystem, folder: &str, depth: u32) {
             let mut buf = vec![0; 100_000];
             let _ = fs.read(&h, 0, &mut buf);
             let _ = fs.read(&h, info.size.saturating_sub(1000), &mut buf);
+            let _ = fs.resource_fork(&h).map(|f| f.map(|f| (f.read(0, &mut buf), f.read(f.size().saturating_sub(1000), &mut buf))));
             let _ = fs.close(h);
         }
     }

@@ -67,7 +67,8 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - On a drive of Time Machine, you choose one of the backups. Each of them shows all files of that time, so a copy of all backups would need very much space. If there are other files next to the backups, you can also copy only those.
 - Mac drives can have two names in a folder that only differ in upper and lower case, such as "a.txt" and "A.txt". On the PC, one of them gets a number.
 - The copy is not encrypted, even if the Mac drive is.
-- The index that macOS makes for its search is left out. What the next section says about files applies to the copies as well.
+- The second part that some old Mac files have, the resource fork, becomes a hidden file next to the copy. These parts come after all the files, so nothing about them can harm the files if a drive is failing. See [Files](#files).
+- The index that macOS makes for its search is left out. What the section about files says applies to the copies as well.
 - If the list of files on the drive itself is damaged, everything that is left of it is copied. The report names the folders in which something may be missing.
 
 ## Damaged drives
@@ -77,7 +78,7 @@ Every drive has a list of all its files. If a part of it is damaged or cannot be
 - HFS Drive notices the damage when somebody opens a folder or file that it concerns. A message tells you about it. From then on, the drive can only be read. Files that programs are just writing to can still be finished.
 - Choose "Copy everything" first. The report lists what is missing. After that, First Aid in Disk Utility on a Mac can try to repair the drive. As soon as it has changed the drive, HFS Drive can write to it again.
 - A folder that has lost its entry in the list still has its contents. Mostly it gets its name and its place back. If nobody knows them any more, it is in the folder "lost+found" on the top level, with a number instead of its name.
-- Of some files, only the name is left. They appear in their folder, but they cannot be opened. In rare cases, a damaged file looks like an empty one, and nothing on the drive tells the difference.
+- Of some files, only the name is left. They appear in their folder, but they cannot be opened. In rare cases, a damaged file looks like an empty one, or like one without a resource fork, and nothing on the drive tells the difference.
 - Of a large file, sometimes only a part is lost. "Copy everything" saves the rest with "(incomplete)" in its name. Other programs get an error when they reach the part that is lost.
 - If the part of a drive with the newest changes cannot be read, HFS Drive shows the state before them and tells you. Files that were changed last may be missing or old then. This can happen with HFS+ if the drive was not ejected and its journal is damaged, and with APFS if its newest state is.
 - The Explorer does not say that something is missing in a folder. Other programs get an error after the last file, so that a copy does not look complete by mistake.
@@ -87,7 +88,9 @@ Every drive has a list of all its files. If a part of it is damaged or cannot be
 ## Files
 
 - Characters that Windows does not allow in names appear as similar wide characters, such as ？ for ?. The names on the drive stay the same.
-- Some old Mac files, such as fonts and clippings, keep their contents in a second part called the resource fork. This part is not copied. It also holds most of the programs from the time before Mac OS X, so they often appear with 0 bytes.
+- Some old Mac files, such as fonts and clippings, keep their contents in a second part called the resource fork. It also holds most of the programs from the time before Mac OS X. Windows cannot show this part, so such files often appear with 0 bytes, and the Explorer does not copy it.
+- "Copy everything" saves the resource fork in a hidden file next to the copy. For "Font", it is called "._Font". macOS uses the same names and the same format, AppleDouble, on drives that have no place for resource forks. The type of the original and the program it belongs to are in there as well. For files without a resource fork, they are not kept. Always keep both files together.
+- Many NAS do not accept names that begin with "._". There, the hidden file is called "Font (resource fork)". macOS only finds it under the name "._Font".
 - Owners and permissions from the Mac have no effect.
 - Links to folders appear as small text files with the target in them.
 - Files that macOS has compressed can be read normally. The only exception is the LZBITMAP method.
@@ -127,6 +130,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - **Virtual Macs with macOS 15 and 26, with 0.9.0:** Apple's own checker found nothing wrong after writing to APFS, with and without encryption. macOS read all files correctly, and Windows and macOS could take turns. This includes drives that a Mac has encrypted later or decrypted again.
 - **Disk images that were made on Macs, with 0.7.0:** They were read correctly.
 - **Old HFS, with 0.10.0:** Only with disk images. 765 files on disks from a Mac, an Apple IIGS and Linux were the same as what another program reads from them.
+- **Resource forks, with the version after 0.11.0:** Only with disk images, and not yet with a Mac. On 17 images, most of them made by Macs, 7-Zip and hfsutils found the same resource forks. In thousands of images that were broken on purpose, missing ones were noted, except in the rare case described in [Damaged drives](#damaged-drives). Copying to a Samba server worked, also if it does not accept names that begin with "._".
 - **Damaged drives, with 0.11.0:** Only with thousands of disk images that were broken on purpose. Files either had the right contents or led to an error. On a badly damaged HFS+ drive, files that were deleted earlier can appear again. 21 intact volumes, most of them made by Macs, were never called damaged.
 
 **Not tested yet**
@@ -138,7 +142,8 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - older Mac drives encrypted with FileVault
 - a real disk from before 1998
 - a drive that is really damaged or failing
-- "Copy everything" to a drive with FAT32 or exFAT
+- whether macOS puts the resource forks from a copy together with their files again
+- "Copy everything" to a drive with FAT32 or exFAT, or to a real NAS
 
 ## Building
 

@@ -67,8 +67,6 @@ const SPECIAL: u64 = !(0x8 | WAS_CLONED | 0x20 | 0x40 | BEING_SHORTENED | HAS_FI
 const WAS_CLONED: u64 = 0x10;
 const HAS_FINDER_INFO: u64 = 0x100;
 const SPARSE: u64 = 0x200;
-const HAS_RESOURCE_FORK: u64 = 0x4000;
-const NO_RESOURCE_FORK: u64 = 0x8000;
 
 // Additional fields of a file, and of an entry in a folder.
 const NAME_FIELD: u8 = 4;

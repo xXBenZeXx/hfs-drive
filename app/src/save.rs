@@ -464,9 +464,17 @@ fn show_end(job: &Job, o: &Outcome, s: &Status) -> Next {
     let retry = || (AGAIN, t!("Try again", "Noch einmal versuchen"), String::new());
     let other = || (OTHER, t!("Choose another folder", "Anderen Ordner auswählen"), String::new());
     let report = || (REPORT, t!("Open the report", "Bericht öffnen"), String::new());
-    // If the drive is not there any more, nobody knows how much there is.
-    let mut later = if s.all_files > 0 { t!("{done} of {all} are done. ", "{done} von {all} sind fertig. ") } else { String::new() };
-    if o.report.is_some() {
+    let so_far = match s.all_files {
+        // If the drive is not there any more, nobody knows how much there is.
+        0 => String::new(),
+        n if n == s.files => t!(
+            "All files are done. Only resource forks may be missing, a second part of some old Mac files. ",
+            "Alle Dateien sind fertig. Es fehlen höchstens noch Resource Forks, ein zweiter Teil mancher alten Mac-Dateien. ",
+        ),
+        _ => t!("{done} of {all} are done. ", "{done} von {all} sind fertig. "),
+    };
+    let mut later = so_far.clone();
+    if o.report.is_some() && s.files != s.all_files {
         later += &t!("The others are listed in the report. ", "Die übrigen stehen im Bericht. ");
     }
     later += &t!(
@@ -542,9 +550,9 @@ fn show_end(job: &Job, o: &Outcome, s: &Status) -> Next {
         }
         End::Full => {
             d.headline = t!("There is no space left", "Es ist kein Platz mehr");
-            d.text = t!(
-                "{done} of {all} are done. Make some space on the drive the copies are on, then it can go on.",
-                "{done} von {all} sind fertig. Wenn auf dem Laufwerk mit den Kopien wieder Platz ist, geht es weiter.",
+            d.text = so_far + &t!(
+                "Make some space on the drive the copies are on, then it can go on.",
+                "Wenn auf dem Laufwerk mit den Kopien wieder Platz ist, geht es weiter.",
             );
             d.choices.push(go_on());
         }

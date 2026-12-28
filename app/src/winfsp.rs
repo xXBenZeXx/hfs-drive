@@ -24,6 +24,8 @@ pub mod flag {
     pub const READ_ONLY_VOLUME: u32 = 1 << 9;
     pub const PASS_FILE_NAME: u32 = 1 << 13;
     pub const FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
+    /// Programs can send requests that only this one knows.
+    pub const DEVICE_CONTROL: u32 = 1 << 15;
     /// Callbacks get the context of the handle. Otherwise all handles of a file share one.
     pub const CONTEXT_PER_HANDLE: u32 = 1 << 16;
 }
@@ -171,7 +173,7 @@ pub struct Interface {
     pub reparse_points: [Unused; 4],
     pub get_stream_info: Unused,
     pub get_dir_info_by_name: unsafe extern "system" fn(Fs, Ctx, *const u16, *mut DirInfo) -> NTSTATUS,
-    pub control: Unused,
+    pub control: unsafe extern "system" fn(Fs, Ctx, u32, *const u8, u32, *mut u8, u32, *mut u32) -> NTSTATUS,
     pub set_delete: Unused,
     pub create_ex: Unused,
     pub overwrite_ex: Unused,

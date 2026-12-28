@@ -72,6 +72,8 @@ pub struct Item {
     pub marks: u32,
     /// Marks of the Finder.
     pub finder: u16,
+    /// The type of a file, and the program it belongs to.
+    pub kind: [u8; 8],
     /// Created, modified, changed and accessed, in nanoseconds since 1970.
     pub dates: [u64; 4],
     /// Newer versions of macOS note the real size of a compressed file here.
@@ -143,6 +145,7 @@ impl Volume {
             parts: Vec::new(),
             marks: 0,
             finder: 0,
+            kind: [0; 8],
             // 2 January 2024 and the three days after it.
             dates: [0, 1, 2, 3].map(|d| (1_704_200_000 + d * 86_400) * 1_000_000_000 + 500),
             unpacked: None,
@@ -530,8 +533,9 @@ impl Container {
             let name = &v.names.iter().find(|n| n.2 == i.id).unwrap().1;
             let mut fields = vec![(4u8, 2u8, [name.as_bytes(), &[0]].concat())];
             let (size, used, holes) = if i.mode == FILE { streams[&i.stream] } else { (0, 0, 0) };
-            if i.finder != 0 {
+            if i.finder != 0 || i.kind != [0; 8] {
                 let mut info = vec![0u8; 32];
+                info[..8].copy_from_slice(&i.kind);
                 info[8..10].copy_from_slice(&i.finder.to_be_bytes());
                 fields.push((7, 0, info));
             }

@@ -3,6 +3,7 @@
 use crate::apfs::container::Container as ApfsContainer;
 use crate::apfs::files as apfs;
 use crate::apfs::shared::Shared;
+use crate::apple_double::AppleDouble;
 use crate::corestorage::CoreStorage;
 use crate::crypt::Key;
 use crate::device::{BlockDevice, SameDisk, SubDevice};
@@ -393,6 +394,22 @@ impl FileSystem {
     /// Reads up to the end of the file and returns the number of bytes.
     pub fn read(&self, h: &Handle, off: u64, buf: &mut [u8]) -> Result<usize> {
         call!(self, h, read, off, buf)
+    }
+
+    /// Whether the list of files says which of them have a resource fork. Otherwise, more has to be read from the disk for that.
+    pub fn lists_resource_forks(&self) -> bool {
+        !matches!(self, FileSystem::Apfs(..))
+    }
+
+    /// Names of the files in a folder that have a resource fork, and the size of the file it becomes, see [`AppleDouble`].
+    /// No size means that something is wrong with the file. Then only an attempt can tell whether there is one.
+    pub fn resource_forks(&self, h: &Handle) -> Result<Vec<(Vec<u16>, Option<u64>)>> {
+        call!(self, h, resource_forks)
+    }
+
+    /// The resource fork of a file, if it has one.
+    pub fn resource_fork(&self, h: &Handle) -> Result<Option<AppleDouble>> {
+        call!(self, h, resource_fork)
     }
 
     // ---- writing ----

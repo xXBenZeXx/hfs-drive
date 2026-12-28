@@ -1,5 +1,6 @@
 //! A mounted volume. Translates between WinFsp and the file system.
 
+use crate::forks;
 use crate::mountmgr;
 use crate::win::{self, chars, wide};
 use crate::winfsp::{self, Api, DirInfo, FileInfo, Interface, OpenFileInfo, RawFileSystem, VolumeParams, flag, valid};
@@ -150,6 +151,7 @@ struct Open {
     listing: UnsafeCell<*mut c_void>,
     /// Something is missing in it.
     has_gaps: AtomicBool,
+    forks: forks::Known,
     /// Counted in `Shared::in_use`.
     counted: AtomicBool,
 }
@@ -320,7 +322,7 @@ unsafe fn finish_open(
             s.in_use.fetch_add(1, Ordering::Relaxed);
         }
         let (listing, has_gaps) = (UnsafeCell::new(null_mut()), AtomicBool::new(false));
-        let open = Open { handle: h, listing, has_gaps, counted: AtomicBool::new(counted) };
+        let open = Open { handle: h, listing, has_gaps, forks: Default::default(), counted: AtomicBool::new(counted) };
         *ctx = Box::into_raw(Box::new(open)).cast();
         lock(&s.open).insert(*ctx as usize);
     }
@@ -625,6 +627,28 @@ unsafe extern "system" fn get_dir_info_by_name(fs: Fs, ctx: Ctx, name: *const u1
     })
 }
 
+/// Requests that belong to no other function. Only HFS Drive itself sends some, see [`forks`].
+unsafe extern "system" fn control(
+    fs: Fs,
+    ctx: Ctx,
+    request: u32,
+    input: *const u8,
+    input_len: u32,
+    out: *mut u8,
+    len: u32,
+    done: *mut u32,
+) -> NTSTATUS {
+    guard(fs, |s| unsafe {
+        s.used.store(true, Ordering::Relaxed);
+        let o = opened(ctx);
+        let input = if input_len == 0 { &[] } else { std::slice::from_raw_parts(input, input_len as usize) };
+        let out = if len == 0 { &mut [] } else { std::slice::from_raw_parts_mut(out, len as usize) };
+        let n = forks::answer(&s.fs, &o.handle, &o.forks, request, input, out)?;
+        *done = n.ok_or(Status::Code(STATUS_INVALID_DEVICE_REQUEST))? as u32;
+        Ok(())
+    })
+}
+
 unsafe extern "system" fn dispatcher_stopped(fs: Fs, normally: u8) {
     if normally == 0 {
         guard(fs, |s| {
@@ -657,7 +681,7 @@ static INTERFACE: Interface = Interface {
     reparse_points: [0; 4],
     get_stream_info: 0,
     get_dir_info_by_name,
-    control: 0,
+    control,
     set_delete: 0,
     create_ex: 0,
     overwrite_ex: 0,
@@ -701,7 +725,7 @@ fn volume_params(fs: &FileSystem, sector: u32) -> VolumeParams {
     let sector = sector.clamp(512, 4096).min(fs.block_size().max(512));
     let writable = fs.read_only().is_none();
     let mut flags =
-        flag::CASE_PRESERVED_NAMES | flag::UNICODE_ON_DISK | flag::PASS_FILE_NAME | flag::CONTEXT_PER_HANDLE;
+        flag::CASE_PRESERVED_NAMES | flag::UNICODE_ON_DISK | flag::PASS_FILE_NAME | flag::DEVICE_CONTROL | flag::CONTEXT_PER_HANDLE;
     if fs.is_case_sensitive() {
         flags |= flag::CASE_SENSITIVE_SEARCH;
     }
