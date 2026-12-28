@@ -4,7 +4,7 @@ An open source alternative to MacDrive, and to HFS+ for Windows and APFS for Win
 
 **[Download the setup](https://github.com/xXBenZeXx/hfs-drive/releases/latest)**
 
-![A Mac drive in the Explorer, and the menu of HFS Drive with the commands Open, Copy everything, Allow writing and Eject](docs/screenshot.png)
+![A Mac drive in the Explorer, and the menu of HFS Drive with the commands Open, Copy everything, Check drive, Allow writing and Eject](docs/screenshot.png)
 
 ## What it can do
 

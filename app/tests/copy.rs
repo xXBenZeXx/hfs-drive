@@ -243,10 +243,15 @@ impl Mac {
     }
     fn of(fs: FileSystem, dev: Option<Arc<Weak>>) -> Mac {
         let mut drive = Drive::new(fs, 512).expect("WinFsp has to be installed");
-        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = unsafe { GetLogicalDrives() };
-        let mut free = ('D'..='Z').rev().filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0);
-        let letter = free.find(|&c| drive.assign(c, false).is_ok()).expect("a free drive letter");
+        let mut find = || {
+            let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = unsafe { GetLogicalDrives() };
+            let mut free = ('D'..='Z').rev().filter(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0);
+            free.find(|&c| drive.assign(c, false).is_ok())
+        };
+        // With many tests at the same time, there can be none for a moment.
+        let mut attempts = (0..300).map(|n| std::thread::sleep(Duration::from_millis(if n == 0 { 0 } else { 200 })));
+        let letter = attempts.find_map(|()| find()).expect("a free drive letter");
         Mac { dev, drive: Some(drive), root: format!("{letter}:\\").into() }
     }
     /// A drive with these files. Names with a backslash at the end are folders.
