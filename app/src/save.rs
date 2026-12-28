@@ -70,11 +70,17 @@ pub fn on_change(label: &str) {
     }
 }
 
-fn about_gaps() -> String {
-    t!(
-        "The list of files on this drive is damaged, so some of them may be missing.",
-        "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Deshalb fehlen vielleicht einige.",
-    )
+fn about_gaps(e: &Entry) -> String {
+    match e.state {
+        State::Ready(Some(ReadOnly::ChangesLost)) => t!(
+            "The newest changes on this drive cannot be read. So files that were changed last may be missing or old.",
+            "Die neuesten Änderungen auf diesem Laufwerk sind nicht lesbar. Zuletzt geänderte Dateien fehlen deshalb vielleicht oder sind älter.",
+        ),
+        _ => t!(
+            "The list of files on this drive is damaged, so some of them may be missing.",
+            "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Deshalb fehlen vielleicht einige.",
+        ),
+    }
 }
 
 /// Volumes with a damaged list of files. Their keys are never used again for others.
@@ -87,7 +93,7 @@ pub fn on_damage(e: &Entry) {
     if let Some((current, progress)) = &*CURRENT.lock().unwrap_or_else(|e| e.into_inner())
         && *current == e.label
     {
-        progress.doubt(about_gaps());
+        progress.doubt(about_gaps(e));
     }
 }
 
@@ -107,7 +113,7 @@ enum Next {
 fn all_steps(e: &Entry) -> Option<()> {
     let root = PathBuf::from(format!("{}:\\", e.letter?));
     let label = folder_name(&e.label);
-    let is_time_machine = matches!(e.state, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::ListDamaged)));
+    let is_time_machine = matches!(e.state, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::ListDamaged | ReadOnly::ChangesLost)));
     let mut job = Job {
         from: root.clone(),
         identity: 0,
@@ -263,7 +269,7 @@ fn work(job: &Job, e: &Entry) -> (Outcome, Status) {
     let progress = Arc::new(Progress::default());
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((e.label.clone(), progress.clone()));
     if has_gaps(e) {
-        progress.doubt(about_gaps());
+        progress.doubt(about_gaps(e));
     }
     let _over = Over;
     let outcome = std::thread::scope(|s| {
@@ -657,7 +663,12 @@ mod tests {
         on_damage(&never);
         assert_eq!(progress.why_doubt(), None);
         on_damage(&during);
-        assert_eq!(progress.why_doubt(), Some(about_gaps()));
+        assert_eq!(progress.why_doubt(), Some(about_gaps(&during)));
+        // The list of files can turn out to be damaged as well after the last changes were already lost.
+        let older = Entry { state: State::Ready(Some(ReadOnly::ChangesLost)), ..during.clone() };
+        on_damage(&older);
+        assert_eq!(progress.why_doubt(), Some(about_gaps(&older)));
+        assert!(has_gaps(&older) && about_gaps(&older) != about_gaps(&during));
         CURRENT.lock().unwrap().take();
         let damaged = Entry { state: State::Ready(Some(ReadOnly::ListDamaged)), ..entry("7.4") };
         assert!(has_gaps(&damaged));

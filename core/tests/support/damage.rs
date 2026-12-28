@@ -61,6 +61,8 @@ impl BlockDevice for Failing {
         if self.bad.read().unwrap().iter().any(|b| offset < b.end && b.start < end) {
             self.failed_reads.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(self.pause.load(Ordering::Relaxed)));
+            // Nobody may use what a failed attempt leaves behind.
+            buf.fill(0xEE);
             return Err(io::Error::from_raw_os_error(ERROR_CRC));
         }
         buf.copy_from_slice(&self.data.read().unwrap()[offset as usize..end as usize]);

@@ -646,6 +646,12 @@ fn is_about_the_file(code: u32) -> bool {
     )
 }
 
+/// Such an error only comes from a drive that is there. If nobody knows where a part of a file is, there can be thousands of
+/// them in a row.
+fn is_an_answer(code: u32) -> bool {
+    is_about_the_file(code) || code == ERROR_FILE_CORRUPT
+}
+
 /// With these errors, the drive is not there at the moment, or the connection to it.
 fn is_away(code: u32) -> bool {
     matches!(
@@ -762,7 +768,7 @@ impl Copier<'_> {
             Ok(t) => return Ok(Ok(t)),
             Err(e) => e,
         };
-        if is_about_the_file(code(&e)) || !is_away(code(&e)) && self.something_works(true)? {
+        if is_an_answer(code(&e)) || !is_away(code(&e)) && self.something_works(true)? {
             return Ok(Err(e));
         }
         self.progress.status().waiting = true;
@@ -783,7 +789,7 @@ impl Copier<'_> {
             }
             match f() {
                 Ok(t) => return Ok(Ok(t)),
-                Err(e) if is_about_the_file(code(&e)) || !is_away(code(&e)) && self.something_works(false)? => return Ok(Err(e)),
+                Err(e) if is_an_answer(code(&e)) || !is_away(code(&e)) && self.something_works(false)? => return Ok(Err(e)),
                 Err(_) => {}
             }
         }
@@ -1266,8 +1272,9 @@ impl Copier<'_> {
     /// Fills the gaps in the copy of a file. What is missing in it is zeros.
     fn patch(&mut self, from: &mut Original, to: &File, path: &Path, known: u64, missing: &mut u64, buffers: &mut [Buffer; 2]) -> How {
         let (size, mut pos) = (from.about.len(), known);
-        // Parts in a row of which nothing could be read, and how many are left out because of that.
-        let (mut lost, mut left_out) = (0u64, 0u64);
+        // Parts in a row of which nothing could be read, how many of them are really on bad places, and how many are left out
+        // because of that. If nobody knows where a part of the file is, that is certain at once. Only bad places take long.
+        let (mut lost, mut slow, mut left_out) = (0u64, 0u64, 0u64);
         let [there, new] = buffers;
         let check = match open_direct(path) {
             Ok(f) => f,
@@ -1292,9 +1299,9 @@ impl Copier<'_> {
                 } else {
                     // After a lost part, a look at the end of the next one shows whether it is worth more.
                     let end = new.len().saturating_sub(PIECE);
-                    let is_lost = match lost {
+                    let is_lost = match slow {
                         0 => Ok(false),
-                        _ => self.ask(|| from.read(pos + end as u64, &mut new[end..])).map(|r| r.is_err()),
+                        _ => self.ask(|| from.read(pos + end as u64, &mut new[end..])).map(|r| r.is_err_and(|e| code(&e) != ERROR_FILE_CORRUPT)),
                     };
                     let result = match is_lost {
                         Ok(true) => {
@@ -1310,7 +1317,8 @@ impl Copier<'_> {
                         Ok(Ok(())) => {}
                     }
                     lost = if is_read.contains(&true) { 0 } else { lost + 1 };
-                    left_out = lost.saturating_sub(MANY);
+                    slow = if lost == 0 || self.last_error == ERROR_FILE_CORRUPT { 0 } else { slow + 1 };
+                    left_out = slow.saturating_sub(MANY);
                 }
                 // Nobody knows how much of such a size is real.
                 if lost > 0 && size > self.capacity {
@@ -1375,6 +1383,7 @@ impl Copier<'_> {
                 return Ok(Err(e));
             }
             lost = match is_read.contains(&true) {
+                false if self.last_error == ERROR_FILE_CORRUPT => lost,
                 false if lost >= ENOUGH => break,
                 false => lost + 1,
                 true if lost >= ENOUGH => lost,

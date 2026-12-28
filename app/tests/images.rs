@@ -134,6 +134,27 @@ fn a_damaged_list_of_files() {
     user.close(number_of(&e.key), &path);
 }
 
+/// The copy of a drive that was not ejected, and its journal is damaged. The image opens, and says that it is an older state.
+#[test]
+fn an_image_without_its_last_changes() {
+    let user = User::new("older");
+    let (dev, fs) = mount(support::image("journaled"), true);
+    fs.put("\\Notiz.txt", b"Hallo");
+    fs.flush(None).unwrap();
+    let mut data = dev.snapshot();
+    let number = |at: usize, len: usize| data[at..at + len].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+    let info = number(1024 + 12, 4) * number(1024 + 40, 4);
+    data[info..info + 512].fill(0);
+    let path = user.put("Kopie.dmg", &gpt(512, &[(HFS, &data)]));
+    let all = user.open(&path);
+    let [e] = &all[..] else { panic!("{all:?}") };
+    assert_eq!((e.state, e.write), (State::Ready(Some(ReadOnly::ChangesLost)), false));
+    assert_eq!(fs::read(root(e).join("Notiz.txt")).unwrap(), b"Hallo");
+    let text = hfsdrive::text::explanation(e);
+    assert!(text.contains("images and backups") && !text.contains("First Aid"), "{text}");
+    user.close(number_of(&e.key), &path);
+}
+
 #[test]
 fn an_image_becomes_a_drive() {
     let user = User::new("drive");

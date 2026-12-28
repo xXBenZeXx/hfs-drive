@@ -237,7 +237,7 @@ fn the_newest_state_cannot_be_read() {
     drop(fs);
     let dev = Arc::new(Spot { dev: disk, area: last..last + 4096, from: 0, is_bad: AtomicBool::new(true) });
     let fs = open("apfs", dev.clone());
-    assert_eq!((fs.names("\\"), fs.read_only()), (vec!["alt".to_string()], Some(ReadOnly::ApfsSpecial)));
+    assert_eq!((fs.names("\\"), fs.read_only()), (vec!["alt".to_string()], Some(ReadOnly::ChangesLost)));
     dev.is_bad.store(false, Ordering::Relaxed);
     let fs = open("apfs", dev);
     assert_eq!((fs.names("\\"), fs.read_only()), (vec!["alt".to_string(), "wichtig".to_string()], None));

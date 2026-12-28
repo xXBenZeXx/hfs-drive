@@ -12,7 +12,7 @@ use crate::names;
 use crate::rescue::{Got, LOST, LOST_NAME, MANY, SUSPICIOUS, folder_name, read_patiently};
 use crate::unicode;
 use crate::volume::ReadOnly;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Where the header of the volume is, and how long.
@@ -43,6 +43,8 @@ const ROMAN: &str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõú�
 
 /// A piece of a file: its first block and the number of blocks.
 type Run = (u16, u16);
+/// The same with its position in the file, in blocks.
+type Piece = (u32, Run);
 
 fn damaged(what: &str) -> Error {
     Error::corrupt(what)
@@ -90,7 +92,9 @@ pub struct FileSystem {
     /// Items by their folder and their name, for comparisons.
     names: HashMap<(u32, Vec<u16>), u32>,
     /// More pieces of files, by the number of the file and the position in it.
-    more: HashMap<(u32, u16), [Run; 3]>,
+    more: BTreeMap<(u32, u16), [Run; 3]>,
+    /// Some of them are lost.
+    has_lost_pieces: bool,
     /// Something in the lists does not fit together, so files may be missing.
     is_damaged: bool,
 }
@@ -98,7 +102,7 @@ pub struct FileSystem {
 /// An open file or folder.
 pub struct Handle {
     id: u32,
-    runs: Vec<Run>,
+    pieces: Vec<Piece>,
     /// Path as it is written on the drive.
     pub path: Vec<u16>,
 }
@@ -126,6 +130,11 @@ fn used_nodes(tree: &[u8], head: &[u8]) -> Option<HashSet<u32>> {
     let is_used = |n: &u32| map.get((n / 8) as usize).is_some_and(|b| b & 0x80 >> (n % 8) != 0);
     let used: HashSet<u32> = (0..total.min((tree.len() / NODE) as u32)).filter(is_used).collect();
     (used.len() as u32 == total.checked_sub(free)?).then_some(used)
+}
+
+/// Where in the file the pieces of an entry end.
+fn end_of(at: u16, runs: &[Run; 3]) -> u32 {
+    runs.iter().take_while(|r| r.1 != 0).fold(at.into(), |end, r| end + u32::from(r.1))
 }
 
 /// The records in all leaves of an index. If something is wrong with it, `is_damaged` is set, and everything that is
@@ -227,11 +236,12 @@ impl FileSystem {
             blocks,
             items: HashMap::new(),
             names: HashMap::new(),
-            more: HashMap::new(),
+            more: BTreeMap::new(),
+            has_lost_pieces: false,
             is_damaged: false,
         };
         let list = fs.special_file(&h[130..146], None)?;
-        fs.read_pieces(&list);
+        fs.read_list_of_pieces(&list);
         let list = fs.special_file(&h[146..162], Some(ID_CATALOG))?;
         fs.read_items(&list)?;
         Ok(fs)
@@ -245,13 +255,18 @@ impl FileSystem {
         }
         let mut out = vec![0; size as usize];
         // Without some of its pieces, everything in the others is still there.
-        let (runs, problem) = self.known_runs(id, runs(&b[4..]), size);
-        self.is_damaged |= problem.is_some();
-        if self.read_runs(&runs, 0, &mut out).is_err() {
+        let (pieces, is_all) = self.known_pieces(id, runs(&b[4..]), size, size / u64::from(self.bs));
+        self.is_damaged |= !is_all;
+        if self.read_pieces(&pieces, 0, &mut out).is_err() {
             // Only what is on the bad places is missing then, as long as the disk is still there.
             let mut failures = 0;
             let mut read = |i: usize| {
-                let r = self.read_runs(&runs, (i * NODE) as u64, &mut out[i * NODE..][..NODE]);
+                let node = &mut out[i * NODE..][..NODE];
+                let r = self.read_pieces(&pieces, (i * NODE) as u64, node);
+                if r.is_err() {
+                    // Nobody knows what a failed attempt leaves behind.
+                    node.fill(0);
+                }
                 failures = if r.is_ok() { 0 } else { failures + 1 };
                 match r {
                     Err(e) if failures >= SUSPICIOUS && self.header_now().is_err() => Err(e),
@@ -272,15 +287,18 @@ impl FileSystem {
         Ok(out)
     }
 
-    fn read_pieces(&mut self, list: &[u8]) {
-        for (key, data) in records(list, &mut self.is_damaged) {
+    fn read_list_of_pieces(&mut self, list: &[u8]) {
+        for (key, data) in records(list, &mut self.has_lost_pieces) {
             if key.len() < 7 || data.len() < 12 {
-                self.is_damaged = true;
+                self.has_lost_pieces = true;
             } else if key[0] == 0 {
                 // Only the contents, not what old Macs called the resource fork.
                 self.more.insert((be32(key, 1), be16(key, 5)), runs(data));
             }
         }
+        let mut both = self.more.iter().zip(self.more.keys().skip(1));
+        let contradicts = both.any(|((place, runs), next)| place.0 == next.0 && end_of(place.1, runs) != next.1.into());
+        self.is_damaged |= self.has_lost_pieces || contradicts;
     }
 
     fn read_items(&mut self, list: &[u8]) -> Result<()> {
@@ -468,8 +486,12 @@ impl FileSystem {
         if item.is_lost {
             return Err(damaged("only the name of a file is left"));
         }
-        let runs = self.all_runs(Some(id), item.runs, item.info.size)?;
-        Ok((Handle { id, runs, path }, item.info.clone()))
+        // If some of its pieces are lost, the others can still be read.
+        let pieces = self.known_pieces(Some(id), item.runs, item.info.size, item.info.allocated / u64::from(self.bs)).0;
+        if pieces.is_empty() && item.info.size > 0 {
+            return Err(damaged("nothing is left of a file"));
+        }
+        Ok((Handle { id, pieces, path }, item.info.clone()))
     }
 
     pub fn info(&self, h: &Handle) -> Info {
@@ -505,46 +527,48 @@ impl FileSystem {
 
     // ---- contents ----
 
-    /// All pieces of a file with a certain size. Without a number, there can only be the first three.
-    fn all_runs(&self, id: Option<u32>, first: [Run; 3], size: u64) -> Result<Vec<Run>> {
-        let (runs, problem) = self.known_runs(id, first, size);
-        problem.map_or(Ok(runs), Err)
-    }
-
-    /// The same up to the first piece that is missing.
-    fn known_runs(&self, id: Option<u32>, first: [Run; 3], size: u64) -> (Vec<Run>, Option<Error>) {
-        let needed = size.div_ceil(self.bs.into());
-        let (mut out, mut known, mut next) = (Vec::new(), 0u64, Some(first));
-        while known < needed {
-            let before = known;
-            for (start, count) in next.into_iter().flatten().take_while(|r| r.1 != 0) {
-                if u32::from(start) + u32::from(count) > self.blocks.into() {
-                    return (out, Some(damaged("a file lies outside of the volume")));
-                }
-                out.push((start, count));
-                known += u64::from(count);
+    /// The pieces of a file with a certain size, as far as they are known, and whether that is all of them. `total` is the number
+    /// of its blocks. Without a number, there can only be the first three.
+    fn known_pieces(&self, id: Option<u32>, first: [Run; 3], size: u64, total: u64) -> (Vec<Piece>, bool) {
+        let needed = u32::try_from(size.div_ceil(self.bs.into())).unwrap_or(u32::MAX);
+        let (mut out, mut known, mut is_all) = (Vec::new(), 0u32, true);
+        // Every entry says where in the file it belongs, so what is behind a gap still has its place.
+        let more = id.into_iter().flat_map(|id| self.more.range((id, 1)..=(id, u16::MAX)));
+        let mut entries = std::iter::once((0, first)).chain(more.map(|(place, runs)| (place.1, *runs))).peekable();
+        while let Some((at, runs)) = entries.next().filter(|_| known < needed) {
+            let used = || runs.into_iter().take_while(|r| r.1 != 0);
+            // Between two entries, nothing is missing unless a part of the list is lost, or the last pieces of the first one. If the
+            // numbers do not fit together, the places are not right either. The first pieces are in the list of files, and nobody
+            // else knows how many blocks they have.
+            let (end, next) = (u64::from(end_of(at, &runs)), entries.peek().map(|n| n.0.into()));
+            let goal = next.or(Some(total).filter(|_| at > 0));
+            let can_be_missing = self.has_lost_pieces || used().count() < runs.len();
+            let fits = goal.is_none_or(|goal| end == goal || can_be_missing && end < goal);
+            let exists = used().all(|(start, count)| u32::from(start) + u32::from(count) <= self.blocks.into());
+            is_all &= fits && exists && known == at.into();
+            known = at.into();
+            for (start, count) in used().filter(|_| fits && exists) {
+                out.push((known, (start, count)));
+                known += u32::from(count);
             }
-            if known == before {
-                return (out, Some(damaged("pieces of a file are missing")));
-            }
-            next = id.and_then(|id| self.more.get(&(id, u16::try_from(known).ok()?))).copied();
         }
-        (out, None)
+        (out, is_all && known >= needed)
     }
 
-    fn read_runs(&self, runs: &[Run], off: u64, buf: &mut [u8]) -> Result<()> {
+    /// Returns whether all of it has a place. The rest is not touched.
+    fn read_pieces(&self, pieces: &[Piece], off: u64, buf: &mut [u8]) -> Result<bool> {
         let (bs, end) = (u64::from(self.bs), off + buf.len() as u64);
-        let mut at = 0;
-        for &(start, count) in runs {
-            let len = u64::from(count) * bs;
+        let mut covered = 0;
+        for &(at, (start, count)) in pieces {
+            let (at, len) = (u64::from(at) * bs, u64::from(count) * bs);
             let (from, to) = (off.max(at), end.min(at + len));
             if from < to {
                 let place = self.base + u64::from(start) * bs + (from - at);
                 self.dev.read_at(place, &mut buf[(from - off) as usize..(to - off) as usize])?;
+                covered += to - from;
             }
-            at += len;
         }
-        Ok(())
+        Ok(covered == buf.len() as u64)
     }
 
     /// Reads up to the end of the file and returns the number of bytes.
@@ -554,8 +578,8 @@ impl FileSystem {
             return Err(Error::IsADirectory);
         }
         let n = info.size.saturating_sub(off).min(buf.len() as u64) as usize;
-        if n > 0 {
-            self.read_runs(&h.runs, off, &mut buf[..n])?;
+        if n > 0 && !self.read_pieces(&h.pieces, off, &mut buf[..n])? {
+            return Err(damaged("pieces of a file are missing"));
         }
         Ok(n)
     }

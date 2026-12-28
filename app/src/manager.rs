@@ -771,7 +771,7 @@ impl Worker {
         let known = lock(&self.shared.damaged).get(&id).copied();
         let damage = known.filter(|(stamp, _)| fs.stamp().is_ok_and(|s| s == *stamp)).map(|(_, reason)| reason);
         // With a damaged list of files, nothing could be written, and everything would be searched again.
-        let is_damaged = damage.is_some() || matches!(fs.read_only(), Some(ReadOnly::ListDamaged | ReadOnly::MarkedDamaged));
+        let is_damaged = damage.is_some() || matches!(fs.read_only(), Some(ReadOnly::ListDamaged | ReadOnly::MarkedDamaged | ReadOnly::ChangesLost));
         if write && !locked && !is_damaged {
             // First closed, then opened again, because both at once would be two opinions about one volume.
             drop((fs, container));

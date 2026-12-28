@@ -355,6 +355,21 @@ pub fn apm(parts: &[(&str, &[u8])]) -> Vec<u8> {
     disk
 }
 
+/// Does something with every number up to a limit, on all processors.
+pub fn for_all(count: usize, f: impl Fn(usize) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(n) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&n| n < count) {
+                    f(n);
+                }
+            });
+        }
+    });
+}
+
 /// Reproducible numbers that look random.
 pub struct Rng(pub u64);
 

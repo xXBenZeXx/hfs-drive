@@ -6,7 +6,7 @@
 use crate::bytes::*;
 use crate::cache::MetaCache;
 use crate::error::{Error, Result};
-use crate::format::{Extent, ForkData, ForkKind};
+use crate::format::{Extent, ExtentRecord, ForkData, ForkKind};
 use crate::rescue::{Numbers, has_lost_its_end, record_len};
 use crate::unicode;
 use std::cmp::Ordering;
@@ -44,6 +44,13 @@ pub struct ForkMap {
     pub runs: Vec<Run>,
 }
 
+/// How many blocks a file has at least and at most. Its size and the number of its blocks should say the same, but on some drives
+/// one of them is wrong.
+pub(crate) fn expected_blocks(d: &ForkData, block_size: u32) -> (u32, u32) {
+    let by_size = u32::try_from(d.size.div_ceil(block_size.into())).unwrap_or(u32::MAX);
+    (by_size.min(d.blocks), by_size.max(d.blocks))
+}
+
 impl ForkMap {
     /// Takes over the pieces from a catalog record. Longer lists continue in the extents tree.
     pub fn new(d: &ForkData) -> Result<Self> {
@@ -54,9 +61,36 @@ impl ForkMap {
         Ok(m)
     }
 
-    /// Blocks covered by the known pieces.
+    /// The same up to the first piece that cannot exist on a volume with so many blocks. Nobody knows where the ones behind it
+    /// belong.
+    pub(crate) fn possible(d: &ForkData, blocks: u32) -> Self {
+        let mut m = ForkMap { size: d.size, clump: d.clump, blocks: d.blocks, runs: Vec::new() };
+        for e in d.extents.iter().take_while(|e| e.count != 0) {
+            if e.start.checked_add(e.count).is_none_or(|end| end > blocks) || m.push_raw(*e).is_err() {
+                break;
+            }
+        }
+        m
+    }
+
+    /// Whether all pieces are on a volume with so many blocks.
+    pub(crate) fn is_within(&self, blocks: u32) -> bool {
+        self.runs.iter().all(|r| u64::from(r.start) + u64::from(r.count) <= blocks.into())
+    }
+
+    /// Blocks up to the end of the last known piece.
     pub fn mapped(&self) -> u32 {
         self.runs.last().map_or(0, |r| r.at + r.count)
+    }
+
+    /// Blocks up to the first one whose place is not known.
+    fn known(&self) -> u32 {
+        self.runs.iter().fold(0, |known, r| if r.at == known { r.at + r.count } else { known })
+    }
+
+    /// Whether every block of the file has a place.
+    pub fn is_complete(&self) -> bool {
+        self.known() >= self.blocks
     }
 
     /// Adds a piece exactly as it is recorded on disk.
@@ -67,6 +101,14 @@ impl ForkMap {
         }
         self.runs.push(Run { at, start: e.start, count: e.count });
         Ok(())
+    }
+
+    /// Adds pieces of which it is known where in the file they begin. Whatever is missing in front of them stays empty.
+    pub(crate) fn push_at(&mut self, mut at: u32, pieces: &ExtentRecord) {
+        for e in pieces.iter().take_while(|e| e.count != 0) {
+            self.runs.push(Run { at, start: e.start, count: e.count });
+            at += e.count;
+        }
     }
 
     /// Adds newly allocated space, extending the last piece if they touch.
@@ -601,6 +643,11 @@ impl BTree {
         let known = u64::from(self.fork.mapped()) * u64::from(self.block_size) / u64::from(self.hdr.node_size);
         self.hdr.total_nodes.min(known.try_into().unwrap_or(u32::MAX))
     }
+    /// Whether anybody knows where a node is, or at least a part of it.
+    pub(crate) fn has_place(&self, num: u32) -> bool {
+        let block = |at: u64| u32::try_from(at / u64::from(self.block_size)).is_ok_and(|b| self.fork.find(b).is_some());
+        block(self.node_at(num)) || block(self.node_at(num) + self.node_size() as u64 - 1)
+    }
     pub fn node_size(&self) -> usize {
         self.hdr.node_size as usize
     }
@@ -693,31 +740,49 @@ impl BTree {
         fork: ForkMap,
         can_be_binary: bool,
     ) -> Option<BTree> {
-        let mut t = BTree::unusable(base, block_size, fork);
+        let is_right = |n: &Node| (0..n.len()).all(|i| record_len(n.record(i)) == Some(n.record(i).len()));
+        let (mut t, leaves) = BTree::unusable(base, block_size, fork).with_size_of_nodes(cache, is_right)?;
+        let in_order = |is_binary: bool| {
+            let is_before = |a: &[u8], b: &[u8]| {
+                CatalogKey::parse(a).is_ok_and(|(p, n)| CatalogKey::new(p, &n, is_binary).compare(b).is_ok_and(Ordering::is_lt))
+            };
+            let key = |n: &Node, i: usize| n.key(i).map_or(Vec::new(), <[u8]>::to_vec);
+            leaves.iter().filter(|n| (1..n.len()).all(|i| is_before(&key(n, i - 1), &key(n, i)))).count()
+        };
+        if can_be_binary && in_order(true) >= in_order(false) {
+            t.hdr.compare = COMPARE_BINARY;
+        }
+        Some(t)
+    }
+
+    /// Finds out how large the nodes are after the one that describes the tree was lost. Only with the right size, a leaf
+    /// is full of records, and `is_right` says whether it is. Also returns some of the leaves.
+    pub(crate) fn with_size_of_nodes(&self, cache: &mut MetaCache, is_right: impl Fn(&Node) -> bool) -> Option<(BTree, Vec<Node>)> {
+        let mut t = self.clone();
         for size in (9..16).map(|n| 1u16 << n) {
             let total = u32::try_from(t.fork.size / u64::from(size)).ok()?;
             let attributes = ATTR_BIG_KEYS | ATTR_VARIABLE_INDEX_KEYS;
             t.hdr = Header { node_size: size, total_nodes: total, max_key: 516, attributes, ..Header::default() };
-            // Only with the right size, a leaf is full of records.
-            let is_right = |n: &Node| n.is_leaf() && (0..n.len()).all(|i| record_len(n.record(i)) == Some(n.record(i).len()));
-            let leaves: Vec<Node> =
-                (1..total.min(1000)).filter_map(|num| t.read_node(cache, num).ok().filter(is_right)).collect();
-            if leaves.is_empty() {
-                continue;
+            let (mut leaves, mut num, mut looks, mut failures) = (Vec::new(), 1u32, 0, 0u32);
+            while num < total && looks < 1000 {
+                let node = t.read_node(cache, num);
+                // Every attempt at a bad place can take many seconds, and sometimes a large part of the disk is one. So after some
+                // of them in a row, more and more are left out.
+                failures = if let Err(Error::Io(_)) = node { failures + 1 } else { 0 };
+                leaves.extend(node.ok().filter(|n| n.is_leaf() && is_right(n)));
+                num = num.saturating_add(1 << failures.saturating_sub(8).min(20));
+                looks += 1;
             }
-            let in_order = |is_binary: bool| {
-                let is_before = |a: &[u8], b: &[u8]| {
-                    CatalogKey::parse(a).is_ok_and(|(p, n)| CatalogKey::new(p, &n, is_binary).compare(b).is_ok_and(Ordering::is_lt))
-                };
-                let key = |n: &Node, i: usize| n.key(i).map_or(Vec::new(), <[u8]>::to_vec);
-                leaves.iter().filter(|n| (1..n.len()).all(|i| is_before(&key(n, i - 1), &key(n, i)))).count()
-            };
-            if can_be_binary && in_order(true) >= in_order(false) {
-                t.hdr.compare = COMPARE_BINARY;
+            if !leaves.is_empty() {
+                return Some((t, leaves));
             }
-            return Some(t);
         }
         None
+    }
+
+    /// Whether the node that describes the tree could be read.
+    pub(crate) fn has_header(&self) -> bool {
+        self.hdr.total_nodes > 0
     }
 
     /// A tree that is too damaged to find anything in it.

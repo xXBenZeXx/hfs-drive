@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::format::*;
 use crate::volume::Item;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering as Order};
@@ -99,6 +99,19 @@ impl Trouble {
             _ => {}
         }
     }
+}
+
+/// What went wrong in the two lists of an HFS+ volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Troubles {
+    /// In the list of files.
+    pub files: Trouble,
+    /// In the one for files that are in many [`pieces`](crate::pieces).
+    pub pieces: Trouble,
+}
+
+impl Troubles {
+    pub const NONE: Troubles = Troubles { files: Trouble::None, pieces: Trouble::None };
 }
 
 /// With so many bad places, trying all of them again would take too long.
@@ -248,17 +261,173 @@ impl Numbers {
     }
 }
 
-/// A part of the list that can still be read.
-struct Leaf {
-    num: u32,
+/// A part of a list that can still be read.
+pub(crate) struct Leaf {
+    pub num: u32,
     /// Its first and its last key.
-    first: Vec<u8>,
-    last: Vec<u8>,
+    pub first: Vec<u8>,
+    pub last: Vec<u8>,
     /// The leaves next to it, if it still knows them.
-    previous: Option<u32>,
-    next: Option<u32>,
+    pub previous: Option<u32>,
+    pub next: Option<u32>,
     /// None of its records is missing.
-    is_whole: bool,
+    pub is_whole: bool,
+}
+
+impl Leaf {
+    /// Without its head, a node does not know its neighbours.
+    pub fn new(node: &Node, has_head: bool, keys: (Vec<u8>, Vec<u8>), is_whole: bool) -> Leaf {
+        let link = |n: u32| has_head.then_some(n);
+        let ((first, last), previous, next) = (keys, link(node.prev()), link(node.next()));
+        Leaf { num: node.num, first, last, previous, next, is_whole }
+    }
+
+    pub fn is_connected(&self, next: &Leaf) -> bool {
+        self.next == Some(next.num) || next.previous == Some(self.num)
+    }
+}
+
+/// Whether nothing is missing between leaves in their order.
+pub(crate) fn is_whole_chain(leaves: &[Leaf]) -> bool {
+    let (Some(first), Some(last)) = (leaves.first(), leaves.last()) else { return false };
+    let has_ends = first.previous == Some(0) && last.next == Some(0);
+    has_ends && leaves.iter().all(|l| l.is_whole) && leaves.windows(2).all(|w| w[0].is_connected(&w[1]))
+}
+
+/// Reads all nodes of a list, as far as the disk can, and hands out what is there of each of them. Returns whether some
+/// places are bad, and whether it is certain that all of the nodes are in use.
+pub(crate) fn read_all(
+    tree: &BTree,
+    cache: &mut MetaCache,
+    ask: &Ask,
+    mut take: impl FnMut(Node, &[bool]),
+) -> Result<(bool, bool)> {
+    let used = tree.used_nodes(cache).map(|u| u.without(&Numbers::of([0])));
+    let count = used.as_ref().map_or(tree.nodes_with_place().saturating_sub(1) as usize, Vec::len);
+    let nth = |i: usize| used.as_ref().map_or(i as u32 + 1, |u| u[i] as u32);
+    let mut unreadable = 0;
+    let bad = read_patiently(count, |i| {
+        ask.go_on()?;
+        if !tree.has_place(nth(i)) {
+            // Nobody knows where it is, but that says nothing about the disk.
+            return Ok(Got::All);
+        }
+        let (node, parts, problem) = tree.read_parts(cache, nth(i));
+        let is_there = parts.contains(&true);
+        unreadable = if is_there { 0 } else { unreadable + 1 };
+        match problem {
+            Some(e) if unreadable >= SUSPICIOUS && !(ask.answers)() => return Err(e),
+            // These come later.
+            Some(_) => return Ok(if is_there { Got::Some } else { Got::Nothing }),
+            None => take(node, &parts),
+        }
+        Ok(Got::All)
+    })?;
+    cache.begin_second_round();
+    let mut has_bad_places = false;
+    for i in bad {
+        ask.go_on()?;
+        let (node, parts, problem) = tree.read_parts(cache, nth(i));
+        has_bad_places |= problem.is_some();
+        take(node, &parts);
+    }
+    if has_bad_places {
+        ask.is_still_there()?;
+    }
+    Ok((has_bad_places, used.is_some()))
+}
+
+/// How to find the right leaves if nobody knows which nodes are in use.
+pub(crate) struct Choice<'a> {
+    pub tree: &'a Header,
+    /// Nodes that are something else.
+    pub no_leaves: &'a Numbers,
+    /// Leaves about files that have never been on this volume. They are from before it was formatted.
+    pub impossible: &'a Numbers,
+    /// A leaf only counts if it is connected with the others, at least through one that is lost.
+    pub is_strict: bool,
+}
+
+impl Choice<'_> {
+    /// Some of the leaves can be the remains of older lists, with files that were deleted long ago, or even from before the
+    /// drive was formatted. The right ones are connected with each other. They are returned in their order. The second part is
+    /// false if there were such remains, and one of them could still be among the others.
+    pub fn of(&self, all: Vec<Leaf>, compare: impl Fn(&[u8], &[u8]) -> Ordering) -> (Vec<Leaf>, bool) {
+        let index: HashMap<u32, usize> = all.iter().enumerate().map(|(i, l)| (l.num, i)).collect();
+        // Every leaf knows both of its neighbours, unless this part of it is lost.
+        let (mut after, mut before) = (vec![None; all.len()], vec![None; all.len()]);
+        for (i, leaf) in all.iter().enumerate() {
+            let neighbour = |n: Option<u32>| n.and_then(|n| index.get(&n).copied());
+            for (a, b) in [(Some(i), neighbour(leaf.next)), (neighbour(leaf.previous), Some(i))] {
+                let (Some(a), Some(b)) = (a, b) else { continue };
+                let agree = all[a].next.is_none_or(|n| n == all[b].num) && all[b].previous.is_none_or(|n| n == all[a].num);
+                let is_free = after[a].is_none() && before[b].is_none();
+                if agree && is_free && compare(&all[a].last, &all[b].first).is_lt() {
+                    (after[a], before[b]) = (Some(b), Some(a));
+                }
+            }
+        }
+        let mut chains: Vec<Vec<usize>> = (0..all.len())
+            .filter(|&i| before[i].is_none())
+            .map(|i| std::iter::successors(Some(i), |&i| after[i]).collect())
+            .collect();
+        let is_impossible = |c: &[usize]| c.iter().any(|&i| self.impossible.contains(all[i].num.into()));
+        let ends = |c: &[usize]| (&all[c[0]], &all[c[c.len() - 1]]);
+        // The only leaf of a list has no neighbours. But if others lead to it, there can also be zeros in the place of its
+        // connections, because of a damage.
+        let neighbours: HashSet<u32> = all.iter().flat_map(|l| [l.previous, l.next]).flatten().collect();
+        let is_doubtful = |l: &Leaf| (l.previous, l.next) == (Some(0), Some(0)) && neighbours.contains(&l.num);
+        let is_all = |c: &[usize]| {
+            let (first, last) = ends(c);
+            first.previous == Some(0) && last.next == Some(0) && !is_doubtful(first)
+        };
+        // The neighbours of a leftover are something else by now, or belong to others. An impossible connection says nothing.
+        let is_over = |own: &Leaf, n: Option<u32>, back: fn(&Leaf) -> Option<u32>| {
+            let is_other = |b: u32| b != own.num && b < self.tree.total_nodes;
+            let has_other = |&i: &usize| !is_doubtful(&all[i]) && back(&all[i]).is_some_and(is_other);
+            n.is_some_and(|n| index.get(&n).map_or(self.no_leaves.contains(n.into()), has_other))
+        };
+        let is_leftover = |c: &[usize]| {
+            let (first, last) = ends(c);
+            is_over(first, first.previous, |l| l.next) || is_over(last, last.next, |l| l.previous)
+        };
+        let is_named = |c: &[usize]| {
+            let (first, last) = ends(c);
+            self.tree.root != 0 && (first.num == self.tree.first_leaf || last.num == self.tree.last_leaf)
+        };
+        chains.sort_by_key(|c| std::cmp::Reverse((is_named(c), !is_impossible(c), is_all(c), !is_leftover(c), c.len())));
+        let best = chains.first().map(|c| c[0]);
+        if chains.first().is_some_and(|c| is_all(c)) {
+            // Nothing can be missing in it.
+            chains.truncate(1);
+        }
+        // Whatever reaches into something better is a leftover as well.
+        let (mut kept, mut has_remains) = (Vec::<Vec<usize>>::new(), false);
+        for c in chains {
+            let (first, last) = ends(&c);
+            let at = kept.partition_point(|k| compare(&ends(k).0.first, &first.first).is_lt());
+            let is_behind = at == 0 || compare(&ends(&kept[at - 1]).1.last, &first.first).is_lt();
+            let is_before = kept.get(at).is_none_or(|k| compare(&last.last, &ends(k).0.first).is_lt());
+            if kept.is_empty() || is_behind && is_before && !is_leftover(&c) && !is_impossible(&c) {
+                kept.insert(at, c);
+            } else {
+                has_remains = true;
+            }
+        }
+        if let Some(at) = kept.iter().position(|c| Some(c[0]) == best).filter(|_| self.is_strict) {
+            // The same lost leaf is next to both of them.
+            let is_lost = |n: u32| n != 0 && !index.contains_key(&n) && !self.no_leaves.contains(n.into());
+            let is_connected = |a: usize| {
+                let (last, first) = (ends(&kept[a]).1.next, ends(&kept[a + 1]).0.previous);
+                last.is_some_and(is_lost) && last == first
+            };
+            let from = (0..at).rev().take_while(|&a| is_connected(a)).last().unwrap_or(at);
+            let to = (at..kept.len() - 1).take_while(|&a| is_connected(a)).last().map_or(at, |a| a + 1);
+            kept = kept.drain(from..=to).collect();
+        }
+        let mut leaves: Vec<Option<Leaf>> = all.into_iter().map(Some).collect();
+        (kept.into_iter().flatten().filter_map(|i| leaves[i].take()).collect(), !has_remains)
+    }
 }
 
 /// What is in the good leaves.
@@ -448,19 +617,24 @@ fn restored(id: u32, t: Thread) -> Item {
     Item { parent: t.parent, name: t.name, rec, link: None }
 }
 
+/// Compares two keys from the list of files.
+fn compare(a: &[u8], b: &[u8], case_sensitive: bool) -> Ordering {
+    be32(a, 0).cmp(&be32(b, 0)).then_with(|| {
+        let name = CatalogKey::parse(a).map_or(Vec::new(), |k| k.1);
+        CatalogKey::new(be32(a, 0), &name, case_sensitive).compare(b).unwrap_or(Ordering::Equal)
+    })
+}
+
 impl Rescue {
-    /// Reads the whole list.
-    pub fn new(tree: &BTree, cache: &mut MetaCache, case_sensitive: bool, ask: &Ask) -> Result<Rescue> {
+    /// Reads the whole list. `unused` is the first number that no file or folder has ever had.
+    pub fn new(tree: &BTree, cache: &mut MetaCache, case_sensitive: bool, unused: u32, ask: &Ask) -> Result<Rescue> {
         cache.remember_bad_pages(true);
-        let r = ask.searching.during(|| Rescue::find(tree, cache, case_sensitive, ask));
+        let r = ask.searching.during(|| Rescue::find(tree, cache, case_sensitive, unused, ask));
         cache.remember_bad_pages(false);
         r
     }
 
-    fn find(tree: &BTree, cache: &mut MetaCache, case_sensitive: bool, ask: &Ask) -> Result<Rescue> {
-        let used = tree.used_nodes(cache).map(|u| u.without(&Numbers::of([0])));
-        let count = used.as_ref().map_or(tree.nodes_with_place().saturating_sub(1) as usize, Vec::len);
-        let nth = |i: usize| used.as_ref().map_or(i as u32 + 1, |u| u[i] as u32);
+    fn find(tree: &BTree, cache: &mut MetaCache, case_sensitive: bool, unused: u32, ask: &Ask) -> Result<Rescue> {
         let mut r = Rescue {
             leaves: Vec::new(),
             mended: HashMap::new(),
@@ -471,47 +645,34 @@ impl Rescue {
             has_bad_places: false,
             summary: String::new(),
         };
-        let (mut found, mut no_leaves, mut unreadable) = (Contents::default(), Numbers::default(), 0);
-        let mut take = |r: &mut Rescue, node: Node, parts: &[bool]| {
+        let (mut found, mut no_leaves, mut impossible) = (Contents::default(), Numbers::default(), Numbers::default());
+        let (has_bad_places, is_certain) = read_all(tree, cache, ask, |node, parts| {
             if node.is_no_leaf() {
                 no_leaves.insert(node.num.into());
             } else if let Some(node) = r.take(node, parts) {
                 found.take(&node);
+                if node.pairs().any(|(key, data)| be32(key, 0).max(Record::parse(data).map_or(0, |r| r.id())) >= unused) {
+                    impossible.insert(node.num.into());
+                }
             }
-        };
-        let bad = read_patiently(count, |i| {
-            ask.go_on()?;
-            let (node, parts, problem) = tree.read_parts(cache, nth(i));
-            let is_there = parts.contains(&true);
-            unreadable = if is_there { 0 } else { unreadable + 1 };
-            match problem {
-                Some(e) if unreadable >= SUSPICIOUS && !(ask.answers)() => return Err(e),
-                // These come later.
-                Some(_) => return Ok(if is_there { Got::Some } else { Got::Nothing }),
-                None => take(&mut r, node, &parts),
-            }
-            Ok(Got::All)
         })?;
-        cache.begin_second_round();
-        for i in bad {
-            ask.go_on()?;
-            let (node, parts, problem) = tree.read_parts(cache, nth(i));
-            r.has_bad_places |= problem.is_some();
-            take(&mut r, node, &parts);
-        }
-        if r.has_bad_places {
-            ask.is_still_there()?;
-        }
+        r.has_bad_places = has_bad_places;
         if r.leaves.is_empty() {
             return Err(Error::corrupt("nothing is left of the list of files"));
         }
-        if used.is_some() {
+        if is_certain {
             let strays = r.sort();
             r.take_in(tree, cache, strays, &found.items);
-        } else if r.without_leftovers(&tree.hdr, &no_leaves) {
-            found = Contents::default();
-            for i in 0..r.leaves.len() {
-                found.take(&r.node(tree, cache, r.leaves[i].num)?);
+        } else {
+            let all = std::mem::take(&mut r.leaves);
+            let count = all.len();
+            let choice = Choice { tree: &tree.hdr, no_leaves: &no_leaves, impossible: &impossible, is_strict: false };
+            r.leaves = choice.of(all, |a, b| compare(a, b, case_sensitive)).0;
+            if r.leaves.len() < count {
+                found = Contents::default();
+                for i in 0..r.leaves.len() {
+                    found.take(&r.node(tree, cache, r.leaves[i].num)?);
+                }
             }
         }
         for id in found.threads.without(&found.items) {
@@ -523,11 +684,7 @@ impl Rescue {
         }
         let records = found.records;
         r.collect_the_rest(&found.folders, found.items);
-        let all = r.leaves.windows(2).all(|w| r.is_connected(&w[0], &w[1]));
-        let (first, last) = (&r.leaves[0], &r.leaves[r.leaves.len() - 1]);
-        let has_ends = first.previous == Some(0) && last.next == Some(0);
-        let is_chain = all && has_ends && r.leaves.iter().all(|l| l.is_whole);
-        r.is_complete = r.others.is_empty() && (is_chain || records == u64::from(tree.hdr.leaf_records));
+        r.is_complete = r.others.is_empty() && (is_whole_chain(&r.leaves) || records == u64::from(tree.hdr.leaf_records));
         r.leaves.iter_mut().for_each(|l| l.last = Vec::new());
         let (good, mended, wanted) = (r.leaves.len(), r.mended.len(), tree.hdr.leaf_records);
         let put_back = r.others.values().map(|l| l.len()).sum::<usize>();
@@ -537,66 +694,14 @@ impl Rescue {
 
     /// Takes in a leaf, as far as it is good.
     fn take(&mut self, node: Node, parts: &[bool]) -> Option<Node> {
+        let has_head = parts[0] && node.is_leaf();
         let (node, is_whole) = self.mend(node, parts)?;
         let mut keys = node.pairs().map(|(k, _)| k.to_vec());
         let first = keys.next()?;
         let last = keys.next_back().unwrap_or_else(|| first.clone());
-        let link = |n: u32| parts[0].then_some(n);
-        let (previous, next) = (link(node.prev()), link(node.next()));
         drop(keys);
-        self.leaves.push(Leaf { num: node.num, first, last, previous, next, is_whole });
+        self.leaves.push(Leaf::new(&node, has_head, (first, last), is_whole));
         Some(node)
-    }
-
-    /// If nobody knows which nodes are in use, some of the leaves can be the remains of older lists, with files that were
-    /// deleted long ago. The right ones are connected with each other. Returns whether there were others.
-    fn without_leftovers(&mut self, tree: &Header, no_leaves: &Numbers) -> bool {
-        let all = std::mem::take(&mut self.leaves);
-        let index: HashMap<u32, usize> = all.iter().enumerate().map(|(i, l)| (l.num, i)).collect();
-        // Every leaf knows both of its neighbours, unless this part of it is lost.
-        let (mut after, mut before) = (vec![None; all.len()], vec![None; all.len()]);
-        for (i, leaf) in all.iter().enumerate() {
-            let neighbour = |n: Option<u32>| n.and_then(|n| index.get(&n).copied());
-            for (a, b) in [(Some(i), neighbour(leaf.next)), (neighbour(leaf.previous), Some(i))] {
-                let (Some(a), Some(b)) = (a, b) else { continue };
-                let agree = all[a].next.is_none_or(|n| n == all[b].num) && all[b].previous.is_none_or(|n| n == all[a].num);
-                let is_free = after[a].is_none() && before[b].is_none();
-                if agree && is_free && self.compare(&all[a].last, &all[b].first).is_lt() {
-                    (after[a], before[b]) = (Some(b), Some(a));
-                }
-            }
-        }
-        let mut chains: Vec<Vec<usize>> = (0..all.len())
-            .filter(|&i| before[i].is_none())
-            .map(|i| std::iter::successors(Some(i), |&i| after[i]).collect())
-            .collect();
-        let ends = |c: &[usize]| (&all[c[0]], &all[c[c.len() - 1]]);
-        // The neighbours of a leftover have others by now, or are something else. A neighbour that cannot be read any more
-        // counts as well, but not one that is impossible, because then the connection itself is damaged.
-        let is_lost = |n: u32| n != 0 && n < tree.total_nodes && !index.contains_key(&n) && !no_leaves.contains(n.into());
-        let is_over = |n: Option<u32>, others: &[Option<usize>], back: fn(&Leaf) -> Option<u32>| {
-            let has_other = |&i: &usize| others[i].is_some() || back(&all[i]).is_some_and(is_lost);
-            n.is_some_and(|n| index.get(&n).map_or(no_leaves.contains(n.into()), has_other))
-        };
-        let is_leftover = |c: &[usize]| {
-            is_over(ends(c).0.previous, &after, |l| l.next) || is_over(ends(c).1.next, &before, |l| l.previous)
-        };
-        let is_named = |c: &[usize]| tree.root != 0 && (ends(c).0.num == tree.first_leaf || ends(c).1.num == tree.last_leaf);
-        chains.sort_by_key(|c| std::cmp::Reverse((is_named(c), !is_leftover(c), c.len())));
-        // Whatever reaches into something better is a leftover as well.
-        let mut kept: Vec<Vec<usize>> = Vec::new();
-        for c in chains {
-            let (first, last) = ends(&c);
-            let at = kept.partition_point(|k| self.compare(&ends(k).0.first, &first.first).is_lt());
-            let is_behind = at == 0 || self.compare(&ends(&kept[at - 1]).1.last, &first.first).is_lt();
-            let is_before = kept.get(at).is_none_or(|k| self.compare(&last.last, &ends(k).0.first).is_lt());
-            if kept.is_empty() || is_behind && is_before && !is_leftover(&c) {
-                kept.insert(at, c);
-            }
-        }
-        let mut leaves: Vec<Option<Leaf>> = all.into_iter().map(Some).collect();
-        self.leaves = kept.into_iter().flatten().filter_map(|i| leaves[i].take()).collect();
-        self.leaves.len() < leaves.len()
     }
 
     fn key(&self, parent: u32, name: &[u16]) -> CatalogKey {
@@ -604,10 +709,7 @@ impl Rescue {
     }
 
     fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
-        be32(a, 0).cmp(&be32(b, 0)).then_with(|| {
-            let name = CatalogKey::parse(a).map_or(Vec::new(), |k| k.1);
-            self.key(be32(a, 0), &name).compare(b).unwrap_or(Ordering::Equal)
-        })
+        compare(a, b, self.case_sensitive)
     }
 
     /// Returns a leaf the way it can be used, and whether all of it is there. Nothing if nothing in it is good.
@@ -696,10 +798,6 @@ impl Rescue {
         }
     }
 
-    fn is_connected(&self, a: &Leaf, b: &Leaf) -> bool {
-        a.next == Some(b.num) || b.previous == Some(a.num)
-    }
-
     fn node(&self, tree: &BTree, cache: &mut MetaCache, num: u32) -> Result<Node> {
         if let Some(n) = self.mended.get(&num) {
             return Ok(n.clone());
@@ -739,7 +837,7 @@ impl Rescue {
         let mut before: Option<&Leaf> = None;
         let mut has_end = false;
         for leaf in &self.leaves[from..] {
-            is_whole &= before.is_none_or(|b| self.is_connected(b, leaf));
+            is_whole &= before.is_none_or(|b| b.is_connected(leaf));
             before = Some(leaf);
             let Ok(node) = self.node(tree, cache, leaf.num) else {
                 is_whole = false;

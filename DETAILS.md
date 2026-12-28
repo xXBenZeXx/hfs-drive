@@ -74,10 +74,12 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 
 Every drive has a list of all its files. If a part of it is damaged or cannot be read, HFS Drive goes through all the other parts and shows everything that is still in them.
 
-- HFS Drive notices the damage when somebody opens a folder that it concerns. A message tells you about it. From then on, the drive can only be read. Files that programs are just writing to can still be finished.
+- HFS Drive notices the damage when somebody opens a folder or file that it concerns. A message tells you about it. From then on, the drive can only be read. Files that programs are just writing to can still be finished.
 - Choose "Copy everything" first. The report lists what is missing. After that, First Aid in Disk Utility on a Mac can try to repair the drive. As soon as it has changed the drive, HFS Drive can write to it again.
 - A folder that has lost its entry in the list still has its contents. Mostly it gets its name and its place back. If nobody knows them any more, it is in the folder "lost+found" on the top level, with a number instead of its name.
 - Of some files, only the name is left. They appear in their folder, but they cannot be opened. In rare cases, a damaged file looks like an empty one, and nothing on the drive tells the difference.
+- Of a large file, sometimes only a part is lost. "Copy everything" saves the rest with "(incomplete)" in its name. Other programs get an error when they reach the part that is lost.
+- If the part of a drive with the newest changes cannot be read, HFS Drive shows the state before them and tells you. Files that were changed last may be missing or old then. This can happen with HFS+ if the drive was not ejected and its journal is damaged, and with APFS if its newest state is.
 - The Explorer does not say that something is missing in a folder. Other programs get an error after the last file, so that a copy does not look complete by mistake.
 - If the drive is failing, it can take some minutes to find everything that is left. Other folders can be used meanwhile, and you can eject the drive at any time.
 - HFS Drive only uses what is still in the list. It does not search the rest of the drive for lost or deleted files.

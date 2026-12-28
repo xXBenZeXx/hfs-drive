@@ -126,7 +126,7 @@ impl Container {
             Container::CoreStorage(c) => {
                 let (contents, refused) = c.contents(number, key)?;
                 let mut volume = Volume::open_with(contents, write && refused.is_none(), searching)?;
-                if write && refused.is_some() {
+                if write && refused.is_some() && volume.read_only == Some(ReadOnly::Requested) {
                     volume.read_only = refused;
                 }
                 Ok(FileSystem::Hfs(fs::FileSystem::new(volume)))

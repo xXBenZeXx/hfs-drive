@@ -306,11 +306,17 @@ fn announce(e: &Entry) {
     }
     let about = std::slice::from_ref(e);
     match e.state {
-        State::Ready(Some(ReadOnly::OldDamaged | ReadOnly::ListDamaged)) => {
-            let text = t!(
-                "The list of files is damaged, so some files may be missing. Click here to save everything that is left.",
-                "Die Liste der Dateien ist beschädigt. Vielleicht fehlen einzelne Dateien. Hier klicken, um alles zu sichern, was noch da ist.",
-            );
+        State::Ready(Some(reason @ (ReadOnly::OldDamaged | ReadOnly::ListDamaged | ReadOnly::ChangesLost))) => {
+            let text = match reason {
+                ReadOnly::ChangesLost => t!(
+                    "The newest changes cannot be read, so files that were changed last may be missing or old. Click here to save everything that is left.",
+                    "Die neuesten Änderungen sind nicht lesbar. Zuletzt geänderte Dateien fehlen vielleicht oder sind älter. Hier klicken, um alles zu sichern, was noch da ist.",
+                ),
+                _ => t!(
+                    "The list of files is damaged, so some files may be missing. Click here to save everything that is left.",
+                    "Die Liste der Dateien ist beschädigt. Vielleicht fehlen einzelne Dateien. Hier klicken, um alles zu sichern, was noch da ist.",
+                ),
+            };
             tell(&tag_of(&e.key), Click::Volumes(vec![e.key.clone()]), &text::name(e), &text, true);
         }
         state if is_bad(state) => {
@@ -443,7 +449,7 @@ fn has_failed(before: Option<&Entry>, now: &Entry, damaged: &[&Entry]) -> bool {
 
 /// Damage in the list of files only turns out when somebody opens the folder.
 fn has_new_gaps(before: Option<&Entry>, now: &Entry) -> bool {
-    now.state.has_gaps() && before.is_some_and(|o| matches!(o.state, State::Ready(_)) && !o.state.has_gaps())
+    now.state.has_gaps() && before.is_some_and(|o| matches!(o.state, State::Ready(_)) && o.state != now.state)
 }
 
 /// Messages stay in the list of Windows. "The drive can be unplugged now" must not still be there
@@ -1480,12 +1486,13 @@ mod tests {
     const LIST: State = State::Ready(Some(ReadOnly::ListDamaged));
     const FAILED: State = State::Ready(Some(ReadOnly::WriteFailed));
     const STOPPED: State = State::Ready(Some(ReadOnly::MarkedDamaged));
+    const OLDER: State = State::Ready(Some(ReadOnly::ChangesLost));
     const READ: State = State::Ready(Some(ReadOnly::Requested));
 
     #[test]
     fn windows_of_a_damaged_drive_stay_open() {
         for before in [READ, State::Ready(None), State::Ready(Some(ReadOnly::Apfs))] {
-            for now in [LIST, FAILED, STOPPED, before] {
+            for now in [LIST, FAILED, STOPPED, OLDER, before] {
                 assert!(is_same_drive(&e("1.1", before), &e("1.1", now)), "{before:?} {now:?}");
             }
         }
@@ -1507,7 +1514,10 @@ mod tests {
         assert!(fails(State::Ready(None), FAILED, &[&damaged]) && fails(LIST, FAILED, &[]) && fails(STOPPED, FAILED, &[]));
         assert!(!fails(FAILED, FAILED, &[]) && !fails(LIST, LIST, &[]) && !fails(State::Opening, FAILED, &[]));
         assert_ne!(tag_of("1.2.0"), tag_of("1.2.1"));
-        assert!([LIST, FAILED, STOPPED].into_iter().all(is_bad) && !is_bad(READ) && !is_bad(State::Opening));
+        assert!([LIST, FAILED, STOPPED, OLDER].into_iter().all(is_bad) && !is_bad(READ) && !is_bad(State::Opening));
+        // If the last changes are lost, the list of files can still turn out to be damaged as well.
+        let older = e("1.2.0", OLDER);
+        assert!(has_new_gaps(Some(&older), &damaged) && !has_new_gaps(Some(&older), &older) && !has_new_gaps(Some(&damaged), &damaged));
     }
 
     #[test]

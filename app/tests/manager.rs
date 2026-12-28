@@ -1512,6 +1512,64 @@ fn a_damaged_volume_stays_as_it_is() {
     });
 }
 
+const OLDER: State = State::Ready(Some(ReadOnly::ChangesLost));
+
+/// The drive was pulled out while it was in use, and now the place for its last changes cannot be read. Everything else is
+/// still there, and nothing on the drive changes, although writing was allowed. The next time, it may be in order again.
+#[test]
+fn the_last_changes_are_lost() {
+    let hfs = Photos::on_hfs("journaled");
+    let apfs = Photos::on_one_apfs_volume();
+    std::thread::scope(|s| {
+        for photos in [&hfs, &apfs] {
+            s.spawn(move || {
+                let dev = Failing::new(photos.data.clone(), Vec::new(), 0);
+                let (c, all) = Computer::with_failing(&dev, 1, true);
+                let e = &all[0];
+                let is_apfs = &photos.data[32..36] == b"NXSB";
+                let mut in_use = None;
+                for i in 0..4 {
+                    let f = fs::File::create(root(e).join(format!("Neu {i}.txt"))).unwrap();
+                    io::Write::write_all(&mut &f, b"neu").unwrap();
+                    f.sync_all().unwrap();
+                    in_use = Some(dev.snapshot());
+                }
+                let data = in_use.unwrap();
+                let number = |at: usize, len: usize, is_big: bool| {
+                    let b = &data[at..at + len];
+                    if is_big { b.iter().fold(0, |n, b| n << 8 | u64::from(*b)) } else { b.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b)) }
+                };
+                // The start of the journal, or of the newest state.
+                let bad = if is_apfs {
+                    let (first, count) = (number(112, 8, false), number(104, 4, false));
+                    let is_start = |no: &u64| data[*no as usize * 4096 + 32..][..4] == *b"NXSB";
+                    (first..first + count).filter(is_start).max_by_key(|no| number(*no as usize * 4096 + 16, 8, false)).unwrap() * 4096
+                } else {
+                    let info = number(1024 + 12, 4, true) * number(1024 + 40, 4, true);
+                    number(info as usize + 36, 8, true)
+                };
+                // It is ejected here, but on the disk it looks as if nobody had done that.
+                assert_eq!(c.manager.eject(&e.key, true), Reply::Done);
+                dev.replace(data.clone());
+                dev.fail_at(vec![bad..bad + 4096], 0);
+                assert_eq!(c.manager.open(&e.key), Reply::Done);
+                let now = c.drives(1).remove(0);
+                assert_eq!((now.state, now.write), (OLDER, true), "APFS {is_apfs}");
+                assert_eq!(count_photos(&now).unwrap(), damage::PHOTOS);
+                assert_eq!(fs::read(root(&now).join("Neu 0.txt")).unwrap(), b"neu");
+                assert!(fs::write(root(&now).join("Noch eins.txt"), b"x").is_err());
+                assert!(dev.snapshot() == data, "something was written");
+                assert_eq!(c.manager.eject(&e.key, false), Reply::Done);
+                assert!(c.manager.board().snapshot().notices.is_empty());
+                dev.fail_at(Vec::new(), 0);
+                assert_eq!(c.manager.open(&e.key), Reply::Done);
+                let now = c.drives(1).remove(0);
+                assert_eq!((now.state, fs::read(root(&now).join("Neu 3.txt")).unwrap()), (State::Ready(None), b"neu".to_vec()));
+            });
+        }
+    });
+}
+
 /// What was written last does not get to the disk, although the damage is already known. That is worse, so the user has to
 /// see it.
 #[test]

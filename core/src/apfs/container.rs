@@ -11,6 +11,7 @@ use crate::crypt::{Id, Key};
 use crate::describe::{Known, outcome};
 use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
+use crate::rescue::MANY;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -115,6 +116,18 @@ pub struct Container {
     pub(super) is_newest: bool,
     /// Number of the latest change on the disk, even if it is not complete.
     pub(super) newest: u64,
+    /// This is not the latest state, because that one cannot be read. Or nobody can tell whether there was a later one.
+    pub(super) is_behind: bool,
+}
+
+/// Whether there can be a later state than this one, of which some part cannot be read. `places` are the blocks of the area for
+/// checkpoints with the numbers of their changes, and nothing for the ones that cannot be read. The area is used again from
+/// the beginning when it is full.
+fn is_next_unreadable(head: &Block, places: &[Option<u64>]) -> bool {
+    let next = le32(head, 128) as usize;
+    let behind = (0..places.len()).map(|i| places[(next + i) % places.len()]);
+    // A later state would be right behind this one. After it, there are only old ones.
+    behind.take_while(|p| p.is_none_or(|xid| xid > head.xid())).any(|p| p.is_none())
 }
 
 impl Container {
@@ -154,9 +167,18 @@ impl Container {
     pub fn open_for(dev: Arc<dyn BlockDevice>, known: Option<(usize, &Key)>) -> Result<Container> {
         let (size, area) = Self::layout(&*dev)?;
         let blocks = Arc::new(Blocks::new(dev, size));
-        let read: Vec<Result<Block>> = std::iter::once(0).chain(area).map(|no| blocks.raw(no)).collect();
+        let numbers = || std::iter::once(0).chain(area.clone());
+        let mut read: Vec<Result<Block>> = numbers().map(|no| blocks.raw(no)).collect();
+        if read.iter().filter(|b| b.is_err()).count() <= MANY {
+            // Some disks only have trouble for a moment.
+            read.iter_mut().zip(numbers()).filter(|(b, _)| b.is_err()).for_each(|(b, no)| *b = blocks.raw(no));
+        }
         // The latest one may be on a bad spot. Then it is not certain that there is nothing newer.
         let all_read = read.iter().all(|b| b.is_ok());
+        let change = |b: &Result<Block>| b.as_ref().ok().map(|b| if b.is_intact() { b.xid() } else { 0 });
+        let places: Vec<Option<u64>> = read[1..].iter().map(change).collect();
+        // Without any superblock, a bad place or a silent disk says more than that there is none.
+        let unreadable = read.iter().position(|b| b.is_err()).and_then(|i| read.swap_remove(i).err());
         let mut heads: Vec<Block> = read
             .into_iter()
             .flatten()
@@ -167,11 +189,19 @@ impl Container {
 
         // After a power failure, parts of the latest state may be missing. The one before is
         // complete then. If it is not, the disk has bad spots, and the latest state is the best.
-        let (mut best, mut error) = (None, Error::corrupt("the container has no valid superblock"));
+        let nowhere = || Error::corrupt("the container has no valid superblock");
+        let (mut best, mut error) = (None, unreadable.unwrap_or_else(nowhere));
         for (i, head) in heads.into_iter().enumerate() {
-            match Self::with(&blocks, head) {
-                Ok(c) if c.is_complete(known) => return Ok(Container { is_newest: i == 0 && all_read, newest, ..c }),
-                Ok(c) => best = best.or(Some(Container { newest, ..c })),
+            let is_behind = head.xid() < newest || is_next_unreadable(&head, &places);
+            let attempt = || Self::with(&blocks, head.clone()).map(|c| { let r = c.check(known); (c, r) });
+            let mut state = attempt();
+            if i == 0 && matches!(state, Err(Error::Io(_)) | Ok((_, Err(Error::Io(_))))) {
+                // It must not look incomplete only because the disk had trouble for a moment.
+                state = attempt();
+            }
+            match state {
+                Ok((c, Ok(()))) => return Ok(Container { is_newest: i == 0 && all_read, newest, is_behind, ..c }),
+                Ok((c, Err(_))) => best = best.or(Some(Container { newest, is_behind, ..c })),
                 Err(e) if i == 0 => error = e,
                 Err(_) => {}
             }
@@ -188,7 +218,7 @@ impl Container {
             return Err(Error::Unsupported(format!("container with unknown features ({features:#x})")));
         }
         let map = Arc::new(ObjectMap::open(blocks, le64(&head, 160), head.xid(), None)?);
-        Ok(Container { blocks: blocks.clone(), head, map, is_newest: false, newest: 0 })
+        Ok(Container { blocks: blocks.clone(), head, map, is_newest: false, newest: 0, is_behind: false })
     }
 
     /// See [`describe`](crate::describe).
@@ -207,7 +237,7 @@ impl Container {
         let Ok(c) = container else { return out };
         let keys = c.keybag();
         let free = c.free().map_or("unknown".into(), |n| n.to_string());
-        out.push(format!("newest change {}, complete: {}, free bytes: {free}", c.xid(), c.is_complete(None)));
+        out.push(format!("newest change {}, complete: {}, free bytes: {free}", c.xid(), c.check(None).is_ok()));
         out.push(format!("writing: {}", outcome(&Writer::open(&c))));
         for (i, volume) in c.volumes() {
             let head = match volume {
@@ -232,16 +262,17 @@ impl Container {
         out
     }
 
-    fn is_complete(&self, known: Option<(usize, &Key)>) -> bool {
-        self.volumes().into_iter().all(|(i, v)| {
-            v.is_ok_and(|head| {
-                let key = known.filter(|k| k.0 == i).map(|k| k.1);
-                let has_snapshots = Volume::has_list_of_snapshots(&self.blocks, &head);
+    /// Fails if something is missing in this state.
+    fn check(&self, known: Option<(usize, &Key)>) -> Result<()> {
+        self.volumes().into_iter().try_for_each(|(i, v)| {
+            let (head, key) = (v?, known.filter(|k| k.0 == i).map(|k| k.1));
+            Volume::check_list_of_snapshots(&self.blocks, &head)?;
+            match Volume::new(&self.blocks, self.xid(), head, key) {
                 // Not being able to read a volume is no reason to go back to an older state. While a Mac encrypts a
                 // volume, the contents of its files change where they are, so an older state would be garbage.
-                let is_locked = |e: &Error| matches!(e, Error::Encrypted | Error::HalfEncrypted | Error::Unsupported(_));
-                has_snapshots && Volume::new(&self.blocks, self.xid(), head, key).map_or_else(|e| is_locked(&e), |_| true)
-            })
+                Err(Error::Encrypted | Error::HalfEncrypted | Error::Unsupported(_)) => Ok(()),
+                r => r.map(|_| ()),
+            }
         })
     }
 

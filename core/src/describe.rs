@@ -116,6 +116,7 @@ pub(crate) fn hfs(dev: &Arc<dyn BlockDevice>, is_open: bool) -> Vec<String> {
         let journal = match &v.journal {
             JournalState::None => "none".into(),
             JournalState::Ready(j) => format!("fine, {}", if j.is_empty() { "empty" } else { "with changes" }),
+            JournalState::Unusable => "cannot be used".into(),
             JournalState::Stale { size, init, .. } => format!("not in use, {size} bytes, new: {init}"),
         };
         out.push(format!(

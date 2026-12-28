@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::rescue::BadPlaces;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub const PAGE: usize = 4096;
@@ -24,6 +25,19 @@ struct Page {
     used: u64,
 }
 
+/// What is known of a page whose other parts cannot be read.
+#[derive(Clone)]
+struct Part {
+    data: Box<[u8]>,
+    /// One bit per sector.
+    known: u8,
+}
+
+/// The bits of these sectors of a page.
+fn bits(sectors: Range<usize>) -> u8 {
+    (0xFFu16 >> sectors.start) as u8 & (0xFF00u16 >> sectors.end) as u8
+}
+
 pub struct MetaCache {
     dev: Arc<dyn BlockDevice>,
     size: u64,
@@ -40,6 +54,11 @@ pub struct MetaCache {
     slow: HashSet<u64>,
     /// Pages that cannot be read, see [`Self::remember_bad_pages`].
     bad: Option<BadPlaces>,
+    /// The ones that the last search has found, and the ones that the next one already knows.
+    found_bad: BadPlaces,
+    known_bad: BadPlaces,
+    /// Pages of which only an [`Self::overlay`] is known, because the disk could not read what is around it.
+    incomplete: HashMap<u64, Part>,
 }
 
 impl MetaCache {
@@ -56,6 +75,9 @@ impl MetaCache {
             undo: None,
             slow: HashSet::new(),
             bad: None,
+            found_bad: BadPlaces::default(),
+            known_bad: BadPlaces::default(),
+            incomplete: HashMap::new(),
         }
     }
 
@@ -65,7 +87,7 @@ impl MetaCache {
         let copy = |p: &Page| Page { data: p.data.clone(), dirty: 0, overlay: true, used: 0 };
         let mut twin = MetaCache::new(self.dev.clone(), self.max_pages * PAGE);
         twin.pages = self.pages.iter().filter(|(_, p)| p.overlay).map(|(&no, p)| (no, copy(p))).collect();
-        (twin.unit, twin.slow) = (self.unit, self.slow.clone());
+        (twin.unit, twin.slow, twin.incomplete) = (self.unit, self.slow.clone(), self.incomplete.clone());
         twin
     }
 
@@ -86,11 +108,12 @@ impl MetaCache {
 
     fn load(&mut self, no: u64) -> Result<()> {
         self.clock += 1;
-        if let Some(p) = self.pages.get_mut(&no) {
+        let is_incomplete = self.incomplete.contains_key(&no);
+        if let Some(p) = self.pages.get_mut(&no).filter(|_| !is_incomplete) {
             p.used = self.clock;
             return Ok(());
         }
-        if self.bad.as_ref().is_some_and(|b| b.is_hopeless(no)) {
+        if is_incomplete || self.bad.as_ref().is_some_and(|b| b.is_hopeless(no)) {
             return Err(Error::Io(io::Error::other("this place cannot be read")));
         }
         self.make_room();
@@ -120,7 +143,16 @@ impl MetaCache {
 
     /// While this is on, a page that could not be read is not tried again.
     pub fn remember_bad_pages(&mut self, on: bool) {
-        self.bad = on.then(BadPlaces::default);
+        if on {
+            self.bad = Some(std::mem::take(&mut self.known_bad));
+        } else {
+            self.found_bad = self.bad.take().unwrap_or_default();
+        }
+    }
+
+    /// The next search does not have to find out about these pages again.
+    pub(crate) fn know_bad_pages_of(&mut self, other: &mut MetaCache) {
+        self.known_bad = std::mem::take(&mut other.found_bad);
     }
 
     /// Unless there are too many of them, bad pages can be tried once more now.
@@ -152,26 +184,56 @@ impl MetaCache {
         self.check(off, buf.len())?;
         while !buf.is_empty() {
             let (no, at) = (off / PAGE as u64, (off % PAGE as u64) as usize);
-            self.load(no)?;
-            let page = &self.pages[&no].data;
-            let n = (page.len() - at).min(buf.len());
-            buf[..n].copy_from_slice(&page[at..at + n]);
+            let n = (self.page_len(no) - at).min(buf.len());
+            let data = match self.load(no) {
+                Ok(()) => &self.pages[&no].data,
+                Err(e) => {
+                    let needed = bits(at / SECTOR..(at + n).div_ceil(SECTOR));
+                    let known = self.incomplete.get(&no).filter(|p| needed & !p.known == 0);
+                    &known.ok_or(e)?.data
+                }
+            };
+            buf[..n].copy_from_slice(&data[at..at + n]);
             buf = &mut buf[n..];
             off += n as u64;
         }
         Ok(())
     }
 
-    pub fn write(&mut self, off: u64, data: &[u8]) -> Result<()> {
-        self.put(off, data, false)
+    /// Everything is placed over the disk contents once more.
+    pub fn begin_overlay(&mut self) {
+        self.incomplete.clear();
     }
 
-    /// Places data over the disk contents without ever writing it.
-    pub fn overlay(&mut self, off: u64, data: &[u8]) -> Result<()> {
-        self.put(off, data, true)
+    /// Places data over the disk contents without ever writing it. This fails if the disk cannot read what is around it, but
+    /// it is done anyway. From then on, nobody can read the rest of that page, because it might be older.
+    pub fn overlay(&mut self, mut off: u64, mut data: &[u8]) -> Result<()> {
+        self.check(off, data.len())?;
+        let mut result = Ok(());
+        while !data.is_empty() {
+            let (no, at) = (off / PAGE as u64, (off % PAGE as u64) as usize);
+            let len = self.page_len(no);
+            let n = (len - at).min(data.len());
+            if n == len {
+                self.incomplete.remove(&no);
+                self.clock += 1;
+                self.pages.insert(no, Page { data: data[..n].into(), dirty: 0, overlay: true, used: self.clock });
+            } else if let Err(e) = self.load(no) {
+                let part = self.incomplete.entry(no).or_insert_with(|| Part { data: vec![0; len].into(), known: 0 });
+                part.data[at..at + n].copy_from_slice(&data[..n]);
+                part.known |= bits(at.div_ceil(SECTOR)..(at + n) / SECTOR);
+                result = Err(e);
+            } else if let Some(page) = self.pages.get_mut(&no) {
+                page.data[at..at + n].copy_from_slice(&data[..n]);
+                page.overlay = true;
+            }
+            data = &data[n..];
+            off += n as u64;
+        }
+        result
     }
 
-    fn put(&mut self, mut off: u64, mut data: &[u8], overlay: bool) -> Result<()> {
+    pub fn write(&mut self, mut off: u64, mut data: &[u8]) -> Result<()> {
         self.check(off, data.len())?;
         while !data.is_empty() {
             let (no, at) = (off / PAGE as u64, (off % PAGE as u64) as usize);
@@ -182,15 +244,11 @@ impl MetaCache {
                 undo.entry(no).or_insert_with(|| (page.data.clone(), page.dirty));
             }
             page.data[at..at + n].copy_from_slice(&data[..n]);
-            if overlay {
-                page.overlay = true;
-            } else {
-                let from = at / self.unit * self.unit / SECTOR;
-                let to = (at + n).next_multiple_of(self.unit) / SECTOR;
-                let mask = (0xFFu16 >> from) as u8 & (0xFF00u16 >> to) as u8;
-                self.dirty_sectors += (mask & !page.dirty).count_ones() as usize;
-                page.dirty |= mask;
-            }
+            let from = at / self.unit * self.unit / SECTOR;
+            let to = (at + n).next_multiple_of(self.unit) / SECTOR;
+            let mask = bits(from..to);
+            self.dirty_sectors += (mask & !page.dirty).count_ones() as usize;
+            page.dirty |= mask;
             data = &data[n..];
             off += n as u64;
         }
@@ -293,8 +351,15 @@ impl MetaCache {
 mod tests {
     use super::*;
     use std::sync::RwLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct Disk(RwLock<Vec<u8>>);
+    /// The second page can be on a bad place.
+    struct Disk(RwLock<Vec<u8>>, AtomicBool);
+    impl Disk {
+        fn with(b: u8) -> Arc<Disk> {
+            Arc::new(Disk(RwLock::new(vec![b; 20_000]), AtomicBool::new(false)))
+        }
+    }
     impl BlockDevice for Disk {
         fn size(&self) -> u64 {
             self.0.read().unwrap().len() as u64
@@ -303,6 +368,9 @@ mod tests {
             512
         }
         fn read_at(&self, o: u64, b: &mut [u8]) -> std::io::Result<()> {
+            if self.1.load(Ordering::Relaxed) && o < 8192 && o + b.len() as u64 > 4096 {
+                return Err(std::io::Error::other("bad place"));
+            }
             b.copy_from_slice(&self.0.read().unwrap()[o as usize..o as usize + b.len()]);
             Ok(())
         }
@@ -317,7 +385,7 @@ mod tests {
 
     #[test]
     fn only_changed_pieces_are_written_back() {
-        let mut c = MetaCache::new(Arc::new(Disk(RwLock::new(vec![0; 20_000]))), 1 << 20);
+        let mut c = MetaCache::new(Disk::with(0), 1 << 20);
         c.set_unit(1024);
         c.write(1500, &[1; 10]).unwrap();
         c.write(4000, &[2; 200]).unwrap();
@@ -332,7 +400,7 @@ mod tests {
 
     #[test]
     fn operations_can_be_taken_back() {
-        let mut c = MetaCache::new(Arc::new(Disk(RwLock::new(vec![0; 20_000]))), 1 << 20);
+        let mut c = MetaCache::new(Disk::with(0), 1 << 20);
         c.write(0, &[1; 100]).unwrap();
         c.begin();
         c.write(50, &[2; 100]).unwrap();
@@ -345,5 +413,40 @@ mod tests {
         let mut b = [0u8; 1536];
         c.read(0, &mut b).unwrap();
         assert!(b[..100] == [1; 100] && b[100..1024] == [0; 924] && b[1024..] == [7; 512]);
+    }
+
+    #[test]
+    fn a_change_next_to_a_bad_place() {
+        let disk = Disk::with(9);
+        let mut c = MetaCache::new(disk.clone(), 1 << 20);
+        let sector = |c: &mut MetaCache, n: u64| {
+            let mut b = [0; 512];
+            c.read(4096 + n * 512, &mut b).map(|()| b)
+        };
+        disk.1.store(true, Ordering::Relaxed);
+        assert!(c.overlay(4096 + 512, &[1; 1024]).is_err());
+        // The change is known, but nothing else in this page. That stays so, even if the disk can read it later, because
+        // other changes were lost.
+        for is_bad in [true, false] {
+            disk.1.store(is_bad, Ordering::Relaxed);
+            for c in [&mut c.twin(), &mut c] {
+                assert!(sector(c, 1).unwrap() == [1; 512] && sector(c, 2).unwrap() == [1; 512]);
+                assert!([0, 3, 7].into_iter().all(|n| sector(c, n).is_err()) && c.read(4096, &mut [0; 1024]).is_err());
+                c.read(0, &mut [0; 512]).unwrap();
+            }
+        }
+        assert!(c.overlay(4096 + 3584, &[2; 512]).is_err() && sector(&mut c, 7).unwrap() == [2; 512] && sector(&mut c, 0).is_err());
+        // Now all of them once more.
+        c.begin_overlay();
+        c.overlay(4096 + 512, &[1; 1024]).unwrap();
+        c.overlay(4096 + 3584, &[2; 512]).unwrap();
+        let all: Vec<u8> = (0..8).map(|n| sector(&mut c, n).unwrap()[0]).collect();
+        assert_eq!(all, [9, 1, 1, 9, 9, 9, 9, 2]);
+        // If all of a page changes, nobody has to read it.
+        disk.1.store(true, Ordering::Relaxed);
+        let mut c = MetaCache::new(disk, 1 << 20);
+        c.overlay(4096, &[3; 4096]).unwrap();
+        c.overlay(4096 + 512, &[4; 512]).unwrap();
+        assert!(sector(&mut c, 0).unwrap() == [3; 512] && sector(&mut c, 1).unwrap() == [4; 512]);
     }
 }

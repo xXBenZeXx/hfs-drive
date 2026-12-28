@@ -503,7 +503,7 @@ impl Volume {
         let mut v = Volume::of(blocks, head, map, tree, extents, vault);
         if let Err(Error::NotFound) = v.inode(ROOT) {
             v.root |= SYSTEM_NUMBERS;
-            v.inode(v.root).map_err(|_| damaged("the volume has no top folder"))?;
+            v.inode(v.root).map_err(|e| if let Error::Io(_) = e { e } else { damaged("the volume has no top folder") })?;
         }
         Ok(v)
     }
@@ -535,10 +535,10 @@ impl Volume {
         if kind & PHYSICAL != 0 { Tree::at(blocks, oid) } else { Tree::open(blocks, map.load(oid)?, Some((map, oid))) }
     }
 
-    /// Whether the list of snapshots is there, even if it is empty.
-    pub(super) fn has_list_of_snapshots(blocks: &Arc<Blocks>, head: &Header) -> bool {
+    /// Fails if the list of snapshots is not there. It can be empty.
+    pub(super) fn check_list_of_snapshots(blocks: &Arc<Blocks>, head: &Header) -> Result<()> {
         let (oid, kind) = (le64(&head.0, 152), le32(&head.0, 124));
-        oid == 0 || kind & PHYSICAL == 0 || Tree::at(blocks, oid).is_ok()
+        if oid != 0 && kind & PHYSICAL != 0 { Tree::at(blocks, oid).map(|_| ()) } else { Ok(()) }
     }
 
     /// All snapshots, starting with the oldest one. The second part says what could not be read, if there was anything.

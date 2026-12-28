@@ -71,6 +71,7 @@ pub fn size(bytes: u64) -> String {
 pub fn state(e: &Entry) -> String {
     match e.state {
         State::Ready(None) => t!("Reading and writing", "Lesen und Schreiben"),
+        State::Ready(Some(ReadOnly::ChangesLost)) => t!("Older state, read-only", "Älterer Stand, nur Lesen"),
         s if s.has_gaps() => t!("Damaged, read-only", "Beschädigt, nur Lesen"),
         State::Ready(Some(_)) => t!("Read-only", "Nur Lesen"),
         State::Opening => t!("Is being opened", "Wird geöffnet"),
@@ -89,8 +90,12 @@ pub fn summary(e: &Entry) -> String {
 fn about_image(e: &Entry) -> Option<String> {
     Some(match e.state {
         State::Ready(Some(ReadOnly::ListDamaged)) => t!(
-            "The list of files in it is damaged. Some files may be missing, and everything else can still be copied. HFS Drive only reads images and backups, so nothing in them is ever changed.",
-            "Die Liste der Dateien darin ist beschädigt. Vielleicht fehlen einzelne Dateien, alles andere lässt sich noch kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
+            "The list of files in it is damaged. Some files may be missing or incomplete, and everything else can still be copied. HFS Drive only reads images and backups, so nothing in them is ever changed.",
+            "Die Liste der Dateien darin ist beschädigt. Vielleicht fehlen einzelne Dateien oder sind unvollständig, alles andere lässt sich noch kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
+        ),
+        State::Ready(Some(ReadOnly::ChangesLost)) => t!(
+            "The part with the newest changes cannot be read. HFS Drive shows the state before them, so files that were changed last may be missing or old. Everything else can still be copied. HFS Drive only reads images and backups, so nothing in them is ever changed.",
+            "Der Teil mit den neuesten Änderungen ist nicht lesbar. HFS Drive zeigt den Stand davor. Zuletzt geänderte Dateien fehlen deshalb vielleicht oder sind älter. Alles andere lässt sich noch kopieren. HFS Drive liest Abbilder und Backups nur, geändert wird darin nichts.",
         ),
         State::Ready(r) if r != Some(ReadOnly::OldDamaged) => t!(
             "Files can be copied from it. HFS Drive only reads images and backups, so nothing in them is ever changed.",
@@ -208,8 +213,12 @@ pub fn explanation(e: &Entry) -> String {
                 "Dateien lassen sich kopieren, aber die Liste der Dateien ist beschädigt. Deshalb fehlen vielleicht einige.",
             ),
             ReadOnly::ListDamaged => t!(
-                "The list of files on this drive is damaged. Some files may be missing, and everything else can still be copied. It is best to choose “Copy everything” first. After that, First Aid in Disk Utility on a Mac can try to repair the drive.",
-                "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Vielleicht fehlen einzelne Dateien, alles andere lässt sich noch kopieren. Am besten zuerst „Alles sichern“ wählen. Danach kann „Erste Hilfe“ im Festplattendienstprogramm am Mac versuchen, das Laufwerk zu reparieren.",
+                "The list of files on this drive is damaged. Some files may be missing or incomplete, and everything else can still be copied. It is best to choose “Copy everything” first. After that, First Aid in Disk Utility on a Mac can try to repair the drive.",
+                "Die Liste der Dateien auf diesem Laufwerk ist beschädigt. Vielleicht fehlen einzelne Dateien oder sind unvollständig, alles andere lässt sich noch kopieren. Am besten zuerst „Alles sichern“ wählen. Danach kann „Erste Hilfe“ im Festplattendienstprogramm am Mac versuchen, das Laufwerk zu reparieren.",
+            ),
+            ReadOnly::ChangesLost => t!(
+                "The part of this drive with the newest changes cannot be read. HFS Drive shows the state before them, so files that were changed last may be missing or old. Everything else can still be copied. It is best to choose “Copy everything” first. After that, First Aid in Disk Utility on a Mac can try to repair the drive.",
+                "Der Teil dieses Laufwerks mit den neuesten Änderungen ist nicht lesbar. HFS Drive zeigt den Stand davor. Zuletzt geänderte Dateien fehlen deshalb vielleicht oder sind älter. Alles andere lässt sich noch kopieren. Am besten zuerst „Alles sichern“ wählen. Danach kann „Erste Hilfe“ im Festplattendienstprogramm am Mac versuchen, das Laufwerk zu reparieren.",
             ),
             ReadOnly::ApfsSpecial => t!(
                 "Files can be copied from this drive. HFS Drive cannot change anything on it. It belongs to a Mac or to Time Machine, or has something on it that HFS Drive does not know well enough.",

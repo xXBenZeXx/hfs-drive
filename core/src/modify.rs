@@ -376,6 +376,12 @@ impl Volume {
                 .collect()
         }
         let (old, new) = (entries(old), entries(new));
+        if !old.is_empty() || !new.is_empty() {
+            self.changes_to_pieces += 1;
+            if self.pieces.is_some() {
+                self.changed_since.insert(id);
+            }
+        }
         let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
         let (old, new) = (&old[same..], &new[same..]);
         let encode = |e: &ExtentRecord| {

@@ -8,6 +8,7 @@
 use crate::bytes::{be16, be32};
 use crate::device::BlockDevice;
 use crate::error::{Error, Result};
+use std::collections::{BTreeMap, HashMap};
 
 const MAGIC: u32 = 0x4A4E_4C78; // "JNLx"
 const ENDIAN: u32 = 0x1234_5678;
@@ -65,19 +66,41 @@ pub struct Journal {
     sequence: u32,
 }
 
-/// Transactions that are waiting in a journal.
+/// Changes in the order in which they were made: places on the partition and their new contents.
+#[derive(Debug, Default)]
+struct Changes {
+    all: BTreeMap<usize, (u64, Vec<u8>)>,
+    /// The last one for every place of a certain length. Many places change again and again.
+    latest: HashMap<(u64, usize), usize>,
+}
+
+impl Extend<(u64, Vec<u8>)> for Changes {
+    fn extend<T: IntoIterator<Item = (u64, Vec<u8>)>>(&mut self, new: T) {
+        for (at, data) in new {
+            let n = self.all.last_key_value().map_or(0, |(n, _)| n + 1);
+            if let Some(old) = self.latest.insert((at, data.len()), n) {
+                self.all.remove(&old);
+            }
+            self.all.insert(n, (at, data));
+        }
+    }
+}
+
+/// Transactions that are waiting in a journal. All of their contents are here, because a disk that is failing may not be able to
+/// read them again, and they must not get to their places halfway.
 #[derive(Debug)]
 pub struct Pending {
-    lists: Vec<u64>,
+    changes: Changes,
     end: u64,
     sequence: u32,
-    /// Part of the journal is unreadable. The volume may be inconsistent.
-    pub damaged: bool,
+    /// Why there are no more of them, although there should be. The volume may be inconsistent.
+    pub problem: Option<Error>,
 }
 
 impl Pending {
-    pub fn is_empty(&self) -> bool {
-        self.lists.is_empty()
+    /// Hands out the changes in their order: (place on the partition, contents).
+    pub fn apply(&self, mut change: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        self.changes.all.values().try_for_each(|(at, data)| change(*at, data))
     }
 }
 
@@ -217,7 +240,7 @@ impl Journal {
         Ok(())
     }
 
-    /// Reads one block list and checks everything in it. `None` means: no valid list here.
+    /// Reads one block list. `None` means: no valid list here.
     fn read_list(&self, dev: &dyn BlockDevice, pos: u64) -> Result<Option<List>> {
         let o = self.order;
         let mut b = vec![0u8; self.list_size as usize];
@@ -246,90 +269,91 @@ impl Journal {
             }
             // Blocks that were freed again before the commit are marked with -1.
             if number != u64::MAX {
-                let Some(target) = number.checked_mul(self.header_size) else { return Ok(None) };
-                if flags & FLAG_CHECK_BLOCKS != 0 && sum != 0 {
-                    let mut data = vec![0u8; len as usize];
-                    self.read(dev, data_pos, &mut data)?;
-                    if checksum(&data) != sum {
-                        return Ok(None);
-                    }
-                }
-                blocks.push((target, data_pos, len));
+                let exists = |t: &u64| t.checked_add(len.into()).is_some_and(|end| end <= dev.size());
+                let Some(target) = number.checked_mul(self.header_size).filter(exists) else { return Ok(None) };
+                let sum = Some(sum).filter(|&s| flags & FLAG_CHECK_BLOCKS != 0 && s != 0);
+                blocks.push(Changed { target, pos: data_pos, len, sum });
             }
             data_pos = self.wrap(data_pos + u64::from(len));
         }
         Ok(Some(List { sequence: o.r32(&b, ENTRY + 12), first: flags & FLAG_FIRST != 0, next: self.wrap(pos + used), used, blocks }))
     }
 
+    fn contents(&self, dev: &dyn BlockDevice, c: &Changed) -> Result<Vec<u8>> {
+        let mut data = vec![0u8; c.len as usize];
+        self.read(dev, c.pos, &mut data)?;
+        if c.sum.is_some_and(|s| checksum(&data) != s) { Err(damaged()) } else { Ok(data) }
+    }
+
     /// Finds all complete transactions that have not been applied yet, following the same rules
     /// as macOS. It also accepts transactions behind the recorded end if they continue the
     /// numbering, because only the note about them may have been lost.
-    pub fn pending(&self, dev: &dyn BlockDevice) -> Result<Pending> {
+    pub fn pending(&self, dev: &dyn BlockDevice) -> Pending {
         let mut found =
-            Pending { lists: Vec::new(), end: self.wrap(self.start), sequence: self.sequence, damaged: false };
+            Pending { changes: Changes::default(), end: self.wrap(self.start), sequence: self.sequence, problem: None };
         if self.is_empty() {
-            return Ok(found);
+            return found;
         }
         let end = self.wrap(self.end);
         let mut pos = self.wrap(self.start);
         let (mut beyond, mut last, mut walked) = (false, 0u32, 0u64);
-        // Position in `lists` where the transaction being read began.
-        let mut txn = 0usize;
+        // What the transaction that is being read has changed so far. It only counts as a whole.
+        let mut unfinished: Vec<(u64, Vec<u8>)> = Vec::new();
         while walked < self.size {
-            let Some(list) = self.read_list(dev, pos)? else {
-                if !beyond {
-                    // The header promises more than there is. The transaction this list belongs
-                    // to is incomplete and must not be applied halfway.
-                    found.damaged = true;
-                    found.lists.truncate(txn);
+            let is_next = |n: u32| last == 0 || n == 0 || n == last || n == last.wrapping_add(1);
+            let list = match self.read_list(dev, pos).and_then(|l| l.filter(|l| is_next(l.sequence)).ok_or_else(damaged)) {
+                Ok(list) => list,
+                // Behind the recorded end, nothing has to be there.
+                Err(Error::Corrupt(_)) if beyond => break,
+                Err(e) => {
+                    // The header promises more than there is, or nobody can tell whether there is more. This list could belong
+                    // to the transaction before it, and that must not be applied halfway.
+                    unfinished.clear();
+                    found.problem = Some(e);
+                    break;
                 }
-                break;
             };
-            if last != 0 && list.sequence != 0 && list.sequence != last && list.sequence != last.wrapping_add(1) {
-                break;
-            }
             if beyond && list.sequence == 0 {
                 break; // written by a system without numbering, so nothing proves it is new
             }
             if list.first {
-                txn = found.lists.len();
+                found.changes.extend(unfinished.drain(..));
+            }
+            match list.blocks.iter().map(|c| Ok((c.target, self.contents(dev, c)?))).collect::<Result<Vec<_>>>() {
+                Ok(new) => unfinished.extend(new),
+                Err(e) => {
+                    unfinished.clear();
+                    found.problem = Some(e).filter(|e| !beyond || matches!(e, Error::Io(_)));
+                    break;
+                }
             }
             last = list.sequence;
-            found.lists.push(pos);
             walked += list.used;
             pos = list.next;
             if pos == end {
+                // The header knows that everything up to here is finished, and nothing behind it can change that.
                 beyond = true;
+                found.changes.extend(unfinished.drain(..));
             }
         }
+        found.changes.extend(unfinished);
         found.end = pos;
         if last != 0 {
             found.sequence = last;
         }
-        Ok(found)
-    }
-
-    /// Hands out the waiting blocks in the order they were written: (place on the partition, contents).
-    pub fn replay(&self, dev: &dyn BlockDevice, pending: &Pending, mut apply: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
-        for &pos in &pending.lists {
-            let list = self.read_list(dev, pos)?.ok_or_else(|| Error::corrupt("journal changed while reading it"))?;
-            for (target, data_pos, len) in list.blocks {
-                let mut data = vec![0u8; len as usize];
-                self.read(dev, data_pos, &mut data)?;
-                apply(target, &data)?;
-            }
-        }
-        Ok(())
+        found
     }
 
     /// Notes that everything from [`Self::pending`] is applied and safely on disk.
     pub fn mark_replayed(&mut self, dev: &dyn BlockDevice, pending: &Pending) -> Result<()> {
-        self.start = pending.end;
-        self.end = pending.end;
-        self.sequence = pending.sequence;
-        self.write_header(dev)?;
-        dev.flush()?;
-        Ok(())
+        let before = (self.start, self.end, self.sequence);
+        (self.start, self.end, self.sequence) = (pending.end, pending.end, pending.sequence);
+        let r = self.write_header(dev).and_then(|()| Ok(dev.flush()?));
+        if r.is_err() {
+            // It has to be done again.
+            (self.start, self.end, self.sequence) = before;
+        }
+        r
     }
 
     /// Bytes a transaction with these blocks occupies.
@@ -400,6 +424,125 @@ struct List {
     first: bool,
     next: u64,
     used: u64,
-    /// (target on the partition, position in the journal, length)
-    blocks: Vec<(u64, u64, u32)>,
+    blocks: Vec<Changed>,
+}
+
+/// New contents for a place on the partition.
+struct Changed {
+    target: u64,
+    /// Where they are in the journal.
+    pos: u64,
+    len: u32,
+    /// Their checksum. Old Macs did not note any.
+    sum: Option<u32>,
+}
+
+fn damaged() -> Error {
+    Error::corrupt("journal: a part of it is damaged")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    struct Disk(RwLock<Vec<u8>>);
+    impl BlockDevice for Disk {
+        fn size(&self) -> u64 {
+            self.0.read().unwrap().len() as u64
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_at(&self, o: u64, b: &mut [u8]) -> std::io::Result<()> {
+            b.copy_from_slice(&self.0.read().unwrap()[o as usize..o as usize + b.len()]);
+            Ok(())
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> std::io::Result<()> {
+            self.0.write().unwrap()[o as usize..o as usize + b.len()].copy_from_slice(b);
+            Ok(())
+        }
+    }
+
+    const SIZE: u64 = 256 * 1024;
+
+    /// A journal whose lists are so short that a larger transaction needs two of them, and three transactions with 10, 40 and
+    /// 5 blocks. Also returns where each of them begins, and where the last one ends.
+    fn three_transactions() -> (Disk, Vec<u64>) {
+        let disk = Disk(RwLock::new(vec![0; SIZE as usize]));
+        let mut j = Journal { list_size: 512, ..Journal::create(&disk, 0, SIZE).unwrap() };
+        let mut places = vec![j.end];
+        for (n, count) in [(1, 10), (2, 40), (3, 5)] {
+            let blocks: Vec<(u64, Vec<u8>)> = (0..count).map(|i| (i * 512, vec![n; 512])).collect();
+            j.commit(&disk, &blocks).unwrap();
+            places.push(j.end);
+        }
+        (disk, places)
+    }
+
+    /// Which transactions count: the last one of each block, and whether some are lost.
+    fn found(disk: &Disk) -> (Vec<u8>, bool) {
+        let j = Journal::load(disk, 0, SIZE).unwrap();
+        let (pending, mut blocks) = (j.pending(disk), vec![0; 40]);
+        pending.apply(|at, data| { blocks[at as usize / 512] = data[0]; Ok(()) }).unwrap();
+        (blocks, pending.problem.is_some())
+    }
+
+    fn all(ones: usize, twos: usize, threes: usize) -> Vec<u8> {
+        (0..40).map(|i| if i < threes { 3 } else if i < twos { 2 } else if i < ones { 1 } else { 0 }).collect()
+    }
+
+    #[test]
+    fn a_transaction_counts_completely_or_not_at_all() {
+        let (disk, places) = three_transactions();
+        assert_eq!(found(&disk), (all(10, 40, 5), false));
+        // The second one has two lists: 30 blocks belong to the first one, and 10 to the other one.
+        let second = places[1] + 512 + 30 * 512;
+        let bad = |at: u64| {
+            let (disk, _) = three_transactions();
+            disk.write_at(at, &[9; 512]).unwrap();
+            found(&disk)
+        };
+        // Without a list, nobody knows whether it belongs to the transaction before it.
+        assert_eq!(bad(places[0]), (all(0, 0, 0), true));
+        assert_eq!(bad(places[0] + 512), (all(0, 0, 0), true));
+        assert_eq!(bad(places[1]), (all(0, 0, 0), true));
+        assert_eq!(bad(places[1] + 512), (all(10, 0, 0), true));
+        assert_eq!(bad(second), (all(10, 0, 0), true));
+        assert_eq!(bad(second + 512), (all(10, 0, 0), true), "the first half of it must not count");
+        assert_eq!(bad(places[2]), (all(10, 0, 0), true));
+        assert_eq!(bad(places[2] + 512), (all(10, 40, 0), true));
+    }
+
+    /// The note about the end of a transaction is written last. If only that is missing, all of it is there and counts. But if
+    /// its second half is missing as well, nothing of it does, and nothing that was finished is lost.
+    #[test]
+    fn a_transaction_behind_the_end() {
+        for (is_half, wanted) in [(false, all(10, 40, 5)), (true, all(10, 0, 0))] {
+            let (disk, places) = three_transactions();
+            let mut j = Journal::load(&disk, 0, SIZE).unwrap();
+            j.end = places[1];
+            j.write_header(&disk).unwrap();
+            if is_half {
+                disk.write_at(places[1] + 512 + 31 * 512, &[9; 512]).unwrap();
+            }
+            assert_eq!(found(&disk), (wanted, false), "{is_half}");
+        }
+    }
+
+    /// What should be in a place has never arrived there, and something old is still in it.
+    #[test]
+    fn an_old_list_in_the_middle() {
+        let (disk, places) = three_transactions();
+        let mut old = [0; 512];
+        disk.read_at(places[1], &mut old).unwrap();
+        // Its number is an older one. The checksum covers it.
+        let o = Order { big: false };
+        o.w32(&mut old, ENTRY + 12, 77);
+        o.w32(&mut old, 8, 0);
+        let sum = checksum(&old[..LIST_CHECKSUM_LEN]);
+        o.w32(&mut old, 8, sum);
+        disk.write_at(places[1], &old).unwrap();
+        assert_eq!(found(&disk), (all(0, 0, 0), true));
+    }
 }

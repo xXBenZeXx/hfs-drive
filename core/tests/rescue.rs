@@ -34,7 +34,11 @@ impl BlockDevice for Broken {
         let all = offset as usize..offset as usize + buf.len();
         buf.copy_from_slice(self.disk.get(all.clone()).ok_or(io::ErrorKind::UnexpectedEof)?);
         for (place, new) in self.places.iter().filter(|(p, _)| p.start < all.end && all.start < p.end) {
-            let Some(new) = new else { return Err(io::Error::other("bad place")) };
+            let Some(new) = new else {
+                // Nobody may use what a failed attempt leaves behind.
+                buf.fill(0xEE);
+                return Err(io::Error::other("bad place"));
+            };
             let both = place.start.max(all.start)..place.end.min(all.end);
             buf[both.start - all.start..both.end - all.start].copy_from_slice(&new[both.start - place.start..both.end - place.start]);
         }
@@ -348,21 +352,6 @@ fn hfs_disk(name: &str) -> Arc<Vec<u8>> {
     Arc::new(dev.snapshot())
 }
 
-/// Does something with every number up to a limit, on all processors.
-fn for_all(count: usize, f: impl Fn(usize) + Sync) {
-    let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                while let Some(n) = Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&n| n < count) {
-                    f(n);
-                }
-            });
-        }
-    });
-}
-
 /// The files whose descriptions are in broken places. The disk loses at least 4 KB at once.
 fn lost_files(c: &Catalog, disk: &[u8], before: &All, places: &[Range<usize>], how: How) -> BTreeSet<String> {
     let is_broken = |r: Range<usize>| {
@@ -437,6 +426,24 @@ fn every_single_sector_in_hfs_plus() {
         println!("{name}: {} sectors, {empty} files look empty", sectors.len());
         assert!(sectors.len() > 700 && empty * 30 < sectors.len(), "{empty} of {}", sectors.len());
     }
+}
+
+/// The same without the first node. Now only the connections between the leaves tell which of them belong to the list, and they
+/// are in the first sector of each.
+#[test]
+fn every_first_sector_without_the_first_node() {
+    let disk = hfs_disk("journaled");
+    let before = all(&FileSystem::open_volume(broken(&disk, &[], How::Zeros, &mut Rng(1)), false).unwrap());
+    let c = Catalog::of(&disk);
+    let used: Vec<usize> = (1..c.places.len()).filter(|&n| !c.is_empty(&disk, n)).collect();
+    for_all(used.len() * 6, |i| {
+        let (n, how, len) = (used[i / 6], [How::Unreadable, How::Zeros, How::Garbage][i % 3], [512, 8][i / 3 % 2]);
+        let places = [c.places[0]..c.places[0] + c.node, c.places[n]..c.places[n] + len];
+        let what = format!("connection {i}, {how:?}, {len} bytes of node {n}");
+        let gone = lost_files(&c, &disk, &before, &places, how);
+        let fs = FileSystem::open_volume(broken(&disk, &places, how, &mut Rng(i as u64)), false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        compare(&what, &before, &fs, &gone);
+    });
 }
 
 /// If one place is broken, most of the lost files still have their names.
@@ -518,7 +525,7 @@ fn compare_by_path(what: &str, before: &All, fs: &FileSystem) -> usize {
     }
     let is_told = |path: &str| matches!(now.items.get(above(path)), None | Some(Seen::Unreadable | Seen::Folder { is_whole: false }));
     // If the latest state cannot be opened at all, there is one before it.
-    let is_older = what.starts_with("backups") && !now.items.contains_key("\\2024-06-02-120000.backup") && fs.read_only() == Some(ReadOnly::ApfsSpecial);
+    let is_older = what.starts_with("backups") && !now.items.contains_key("\\2024-06-02-120000.backup") && fs.read_only() == Some(ReadOnly::ChangesLost);
     // Nothing comes back that was deleted, and nothing appears twice.
     let is_new = |p: &&String| !before.items.contains_key(*p) && !p.contains("\\lost+found") && !is_older;
     let new = now.items.iter().filter(|(p, s)| is_new(p) && matches!(s, Seen::File(_))).map(|(p, _)| p).next();
@@ -1290,6 +1297,61 @@ fn leftovers_of_older_lists() {
         lost.push(0);
         let places: Vec<Range<usize>> = lost.into_iter().map(|n| c.places[n]..c.places[n] + c.node).collect();
         let what = format!("leftovers {i}, {how:?}, {places:?}");
+        let gone = lost_files(&c, &disk, &before, &places, how);
+        let fs = FileSystem::open_volume(broken(&disk, &places, how, &mut rng), false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        compare(&what, &before, &fs, &gone);
+    });
+}
+
+/// A drive was formatted again, and there are only some new files on it. Behind their short list, there is still nearly all of
+/// the old one, which is much longer. None of the old files may come back.
+#[test]
+fn a_drive_that_was_formatted_again() {
+    // Sometimes there are so few new files that all of them are in one leaf.
+    [(6, true), (0, true), (6, false)].into_iter().for_each(|(folders, is_ejected)| formatted_again(folders, is_ejected));
+}
+
+fn formatted_again(folders: usize, is_ejected: bool) {
+    let old = hfs_disk("journaled");
+    let dev = MemDevice::new(image("journaled"));
+    let fs = FileSystem::open_volume(dev.clone(), true).unwrap();
+    fs.put("\\The first one", &contents("\\The first one"));
+    for folder in 0..folders {
+        fs.mkdir(&format!("\\New {folder}"));
+        for path in (0..12).map(|n| format!("\\New {folder}\\{n} of the new files")) {
+            fs.put(&path, &contents(&path));
+        }
+    }
+    fs.unmount().unwrap();
+    let mut disk = dev.snapshot();
+    let (c, before_that) = (Catalog::of(&disk), Catalog::of(&old));
+    let count = c.places.len().min(before_that.places.len());
+    assert_eq!(c.places[..count], before_that.places[..count]);
+    let used: Vec<usize> = (1..c.places.len()).filter(|&n| !c.is_empty(&disk, n)).collect();
+    // Some nodes of the new list were in use for a while, and are empty again.
+    for n in (1..count).filter(|n| !used.contains(n) && n % 8 != 3) {
+        let place = c.places[n]..c.places[n] + c.node;
+        disk[place.clone()].copy_from_slice(&old[place]);
+    }
+    let leftovers = (1..count).filter(|n| !used.contains(n) && disk[c.places[*n] + 8] == 0xFF).count();
+    println!("{} nodes are in use, and {leftovers} old leaves are still there", used.len());
+    assert!(leftovers > 3 * used.len() && used.len() > folders);
+    if !is_ejected {
+        // It has no journal, and was pulled out. Then nobody can rely on the numbers in the header.
+        disk[1024 + 6] &= !0x21;
+    }
+    let disk = Arc::new(disk);
+    let before = all(&FileSystem::open_volume(broken(&disk, &[], How::Zeros, &mut Rng(1)), false).unwrap());
+    for_all(if folders > 0 && is_ejected { runs(400).end as usize } else { 3 }, |i| {
+        let how = [How::Unreadable, How::Zeros, How::Garbage][i % 3];
+        let mut rng = Rng(i as u64 * 17 + 3);
+        let mut lost: Vec<usize> = (0..if i < 3 { 0 } else { 1 + rng.below(3) }).map(|_| used[rng.below(used.len())]).collect();
+        if lost.iter().any(|&n| lost.contains(&number(&disk, c.places[n], 4))) {
+            return;
+        }
+        lost.push(0);
+        let places: Vec<Range<usize>> = lost.into_iter().map(|n| c.places[n]..c.places[n] + c.node).collect();
+        let what = format!("formatted {i}, {how:?}, {places:?}");
         let gone = lost_files(&c, &disk, &before, &places, how);
         let fs = FileSystem::open_volume(broken(&disk, &places, how, &mut rng), false).unwrap_or_else(|e| panic!("{what}: {e}"));
         compare(&what, &before, &fs, &gone);

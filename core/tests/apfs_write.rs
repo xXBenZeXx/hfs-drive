@@ -317,9 +317,11 @@ fn a_block_that_never_arrived() {
         if all.is_whole && all.entries.len() == 120 {
             older += 1;
             assert!(matches!(fs.lookup(&w("\\neu")), Err(Error::NotFound)), "block {missing}");
-            for n in [0, 1] {
-                assert_eq!(volume_in(&container, n, true).read_only(), Some(ReadOnly::ApfsSpecial), "block {missing}");
-            }
+            let [first, second] = [0, 1].map(|n| volume_in(&container, n, true).read_only());
+            assert_eq!(first, Some(ReadOnly::ChangesLost), "block {missing}");
+            // Without the key of the first one, the other one can still be in its newest state. But nobody may write to it either.
+            let is_newest = ENCRYPTED.get() && second == Some(ReadOnly::ApfsSpecial);
+            assert!(is_newest || second == Some(ReadOnly::ChangesLost), "block {missing}: {second:?}");
             // Without the key, nobody can know that there is something missing. Then it is too late for the older
             // state, and an error is better than contents that are not from this file any more.
             drop(fs);
@@ -332,7 +334,7 @@ fn a_block_that_never_arrived() {
                 drop(other);
                 drop(again.open_volume(1, None, false).unwrap());
             } else {
-                assert_eq!(other.read_only(), Some(ReadOnly::ApfsSpecial));
+                assert_eq!(other.read_only(), Some(ReadOnly::ChangesLost));
             }
         }
     }

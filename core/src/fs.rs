@@ -12,7 +12,7 @@ use crate::device::{BlockDevice, SameDisk};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::names;
-use crate::rescue::{Searching, Trouble};
+use crate::rescue::{Searching, Trouble, Troubles};
 use crate::unicode;
 use crate::volume::{Item, ReadOnly, Volume};
 use std::collections::HashMap;
@@ -349,6 +349,42 @@ impl State {
         Ok(cur)
     }
 
+    /// What is needed to open a file or folder. Nothing if it is already open.
+    fn body_of(&mut self, found: &Found) -> Result<Option<Body>> {
+        let (rec, id) = (found.rec.clone(), found.rec.id());
+        if self.open.contains_key(&id) {
+            return Ok(None);
+        }
+        let backup = matches!(self.vol.check_backup(id), Err(Error::Denied(_)));
+        let (mut map, mut source, mut size) = (ForkMap::default(), Source::Plain, 0);
+        if let Some(t) = found.text.clone() {
+            size = t.len() as u64;
+            source = Source::Text(t);
+        } else if rec.is_compressed() {
+            let packed = Compressed::open(&mut self.vol, &rec)?;
+            size = packed.size;
+            source = Source::Compressed(packed);
+        } else if !rec.is_folder() {
+            let fork = rec.fork(ForkKind::Data);
+            size = fork.size;
+            map = self.vol.known_map(id, ForkKind::Data, &fork)?;
+        }
+        Ok(Some(Body { backup, rec, map, size, valid: size, source, deleted: false }))
+    }
+
+    fn open_found(&mut self, found: Found, body: Option<Body>) -> (Handle, Info) {
+        let Found { entry, rec, text, path } = found;
+        let id = rec.id();
+        let is_late = self.vol.read_only().is_some();
+        let new = body.map(|b| Arc::new(File { id, folder: rec.is_folder(), is_late, body: RwLock::new(b) }));
+        let known = self.open.get(&id).map(|(f, _)| f.clone());
+        let file = known.or(new).expect("it is already open, or this is what it needs");
+        self.open.entry(id).or_insert_with(|| (file.clone(), 0)).1 += 1;
+        let info = self.info(&rec, &entry.name, text.as_deref());
+        let handle = Handle { file, dot: starts_with_dot(&entry.name), path, linked: id != entry.rec.id() };
+        (handle, info)
+    }
+
     /// Splits a path into its folder and the last name.
     fn parent_of<'a>(&mut self, path: &'a [u16]) -> Result<(u32, &'a [u16])> {
         let name = split(path).next_back().ok_or(Error::InvalidName)?;
@@ -472,53 +508,69 @@ impl FileSystem {
         Self::usable(self.awake.wait_while(s, |s| s.asleep || s.is_searching))
     }
 
-    /// Runs something that only reads. If the list of files turns out to be damaged, everything that is left of
+    /// Runs something that only reads. If one of the lists turns out to be damaged, everything that is left of
     /// it is found first, and then it runs again.
     fn reading<T>(&self, f: impl Fn(&mut State) -> Result<T>) -> (MutexGuard<'_, State>, Result<T>) {
         let mut s = self.lock();
         let first = f(&mut s);
         let trouble = s.vol.take_trouble();
-        if trouble == Trouble::None {
+        if trouble == Troubles::NONE || s.vol.begin_search(trouble).is_none() {
             return (s, first);
         }
+        // From here on, others can change something whenever this one waits. So nothing of the first attempt may be used, even
+        // if nobody finds anything.
+        drop((s, first));
         // If somebody else is already searching, it is enough to wait for that.
-        drop(s);
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        s = self.lock();
-        if !s.vol.is_rescued() {
-            let Some(search) = s.vol.begin_search(trouble) else { return (s, first) };
-            // Whatever was changed up to now gets to the disk at once, because the search can take minutes.
-            // If only a single file cannot be saved, whoever is writing to it hears about it later.
-            if s.vol.is_in_use() || self.data_written.load(Ordering::Relaxed) {
-                let _ = s.commit(true);
-            }
-            if s.vol.read_only == Some(ReadOnly::WriteFailed) || s.vol.cache.dirty_bytes() > 0 {
-                return (s, first);
-            }
-            let mut cache = s.vol.cache.twin();
-            s.is_searching = true;
-            drop(s);
-            // Everybody else can go on, except for those who add or remove something.
-            let unexpected_end = Done(self);
-            let found = search.run(&mut cache, &self.searching);
-            s = self.lock();
-            // They have to wait until the result is in use as well. Otherwise it would not know about what they do.
-            std::mem::forget(unexpected_end);
-            s.is_searching = false;
-            self.awake.notify_all();
-            match found {
-                Err(_) => return (s, first),
-                Ok(None) => s.vol.was_false_alarm(),
-                Ok(Some(found)) => s.vol.use_rescue(found),
-            }
-        }
+        s = self.search(trouble);
         let again = f(&mut s);
+        s.vol.take_trouble();
         (s, again)
+    }
+
+    /// Finds everything that is left of the lists with this trouble, unless that is already known or the disk is gone.
+    fn search(&self, trouble: Troubles) -> MutexGuard<'_, State> {
+        let mut s = self.lock();
+        let Some(search) = s.vol.begin_search(trouble) else { return s };
+        // Whatever was changed up to now gets to the disk at once, because the search can take minutes.
+        // If only a single file cannot be saved, whoever is writing to it hears about it later.
+        if s.vol.is_in_use() || self.data_written.load(Ordering::Relaxed) {
+            let _ = s.commit(true);
+        }
+        if s.vol.read_only == Some(ReadOnly::WriteFailed) || s.vol.cache.dirty_bytes() > 0 {
+            return s;
+        }
+        let (mut cache, changes) = (s.vol.cache.twin(), s.vol.changes_to_pieces);
+        s.is_searching = true;
+        drop(s);
+        // Everybody else can go on, except for those who add or remove something.
+        let unexpected_end = Done(self);
+        let mut found = search.run(&mut cache, &self.searching);
+        s = self.lock();
+        // They have to wait until the result is in use as well. Otherwise it would not know about what they do.
+        std::mem::forget(unexpected_end);
+        s.is_searching = false;
+        self.awake.notify_all();
+        if let Ok(found) = &mut found
+            && trouble.pieces != Trouble::None
+            && s.vol.changes_to_pieces != changes
+        {
+            // Files have grown meanwhile, and the list of their pieces is a different one now. The bad places are known, so it does
+            // not take long to read the others once more.
+            s.vol.cache.know_bad_pages_of(&mut cache);
+            let again = s.vol.begin_search(Troubles { pieces: trouble.pieces, ..Troubles::NONE });
+            let Some(Ok(new)) = again.map(|search| search.run(&mut s.vol.cache, &self.searching)) else { return s };
+            found.pieces = new.pieces;
+        }
+        if let Ok(found) = found {
+            s.vol.use_found(found);
+        }
+        s
     }
 
     /// What was left of a damaged list of files, for the log.
     pub fn describe_damage(&self) -> Option<String> {
-        self.lock_even_asleep().vol.damage().map(String::from)
+        self.lock_even_asleep().vol.damage()
     }
 
     /// Whether the list of files is being searched, because it is damaged.
@@ -588,39 +640,13 @@ impl FileSystem {
     }
 
     pub fn open(&self, path: &[u16]) -> Result<(Handle, Info)> {
-        let (mut s, found) = self.reading(|s| s.resolve(path));
-        self.open_found(&mut s, found?)
-    }
-
-    fn open_found(&self, s: &mut State, found: Found) -> Result<(Handle, Info)> {
-        let Found { entry, rec, text, path } = found;
-        let id = rec.id();
-        let info = s.info(&rec, &entry.name, text.as_deref());
-        let file = match s.open.get(&id) {
-            Some((f, _)) => f.clone(),
-            None => {
-                let mut b = Body {
-                    backup: matches!(s.vol.check_backup(id), Err(Error::Denied(_))),
-                    map: ForkMap::default(),
-                    size: info.size,
-                    valid: info.size,
-                    source: Source::Plain,
-                    deleted: false,
-                    rec: rec.clone(),
-                };
-                if let Some(t) = text {
-                    b.source = Source::Text(t);
-                } else if rec.is_compressed() {
-                    b.source = Source::Compressed(Compressed::open(&mut s.vol, &rec)?);
-                } else if !rec.is_folder() {
-                    b.map = s.vol.map(id, ForkKind::Data, &rec.fork(ForkKind::Data))?;
-                }
-                Arc::new(File { id, folder: rec.is_folder(), is_late: s.vol.read_only().is_some(), body: RwLock::new(b) })
-            }
-        };
-        s.open.entry(id).or_insert_with(|| (file.clone(), 0)).1 += 1;
-        let handle = Handle { file, dot: starts_with_dot(&entry.name), path, linked: id != entry.rec.id() };
-        Ok((handle, info))
+        let (mut s, found) = self.reading(|s| {
+            let found = s.resolve(path)?;
+            let body = s.body_of(&found)?;
+            Ok((found, body))
+        });
+        let (found, body) = found?;
+        Ok(s.open_found(found, body))
     }
 
     /// Must be called once for every handle. Brings the file into its final state.
@@ -963,7 +989,8 @@ impl FileSystem {
         }
         let path = s.locate(path)?.1;
         let found = Found { rec: item.rec.clone(), entry: item, text: None, path };
-        self.open_found(&mut s, found)
+        let body = s.body_of(&found)?;
+        Ok(s.open_found(found, body))
     }
 
     /// Empties an existing file, because it is about to get new contents.

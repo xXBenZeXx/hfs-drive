@@ -196,10 +196,10 @@ impl BlockDevice for Weak {
     }
 }
 
-/// A Mac drive with a drive letter.
 /// Two tests must not choose the same free letter at the same moment.
 static CHOOSING: Mutex<()> = Mutex::new(());
 
+/// A Mac drive with a drive letter.
 struct Mac {
     dev: Option<Arc<Weak>>,
     drive: Option<Drive>,
@@ -1364,4 +1364,82 @@ fn lost_folders_are_copied_as_well() {
     // The second time, there is nothing left to do.
     let again = copy(&mac.root, &place.folder("to"));
     assert!(matches!(again.end, End::Done) && tree(&again.folder) == all, "{again:?}");
+}
+
+/// A large file lies on the disk in many pieces, and nobody knows any more where some of them are. Everything in front of the
+/// gaps, between them and behind them is saved, although the first one is long, and there is a bad place between them.
+#[test]
+fn a_file_with_lost_pieces() {
+    let place = Place::new("pieces");
+    let (dev, fs) = mount(image("journaled"), true);
+    fs.close(fs.create(&support::w("\\Film.mov"), false, &Default::default()).unwrap().0).unwrap();
+    // The first eight pieces are in the list of files. After that, there is an entry for every eight of them.
+    let mut film = Vec::new();
+    for i in 0..350 {
+        let blocks = match i {
+            0..8 => 12,
+            56..113 => 78,
+            113..161 => 13,
+            161..217 => 5,
+            217..265 => 1,
+            _ => 2,
+        };
+        let part = contents(blocks * 4096, i + 1);
+        let h = fs.at("\\Film.mov");
+        fs.write(&h, None, &part, false).unwrap();
+        fs.close(h).unwrap();
+        // Something else is behind every piece.
+        fs.put(&format!("\\{i:03}"), b"x");
+        film.extend(part);
+    }
+    let id = fs.lookup(&support::w("\\Film.mov")).unwrap().id as u32;
+    fs.unmount().unwrap();
+    let mut data = dev.snapshot();
+    // The list with the entries. The journal can have older copies of it.
+    let number = |data: &[u8], at: usize| data[at..at + 4].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+    let first = number(&data, 1024 + 192 + 16) * 4096;
+    let list = first..first + number(&data, 1024 + 192 + 20) * 4096;
+    // Length and kind of the key, and the file. After that come the first block and the pieces.
+    let key = [&[0, 10, 0, 0][..], &id.to_be_bytes()].concat();
+    let entries: Vec<usize> = data[list.clone()].windows(8).enumerate().filter(|(_, x)| *x == key).map(|(i, _)| list.start + i).collect();
+    let leaf = entries[0] - 14;
+    assert!(leaf % 4096 == 0 && entries.len() > 40 && entries[entries.len() - 1] < leaf + 4096);
+    // Some sectors in the middle are zeros now. Everything that was at least partly in there is lost.
+    let place_of = |at: usize| {
+        let start = number(&data, at + 8);
+        start * 4096..(start + (0..8).map(|i| number(&data, at + 16 + 8 * i)).sum::<usize>()) * 4096
+    };
+    // Where every part of the film is, by blocks.
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for &at in &entries {
+        let runs = (0..8).flat_map(|i| (0..number(&data, at + 16 + 8 * i)).map(move |n| (i, n)));
+        blocks.extend(runs.enumerate().map(|(k, (i, n))| (number(&data, at + 8) + k, number(&data, at + 12 + 8 * i) + n)));
+    }
+    let sectors = [1, 3, 5].map(|n| leaf + n * 512..leaf + n * 512 + 512);
+    let gaps = sectors.clone().map(|s| {
+        let lost: Vec<_> = entries.iter().filter(|&&at| at < s.end && s.start < at + 76).map(|&at| place_of(at)).collect();
+        lost[0].start..lost[lost.len() - 1].end
+    });
+    sectors.into_iter().for_each(|s| data[s].fill(0));
+    // If the copy left out more and more after so many lost parts, it would skip the first good one.
+    const PART: usize = 1 << 20;
+    assert_eq!(gaps[0].end / PART - gaps[0].start.div_ceil(PART), 17);
+    // All of the first part behind the long gap cannot be read. The next one begins well, and its end is in the second gap. The one
+    // after that begins and ends in a gap, and there is something good in the middle.
+    let bad = gaps[0].end.next_multiple_of(PART)..gaps[0].end.next_multiple_of(PART) + PART;
+    assert!(bad.end < gaps[1].start && gaps[1].start < bad.end + PART - 65536);
+    let next = bad.end + PART..bad.end + 2 * PART;
+    assert!(gaps[1].contains(&next.start) && next.start + 5 * 65536 < gaps[1].end && gaps[2].contains(&(next.end - 65536)));
+    let mac = Mac::new(data, false);
+    for (_, block) in blocks.into_iter().filter(|(at, _)| bad.contains(&(at * 4096))) {
+        mac.dev().bad.lock().unwrap().push(block as u64 * 4096..(block as u64 + 1) * 4096);
+    }
+    let o = copy(&mac.root, &place.folder("to"));
+    let [Problem { path, reason: Reason::Incomplete { missing, size, saved_as }, .. }] = &o.problems[..] else { panic!("{o:?}") };
+    assert_eq!((path.as_str(), saved_as.as_str()), ("Film.mov", "Film (incomplete).mov"));
+    let lost = [gaps[0].clone(), bad, gaps[1].clone(), gaps[2].clone()];
+    assert_eq!((*missing, *size), (lost.iter().map(|g| g.len() as u64).sum(), film.len() as u64));
+    lost.into_iter().for_each(|g| film[g].fill(0));
+    assert!(fs::read(o.folder.join(saved_as)).unwrap() == film);
+    assert_eq!(fs::read(o.folder.join("349")).unwrap(), b"x");
 }

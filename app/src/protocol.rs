@@ -138,6 +138,7 @@ words!(read_only: ReadOnly {
     ReadOnly::Requested => "requested",
     ReadOnly::NotEjected => "not-ejected",
     ReadOnly::JournalUnusable => "journal",
+    ReadOnly::ChangesLost => "changes-lost",
     ReadOnly::MarkedDamaged => "damaged",
     ReadOnly::HeaderDamaged => "header",
     ReadOnly::Locked => "locked",
@@ -152,10 +153,11 @@ words!(read_only: ReadOnly {
     ReadOnly::OldDamaged => "old-damaged",
     ReadOnly::ListDamaged => "list-damaged",
 });
-const READ_ONLY: [ReadOnly; 16] = [
+const READ_ONLY: [ReadOnly; 17] = [
     ReadOnly::Requested,
     ReadOnly::NotEjected,
     ReadOnly::JournalUnusable,
+    ReadOnly::ChangesLost,
     ReadOnly::MarkedDamaged,
     ReadOnly::HeaderDamaged,
     ReadOnly::Locked,
@@ -220,9 +222,9 @@ impl State {
         matches!(self, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::OldFormat))) || self.has_gaps()
     }
 
-    /// The list of files is damaged, so some of them can be missing.
+    /// Some files can be missing, because the list of them is damaged or the last changes cannot be read.
     pub fn has_gaps(self) -> bool {
-        matches!(self, State::Ready(Some(ReadOnly::OldDamaged | ReadOnly::ListDamaged)))
+        matches!(self, State::Ready(Some(ReadOnly::OldDamaged | ReadOnly::ListDamaged | ReadOnly::ChangesLost)))
     }
 
     fn encode(self) -> String {

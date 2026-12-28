@@ -157,8 +157,9 @@ pub struct FileSystem {
     /// Folders by the time and their number.
     folders: Mutex<Recent<Arc<Folder>, (u64, u64)>>,
     warning: Option<String>,
-    /// This is not the latest state of the volume, because that one is not complete.
-    older: Option<Claim>,
+    /// Only if this may not be the latest state on the disk. Then nobody may write, because the space of older states is used
+    /// again.
+    _older: Option<Claim>,
     /// Volumes and backups with a damaged list of files, by the number of the backup.
     rescued: Mutex<HashMap<u64, Arc<Moment>>>,
     /// How many of them there are, and how often the disk only had no answer for a moment. Whoever has the lock on the
@@ -220,11 +221,10 @@ impl FileSystem {
             }
             e => Err(e),
         })?;
-        let is_older = container.xid() != container.newest;
-        let older = is_older.then(|| dev.claim(false).ok_or_else(|| Error::corrupt("the latest state is not complete")));
+        let older = container.is_behind.then(|| dev.claim(false).ok_or_else(|| Error::corrupt("the latest state is not complete")));
         let older = older.transpose()?;
         let mut fs = FileSystem::new(dev, container, vol, index, None, None)?;
-        fs.older = older;
+        fs._older = older;
         Ok(fs)
     }
 
@@ -266,7 +266,7 @@ impl FileSystem {
             free,
             folders: Mutex::new(Recent::new(NAMES)),
             warning,
-            older: None,
+            _older: None,
             rescues: AtomicU32::new(rescued.len() as u32),
             rescued: Mutex::new(rescued),
             false_alarms: Mutex::new(0),
@@ -350,6 +350,7 @@ impl FileSystem {
         match (usual, self.damage()) {
             (None, _) if state.is_some_and(|s| s.is_broken()) => Some(ReadOnly::WriteFailed),
             (_, Some(ReadOnly::ListDamaged)) => Some(ReadOnly::ListDamaged),
+            _ if self.container.is_behind => Some(ReadOnly::ChangesLost),
             (None | Some(ReadOnly::Apfs), Some(damage)) => Some(damage),
             // Something is wrong with another volume in the container.
             (None, None) if is_stopping => Some(ReadOnly::MarkedDamaged),
@@ -357,10 +358,13 @@ impl FileSystem {
         }
     }
 
-    /// What was left of damaged lists of files, for the log.
+    /// What was left of damaged lists of files, and which state this is if it may not be the latest one. For the log.
     pub fn describe_damage(&self) -> Option<String> {
-        let rescued = lock(&self.rescued);
-        let all: Vec<&str> = rescued.values().filter_map(|m| m.vol.rescue.as_ref()).map(|r| &*r.summary).collect();
+        let (rescued, c) = (lock(&self.rescued), &self.container);
+        let mut all: Vec<String> = rescued.values().filter_map(|m| m.vol.rescue.as_ref()).map(|r| r.summary.clone()).collect();
+        if c.is_behind {
+            all.push(format!("state {} of {}", c.xid(), c.newest));
+        }
         (!all.is_empty()).then(|| all.join("; "))
     }
 
@@ -399,7 +403,7 @@ impl FileSystem {
 
     /// Whether it would make sense to open the volume for writing.
     pub fn could_change(&self) -> bool {
-        self.older.is_none() && self.damage().is_none() && self.first.vol.check_for_changes().is_ok()
+        !self.container.is_behind && self.damage().is_none() && self.first.vol.check_for_changes().is_ok()
     }
 
     pub fn is_case_sensitive(&self) -> bool {

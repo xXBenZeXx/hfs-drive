@@ -245,11 +245,23 @@ fn a_file_that_is_nowhere() {
     let key = good.windows(name.len()).position(|x| x == name).unwrap();
     let data = (key + name.len()).next_multiple_of(2);
     assert_eq!((good[data], be32(&good, data + 26)), (2, 5000));
-    for (at, value) in [(74, 0xFFF0), (76, 0), (76, 3), (76, 0xFFFF)] {
+    let right = open(good.clone()).get("\\Size 5000");
+    for (at, value, left) in [(74, 0xFFF0, 0), (76, 0, 0), (76, 3, 3), (76, 0xFFFF, 0)] {
         let mut bad = good.clone();
         put_be16(&mut bad, data + at, value);
         let fs = open(bad);
-        assert!(matches!(fs.open(&w("\\Size 5000")), Err(Error::Corrupt(_))), "{at}");
+        match fs.open(&w("\\Size 5000")) {
+            Err(Error::Corrupt(_)) if left == 0 => {}
+            Ok((h, _)) if left > 0 => {
+                // What is still known of it can be read.
+                for (i, block) in right.chunks(512).enumerate() {
+                    let mut buf = vec![0; block.len()];
+                    let r = fs.read(&h, i as u64 * 512, &mut buf);
+                    assert!(if i < left { r.is_ok() && buf == block } else { matches!(r, Err(Error::Corrupt(_))) }, "{at}, block {i}");
+                }
+            }
+            r => panic!("{at}, {value}: {:?}", r.map(|_| ())),
+        }
         assert!(fs.get("\\Size 513") == content(4, 513));
     }
 }

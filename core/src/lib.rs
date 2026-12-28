@@ -42,6 +42,7 @@ mod modify;
 pub mod names;
 pub mod old_hfs;
 pub mod partition;
+mod pieces;
 mod plist;
 mod recent;
 pub mod rescue;
