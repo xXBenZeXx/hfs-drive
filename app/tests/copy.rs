@@ -10,6 +10,7 @@ use hfsdrive::save::backups;
 use hfsdrive::win::wide;
 use hfsplus::any::FileSystem;
 use hfsplus::device::BlockDevice;
+use hfsplus::fs::Basics;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
@@ -104,9 +105,13 @@ fn copy(from: &Path, to: &Path) -> Outcome {
 
 /// Copies until `is_time` says so, and then does something.
 fn interrupted(from: &Path, to: &Path, is_time: impl Fn(&Progress) -> bool + Sync, then: impl Fn(&Progress) + Sync) -> Outcome {
-    let (progress, job) = (Progress::default(), job(from, to));
+    interrupted_job(&job(from, to), is_time, then)
+}
+
+fn interrupted_job(job: &Job, is_time: impl Fn(&Progress) -> bool + Sync, then: impl Fn(&Progress) + Sync) -> Outcome {
+    let progress = Progress::default();
     std::thread::scope(|s| {
-        let work = s.spawn(|| run(&job, &progress));
+        let work = s.spawn(|| run(job, &progress));
         while !work.is_finished() {
             if is_time(&progress) {
                 then(&progress);
@@ -116,6 +121,14 @@ fn interrupted(from: &Path, to: &Path, is_time: impl Fn(&Progress) -> bool + Syn
         }
         work.join().unwrap()
     })
+}
+
+/// Nobody has to wait for something that never happens.
+fn wait_until(is_true: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_true() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The number of a file. It stays the same as long as nobody writes it again.
@@ -265,6 +278,18 @@ fn volume_with(image: Vec<u8>, files: &[(&str, &[u8])]) -> Vec<u8> {
             Some(folder) => fs.mkdir(folder),
             None => fs.put(path, data),
         }
+    }
+    fs.unmount().unwrap();
+    dev.snapshot()
+}
+
+/// Gives files on a volume other dates, as days after 1970.
+fn dated(volume: Vec<u8>, dates: &[(&str, u64)]) -> Vec<u8> {
+    let (dev, fs) = mount(volume, true);
+    for (path, day) in dates {
+        let (h, modified) = (fs.at(path), Some(116_444_736_000_000_000 + day * 864_000_000_000));
+        fs.set_basics(&h, &Basics { modified, ..Basics::default() }).unwrap();
+        fs.close(h).unwrap();
     }
     fs.unmount().unwrap();
     dev.snapshot()
@@ -923,9 +948,9 @@ fn a_drive_that_comes_back_within_a_file() {
 #[test]
 fn another_drive_comes_instead() {
     let place = Place::new("instead");
-    let data = |n: u64| (0..12).map(|i| contents(1_500_000, n + i)).collect::<Vec<_>>();
+    let data = |n: u64| (0..30).map(|i| contents(1_500_000, n + i)).collect::<Vec<_>>();
     let (right, wrong) = (data(1000), data(1100));
-    let paths: Vec<String> = (0..12).map(|i| format!("\\{i:02}.bin")).collect();
+    let paths: Vec<String> = (0..30).map(|i| format!("\\{i:02}.bin")).collect();
     let volume = |data: &[Vec<u8>], image: &str| {
         let files: Vec<(&str, &[u8])> = paths.iter().zip(data).map(|(p, d)| (p.as_str(), &d[..])).collect();
         let mut volume = volume_with(support::image(image), &files);
@@ -933,10 +958,11 @@ fn another_drive_comes_instead() {
         volume
     };
     let mut mac = Mac::new(volume(&right, "journaled"), false);
-    let (root, drive) = (mac.root.clone(), Mutex::new(mac.drive.take()));
+    let (root, dev, drive) = (mac.root.clone(), mac.dev.clone().unwrap(), Mutex::new(mac.drive.take()));
     let letter = root.to_str().unwrap().chars().next().unwrap();
     let other = MemDevice::new(volume(&wrong, "plain"));
     let o = interrupted(&root, &place.folder("to"), |p| p.now().files >= 3, |_| {
+        dev.gone.store(true, Ordering::Relaxed);
         let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
         let mut drive = drive.lock().unwrap();
         drop(drive.take());
@@ -944,9 +970,128 @@ fn another_drive_comes_instead() {
         new.assign(letter, false).unwrap();
         *drive = Some(new);
     });
-    assert!(matches!(o.end, End::SourceGone) && (3..12).contains(&o.files), "{o:?}");
     for (name, data) in tree(&o.folder) {
         assert!(data.unwrap() == right[name[..2].parse::<usize>().unwrap()], "{name}");
+    }
+    assert!(matches!(o.end, End::SourceGone) && (3..30).contains(&o.files), "{o:?}");
+}
+
+/// A letter that leads to one drive and from one moment to the next to another one. No error tells anybody about that.
+struct Letter {
+    name: Vec<u16>,
+    root: PathBuf,
+    target: Mutex<Vec<u16>>,
+}
+
+impl Letter {
+    fn new(mac: &Mac) -> Letter {
+        let _turn = CHOOSING.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = unsafe { GetLogicalDrives() };
+        let letter = ('D'..='Z').rev().find(|&c| taken >> (c as u32 - 'A' as u32) & 1 == 0).expect("a free drive letter");
+        let l = Letter { name: wide(format!("{letter}:")), root: format!("{letter}:\\").into(), target: Mutex::default() };
+        l.lead_to(mac);
+        l
+    }
+
+    fn lead_to(&self, mac: &Mac) {
+        let (letter, mut target) = (wide(mac.root.to_str().unwrap().trim_end_matches('\\')), vec![0; 200]);
+        let mut old = self.target.lock().unwrap();
+        unsafe {
+            assert_ne!(QueryDosDeviceW(letter.as_ptr(), target.as_mut_ptr(), target.len() as u32), 0);
+            // The last one counts, and the others are still below it.
+            assert_ne!(DefineDosDeviceW(DDD_RAW_TARGET_PATH, self.name.as_ptr(), target.as_ptr()), 0);
+        }
+        self.forget(&std::mem::replace(&mut *old, target));
+    }
+
+    fn forget(&self, target: &[u16]) {
+        if !target.is_empty() {
+            unsafe { DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, self.name.as_ptr(), target.as_ptr()) };
+        }
+    }
+}
+
+impl Drop for Letter {
+    fn drop(&mut self) {
+        self.forget(&self.target.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// Drives with these files, all with the same date. Only their numbers and what is on them tell them apart.
+fn drives<const N: usize>(kind: &str, lists: [&[(String, Vec<u8>)]; N]) -> [Mac; N] {
+    let mut number = 0;
+    let macs = lists.map(|files| {
+        let list: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (p.as_str(), &d[..])).collect();
+        let dates: Vec<(&str, u64)> = list.iter().filter(|f| !f.0.ends_with('\\')).map(|f| (f.0, 10_000)).collect();
+        let mut volume = dated(volume_with(image(kind), &list), &dates);
+        volume[1024 + 19] ^= number;
+        number += 1;
+        Mac::new(volume, false)
+    });
+    assert!(macs[1..].iter().all(|m| identity(&m.root) != identity(&macs[0].root)));
+    macs
+}
+
+/// Another drive gets the letter while the copier is busy with something else, so no error tells it about that. It must not go
+/// on with that drive, whether that has the same files or not. If the right one comes back in time, everything has to arrive.
+#[test]
+fn another_drive_gets_the_letter() {
+    let place = Place::new("swapped");
+    let files = |seed: u64| -> Vec<(String, Vec<u8>)> {
+        let folders = (0..5).map(|i| (format!("\\{i}\\"), Vec::new()));
+        folders.chain((0..300).map(|i| (format!("\\{}\\{i:03}.bin", i / 60), contents(3000, seed + i)))).collect()
+    };
+    let [right, same, fewer] = drives("journaled", [&files(2000), &files(3000), &files(4000)[..45]]);
+    let all = tree(&right.root);
+    for (n, (other, comes_back)) in [(&same, false), (&same, true), (&fewer, true)].into_iter().enumerate() {
+        let letter = Letter::new(&right);
+        let o = interrupted(&letter.root, &place.folder(&n.to_string()), |p| p.now().files >= 50, |p| {
+            letter.lead_to(other);
+            if comes_back {
+                wait_until(|| p.now().waiting);
+                letter.lead_to(&right);
+            }
+        });
+        let there = tree(&o.folder);
+        assert!(there.iter().all(|(name, data)| all[name] == *data), "{n}: something is from the wrong drive");
+        match comes_back {
+            false => assert!(matches!(o.end, End::SourceGone) && (50..300).contains(&o.files), "{o:?}"),
+            true => assert!(matches!(o.end, End::Done) && o.problems.is_empty() && there == all, "{o:?}"),
+        }
+    }
+}
+
+/// The same in the middle of a file that is on both drives, with the same size and date.
+#[test]
+fn another_drive_gets_the_letter_within_a_file() {
+    let place = Place::new("letter within");
+    let film = contents(60_000_000, 21);
+    let [right, wrong] = [21, 22].map(|seed| [("\\film.mov".to_owned(), contents(60_000_000, seed))]);
+    let [right, wrong] = drives("big8k", [&right, &wrong]);
+    for comes_back in [false, true] {
+        let letter = Letter::new(&right);
+        let job = Job { segment: 1 << 20, ..job(&letter.root, &place.folder(&comes_back.to_string())) };
+        let o = interrupted_job(&job, |p| p.now().part > 5_000_000, |p| {
+            letter.lead_to(&wrong);
+            right.dev().gone.store(true, Ordering::Relaxed);
+            if comes_back {
+                wait_until(|| p.now().waiting);
+                // Whatever was opened on the other drive still works.
+                right.dev().gone.store(false, Ordering::Relaxed);
+                letter.lead_to(&right);
+            }
+        });
+        right.dev().gone.store(false, Ordering::Relaxed);
+        match comes_back {
+            false => {
+                assert!(matches!(o.end, End::SourceGone) && names(&o.folder) == ["film (incomplete).mov"], "{o:?} {:?}", names(&o.folder));
+                assert!(missing_in(&fs::read(o.folder.join("film (incomplete).mov")).unwrap(), &film) > 0);
+            }
+            true => {
+                assert!(matches!(o.end, End::Done) && o.problems.is_empty(), "{o:?}");
+                assert!(fs::read(o.folder.join("film.mov")).unwrap() == film, "something is from the wrong drive");
+            }
+        }
     }
 }
 

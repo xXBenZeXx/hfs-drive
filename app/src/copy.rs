@@ -588,13 +588,16 @@ struct Original {
     path: PathBuf,
     file: File,
     about: fs::Metadata,
+    /// The number of the drive it is on.
+    drive: u32,
 }
 
 impl Original {
     fn open(path: &Path) -> io::Result<Original> {
         let file = open_direct(path)?;
-        let about = file.metadata()?;
-        Ok(Original { path: path.into(), file, about })
+        let (about, mut i) = (file.metadata()?, unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() });
+        win::ok(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) })?;
+        Ok(Original { path: path.into(), file, about, drive: i.dwVolumeSerialNumber })
     }
 
     fn state(about: &fs::Metadata) -> (u64, u64) {
@@ -609,7 +612,8 @@ impl Original {
         };
         // If the drive was away and is back, only a file that is opened again works.
         let new = Original::open(&self.path)?;
-        if Original::state(&new.about) != Original::state(&self.about) {
+        // Another drive can have a file with the same path.
+        if new.drive != self.drive || Original::state(&new.about) != Original::state(&self.about) {
             return Err(e);
         }
         *self = new;
@@ -764,12 +768,21 @@ impl Copier<'_> {
     /// Does something with the Mac drive. As long as the drive is away, it is repeated for a while. An error
     /// that is left is only about this place on the drive.
     fn ask<T>(&mut self, mut f: impl FnMut() -> io::Result<T>) -> Result<io::Result<T>, End> {
-        let e = match f() {
-            Ok(t) => return Ok(Ok(t)),
-            Err(e) => e,
-        };
-        if is_an_answer(code(&e)) || !is_away(code(&e)) && self.something_works(true)? {
-            return Ok(Err(e));
+        let first = f();
+        self.ask_again(first, f)
+    }
+
+    /// The same for reading from an open file. That stays on its drive, so there is nothing to check if it works.
+    fn read(&mut self, from: &mut Original, pos: u64, buf: &mut [u8]) -> Result<io::Result<usize>, End> {
+        match from.read(pos, buf) {
+            Ok(n) => Ok(Ok(n)),
+            e => self.ask_again(e, || from.read(pos, buf)),
+        }
+    }
+
+    fn ask_again<T>(&mut self, first: io::Result<T>, f: impl FnMut() -> io::Result<T>) -> Result<io::Result<T>, End> {
+        if let Some(answer) = self.check(first, true)? {
+            return Ok(answer);
         }
         self.progress.status().waiting = true;
         let result = self.wait_for(f);
@@ -783,17 +796,23 @@ impl Copier<'_> {
             std::thread::sleep(pause);
             self.go_on()?;
             pause = (pause * 2).min(Duration::from_secs(4));
-            // Another drive may have got the letter.
-            if identity(&self.job.from) != self.job.identity {
-                continue;
-            }
-            match f() {
-                Ok(t) => return Ok(Ok(t)),
-                Err(e) if is_an_answer(code(&e)) || !is_away(code(&e)) && self.something_works(false)? => return Ok(Err(e)),
-                Err(_) => {}
+            if let Some(answer) = self.check(f(), false)? {
+                return Ok(answer);
             }
         }
         Err(End::SourceGone)
+    }
+
+    /// Returns an answer if it counts. If not, the drive is not there. Another one can get its letter while the copier is busy with
+    /// something else, and then nothing but this tells that the answer comes from there.
+    fn check<T>(&mut self, answer: io::Result<T>, everywhere: bool) -> Result<Option<io::Result<T>>, End> {
+        if identity(&self.job.from) != self.job.identity {
+            return Ok(None);
+        }
+        Ok(match answer {
+            Err(e) if !is_an_answer(code(&e)) && (is_away(code(&e)) || !self.something_works(everywhere)?) => None,
+            answer => Some(answer),
+        })
     }
 
     /// Whether anything on the Mac drive can be read.
@@ -1166,7 +1185,7 @@ impl Copier<'_> {
                 }
                 let wanted = (end - pos).min(CHUNK as u64) as usize;
                 let buf = &mut buffer[..wanted.next_multiple_of(PAGE)];
-                match self.ask(|| from.read(pos, buf)) {
+                match self.read(from, pos, buf) {
                     Ok(Ok(n)) if n >= wanted => {}
                     // It is damaged, or somebody has made it shorter.
                     Ok(Ok(_)) => return (right, How::Unreadable(ERROR_FILE_CORRUPT)),
@@ -1301,7 +1320,7 @@ impl Copier<'_> {
                     let end = new.len().saturating_sub(PIECE);
                     let is_lost = match slow {
                         0 => Ok(false),
-                        _ => self.ask(|| from.read(pos + end as u64, &mut new[end..])).map(|r| r.is_err_and(|e| code(&e) != ERROR_FILE_CORRUPT)),
+                        _ => self.read(from, pos + end as u64, &mut new[end..]).map(|r| r.is_err_and(|e| code(&e) != ERROR_FILE_CORRUPT)),
                     };
                     let result = match is_lost {
                         Ok(true) => {
@@ -1350,7 +1369,7 @@ impl Copier<'_> {
     /// smaller parts are tried. What cannot be read becomes zeros.
     fn read_part(&mut self, from: &mut Original, pos: u64, buf: &mut [u8], is_read: &mut [bool]) -> Result<io::Result<()>, End> {
         let rest = (from.about.len() - pos).min(buf.len() as u64) as usize;
-        let e = match self.ask(|| from.read(pos, buf))? {
+        let e = match self.read(from, pos, buf)? {
             Ok(n) if n >= rest => {
                 is_read.fill(true);
                 return Ok(Ok(()));
