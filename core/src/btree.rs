@@ -397,6 +397,11 @@ impl Node {
         // Garbage can look like it as well.
         is_other && self.len() > 0 && self.check().is_ok()
     }
+    /// Whether it is an index node or a leaf that belongs on this level.
+    pub fn is_on(&self, height: u16) -> bool {
+        let kind = if height == 1 { KIND_LEAF } else { KIND_INDEX };
+        self.kind() == kind && u16::from(self.height()) == height && self.len() > 0
+    }
     /// Where a record is.
     pub fn place(&self, i: usize) -> std::ops::Range<usize> {
         self.offset(i)..self.offset(i + 1)
@@ -690,11 +695,15 @@ impl BTree {
     /// Reads a node that must lie at a certain height of the tree.
     fn read_level(&self, cache: &mut MetaCache, num: u32, height: u16) -> Result<Node> {
         let n = self.read_node(cache, num)?;
-        let kind = if height == 1 { KIND_LEAF } else { KIND_INDEX };
-        if num == 0 || n.kind() != kind || u16::from(n.height()) != height || n.len() == 0 {
+        if num == 0 || !n.is_on(height) {
             return Err(Error::Corrupt(format!("index node {num} is not where it belongs")));
         }
         Ok(n)
+    }
+
+    /// Where a node begins on the volume.
+    pub(crate) fn place(&self, num: u32) -> Option<u64> {
+        self.fork.locate(self.block_size, self.node_at(num), 1).ok()?.first().map(|p| p.0)
     }
 
     /// Reads whatever is left of a node, and tells for every part of it whether it is there.
@@ -712,22 +721,34 @@ impl BTree {
         (n, there, problem)
     }
 
-    /// The numbers of all nodes that are in use, if that is known for sure.
-    pub(crate) fn used_nodes(&self, cache: &mut MetaCache) -> Option<Numbers> {
-        let (mut used, mut count) = (Numbers::default(), 0);
-        let total = self.hdr.total_nodes;
-        self.visit_maps(cache, |_, first, map| {
-            for n in (first..total).take(map.len() * 8) {
+    /// Whether the node that describes the tree is arranged as on every other volume. A Mac refuses anything else.
+    pub(crate) fn has_usual_start(&self, cache: &mut MetaCache) -> Result<bool> {
+        let n = self.read_node(cache, 0)?;
+        let places: Vec<usize> = (0..n.len()).map(|i| n.offset(i)).collect();
+        Ok(n.kind() == KIND_HEADER && n.height() == 0 && places == [DESCRIPTOR, 120, 248])
+    }
+
+    /// The numbers of all nodes that are marked as used, and of those in which these marks are. There can be marks for more
+    /// nodes than there are.
+    pub(crate) fn marked_nodes(&self, cache: &mut MetaCache) -> Result<(Numbers, Vec<u32>)> {
+        let (mut marked, mut maps) = (Numbers::default(), Vec::new());
+        self.visit_maps(cache, |at, first, map| {
+            maps.push((at / u64::from(self.hdr.node_size)) as u32);
+            for n in (first..u32::MAX).take(map.len() * 8) {
                 let i = n - first;
                 if map[(i / 8) as usize] & 0x80 >> (i % 8) != 0 {
-                    used.insert(n.into());
-                    count += 1;
+                    marked.insert(n.into());
                 }
             }
             false
-        })
-        .ok()?;
-        (count == total - self.hdr.free_nodes).then_some(used)
+        })?;
+        Ok((marked, maps))
+    }
+
+    /// The numbers of all nodes that are in use, if that is known for sure.
+    pub(crate) fn used_nodes(&self, cache: &mut MetaCache) -> Option<Numbers> {
+        let used = Numbers::of(self.marked_nodes(cache).ok()?.0.below(self.hdr.total_nodes.into()));
+        (used.len() == u64::from(self.hdr.total_nodes - self.hdr.free_nodes)).then_some(used)
     }
 
     /// The list of files after the node that describes it was lost. It can only be used with a
@@ -814,7 +835,7 @@ impl BTree {
         2 + if self.hdr.attributes & ATTR_VARIABLE_INDEX_KEYS != 0 { key_len } else { self.hdr.max_key as usize }
     }
 
-    fn child(&self, n: &Node, i: usize) -> Result<u32> {
+    pub(crate) fn child(&self, n: &Node, i: usize) -> Result<u32> {
         let at = self.index_key_len(n.key(i)?.len());
         n.record(i).get(at..at + 4).map(|b| be32(b, 0)).ok_or_else(|| Error::corrupt("index record is cut off"))
     }

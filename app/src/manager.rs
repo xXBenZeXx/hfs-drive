@@ -6,11 +6,12 @@
 use crate::disk::{self, Change, DiskInfo, Watch};
 use crate::drive::Drive;
 use crate::mountmgr;
-use crate::protocol::{Entry, Notice, Password, Problem, Reply, Snapshot, State};
+use crate::protocol::{CheckEnd, Entry, Notice, Password, Problem, Reply, Snapshot, State};
 use crate::settings::Settings;
 use crate::winfsp::Api;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
+use hfsplus::check::{Check, Ended, Progress};
 use hfsplus::crypt::Key;
 use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
@@ -24,7 +25,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
@@ -41,6 +42,12 @@ const AFTER_STANDBY: Duration = Duration::from_secs(10);
 const AWAKE_AFTER: u32 = 15;
 /// If a damaged list of files is searched for so long, the user should know why.
 const LONG_SEARCH: Duration = Duration::from_secs(5);
+/// How often somebody hears how far a check is.
+const NEWS: Duration = Duration::from_millis(250);
+/// How long ejecting waits for the end of a check. The disk can be busy with a bad place.
+const END_OF_CHECK: Duration = Duration::from_secs(20);
+/// Nobody needs more checks of one volume at the same time.
+const MOST_CHECKS: usize = 3;
 /// Seconds between two looks at an image that a Mac may be changing.
 const LOOK_AGAIN: u32 = 10;
 /// Number of the first image. Those of disks always stay below.
@@ -288,6 +295,24 @@ enum Message {
     WakeUp,
     Stop,
     Describe(Sender<Vec<String>>),
+    Check { key: String, reply: Sender<Result<Begun, CheckEnd>> },
+    /// A check is done. The answer is whether the result means anything.
+    Checked { key: String, about: Checked, has_damage: bool, reply: Sender<bool> },
+}
+
+/// A check that can begin.
+struct Begun {
+    check: Check,
+    progress: Arc<Progress>,
+    about: Checked,
+}
+
+/// The volume to which a check belongs.
+struct Checked {
+    /// Its name for the settings.
+    id: String,
+    /// Its [stamp](FileSystem::stamp) at the beginning, if a Mac can change it at any time.
+    stamp: Option<u64>,
 }
 
 /// A volume.
@@ -309,8 +334,12 @@ struct Slot {
     is_told: bool,
     /// The volume was already damaged the last time, and nobody has repaired it since.
     damage: Option<ReadOnly>,
+    /// It is damaged itself, and not only another one in the same container.
+    has_own_damage: bool,
     /// Volumes of the same container have to know about each other.
     container: Option<Arc<Container>>,
+    /// Checks that are going on. They exist for as long as they read from the disk.
+    checks: Vec<Weak<Progress>>,
 }
 
 struct Worker {
@@ -345,10 +374,20 @@ struct Shared {
     letters: Mutex<Letters>,
     /// Nothing is remembered about images.
     settings: Option<Settings>,
-    /// Volumes that turned out to be damaged while they were open for writing, with their [stamp](FileSystem::stamp) after
-    /// that. They are only opened for writing again after somebody else has changed them, for example to repair them.
-    damaged: Mutex<HashMap<String, (u64, ReadOnly)>>,
+    /// Volumes that turned out to be damaged. They are only opened for writing again after somebody else has changed them, for
+    /// example to repair them.
+    damaged: Mutex<HashMap<String, Damage>>,
     for_everyone: bool,
+}
+
+/// What is known about a damaged volume.
+#[derive(Clone, Copy)]
+struct Damage {
+    /// Its [stamp](FileSystem::stamp) after that. As soon as somebody else changes the volume, it has another one.
+    stamp: u64,
+    reason: ReadOnly,
+    /// The damage is on this volume, and not on another one in the same container.
+    is_own: bool,
 }
 
 /// The state of a volume that could not be opened.
@@ -371,6 +410,18 @@ fn closed(e: &Error) -> State {
 /// Runs something that reads unknown contents. An unexpected error must not end the thread.
 fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Corrupt("unexpected contents".into())))
+}
+
+fn stop(checks: &[Weak<Progress>]) {
+    checks.iter().filter_map(Weak::upgrade).for_each(|c| c.stop());
+}
+
+/// Waits until nothing is left of some checks that were stopped.
+fn wait_for(checks: &[Weak<Progress>]) {
+    let limit = Instant::now() + END_OF_CHECK;
+    while checks.iter().any(|c| c.strong_count() > 0) && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 impl Slot {
@@ -438,6 +489,14 @@ impl Worker {
                 Ok(Message::WakeUp | Message::Gone) => {}
                 Ok(Message::Describe(reply)) => {
                     let _ = reply.send(self.describe());
+                }
+                Ok(Message::Check { key, reply }) => {
+                    let _ = reply.send(self.begin_check(&key));
+                }
+                Ok(Message::Checked { key, about, has_damage, reply }) => {
+                    let is_valid = self.on_result(&key, &about, has_damage);
+                    self.publish();
+                    let _ = reply.send(is_valid);
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     for i in 0..self.slots.len() {
@@ -543,9 +602,9 @@ impl Worker {
             state,
             hint: String::new(),
         };
-        let (lent, outdated, is_told) = (false, false, false);
-        let (id, drive, unlocked, damage, container) = (None, None, None, None, None);
-        Slot { part, number, entry, id, drive, unlocked, lent, outdated, is_told, damage, container }
+        let (lent, outdated, is_told, has_own_damage) = (false, false, false, false);
+        let (id, drive, unlocked, damage, container, checks) = (None, None, None, None, None, Vec::new());
+        Slot { part, number, entry, id, drive, unlocked, lent, outdated, is_told, damage, has_own_damage, container, checks }
     }
 
     /// What volumes without a name are called.
@@ -744,6 +803,7 @@ impl Worker {
         let (part, number) = (self.slots[i].part.clone(), self.slots[i].number);
         let key = self.slots[i].unlocked.clone();
         let others: Vec<_> = self.slots.iter().filter(|s| s.part == part).filter_map(|s| s.container.clone()).collect();
+        let checks: Vec<_> = self.slots.iter().filter(|s| s.part == part).flat_map(|s| s.checks.clone()).collect();
         let (searching, is_told) = (Arc::new(Searching::default()), AtomicBool::new(self.slots[i].is_told));
         *lock(&self.opening) = Some(searching.clone());
         let read = |write: bool| {
@@ -768,18 +828,27 @@ impl Worker {
         let id = fs.id();
         let settings = self.shared.settings.as_ref();
         let write = settings.is_some_and(|s| s.write(&id));
-        let known = lock(&self.shared.damaged).get(&id).copied();
-        let damage = known.filter(|(stamp, _)| fs.stamp().is_ok_and(|s| s == *stamp)).map(|(_, reason)| reason);
+        let stamp = fs.stamp().ok();
+        let known = |id: &String| lock(&self.shared.damaged).get(id).filter(|d| Some(d.stamp) == stamp).copied();
+        // Volumes in the same container share their space, so this is also about the others.
+        let mut next_to_it = self.slots.iter().filter(|s| s.part == part).filter_map(|s| s.id.as_ref());
+        let (own, other) = (known(&id), next_to_it.any(|id| known(id).is_some()));
+        let damage = own.map(|d| d.reason).or(other.then_some(ReadOnly::MarkedDamaged));
         // With a damaged list of files, nothing could be written, and everything would be searched again.
         let is_damaged = damage.is_some() || matches!(fs.read_only(), Some(ReadOnly::ListDamaged | ReadOnly::MarkedDamaged | ReadOnly::ChangesLost));
         if write && !locked && !is_damaged {
             // First closed, then opened again, because both at once would be two opinions about one volume.
             drop((fs, container));
+            // A check of another volume in the same container could no longer rely on what it reads.
+            stop(&checks);
+            wait_for(&checks);
+            // Whatever was wrong with it before, somebody has changed it since then.
+            lock(&self.shared.damaged).remove(&id);
             (fs, sector, container) = open(true).map_err(failed)?;
         }
         let is_told = is_told.into_inner();
         let s = &mut self.slots[i];
-        (s.damage, s.is_told) = (damage.filter(|_| write), is_told);
+        (s.damage, s.is_told, s.has_own_damage) = (damage.filter(|_| write), is_told, own.is_some_and(|d| d.is_own));
         if let Some(w) = fs.warning() {
             crate::log!("{}: {w}", s.entry.key);
         }
@@ -858,8 +927,101 @@ impl Worker {
         Reply::Done
     }
 
+    /// Prepares a check of a volume. The rest does not need this thread.
+    fn begin_check(&mut self, key: &str) -> Result<Begun, CheckEnd> {
+        let found = self.slot(key).and_then(|i| Some((i, self.slots[i].drive.as_ref()?, self.slots[i].id.clone()?)));
+        let Some((i, drive, id)) = found else { return Err(CheckEnd::Unknown) };
+        if self.slots[i].checks.iter().filter(|c| c.strong_count() > 0).count() >= MOST_CHECKS {
+            return Err(CheckEnd::Failed("the volume is already being checked".into()));
+        }
+        let same_part = self.slots.iter().filter(|s| s.part == self.slots[i].part);
+        let containers: Vec<_> = same_part.filter_map(|s| s.container.clone()).collect();
+        let begun = guarded(|| {
+            let stamp = if self.source.can_change() { Some(drive.fs().stamp()?) } else { None };
+            Ok((stamp, drive.fs().begin_check(&containers)?))
+        });
+        let (stamp, check) = begun.map_err(|e| {
+            crate::log!("{key} cannot be checked: {e}");
+            CheckEnd::Failed(e.to_string())
+        })?;
+        let progress = Arc::new(Progress::default());
+        self.slots[i].checks.retain(|c| c.strong_count() > 0);
+        self.slots[i].checks.push(Arc::downgrade(&progress));
+        Ok(Begun { check, progress, about: Checked { id, stamp } })
+    }
+
+    /// A check of a volume is done. If there is damage, nothing new is written to it until somebody has repaired it. Returns
+    /// whether the result means anything, because a Mac may have changed the volume meanwhile.
+    fn on_result(&mut self, key: &str, about: &Checked, has_damage: bool) -> bool {
+        let Some(i) = self.slots.iter().position(|s| s.entry.key == key && s.id.as_ref() == Some(&about.id)) else { return true };
+        let Some(d) = &self.slots[i].drive else { return true };
+        if about.stamp.is_some() && guarded(|| d.fs().stamp()).ok() != about.stamp {
+            return false;
+        }
+        // Volumes in the same container share their space. If something is wrong with one of them, writing to another one can
+        // destroy files on it.
+        let is_next_to_it = |s: &Slot| s.part == self.slots[i].part && s.drive.is_some();
+        let all: Vec<usize> = (0..self.slots.len()).filter(|&j| is_next_to_it(&self.slots[j])).collect();
+        if has_damage {
+            all.into_iter().for_each(|j| self.stop_writing(j, j == i));
+        } else {
+            self.begin_again(i, &all);
+        }
+        true
+    }
+
+    /// Nothing new is written to a volume any more, because this one or another one in its container is damaged. That stays the
+    /// same after it was opened again.
+    fn stop_writing(&mut self, i: usize, is_own: bool) {
+        let s = &mut self.slots[i];
+        let (Some(d), Some(id)) = (&s.drive, &s.id) else { return };
+        d.fs().stop_because_of_damage();
+        s.has_own_damage |= is_own;
+        let reason = *s.damage.get_or_insert(ReadOnly::MarkedDamaged);
+        if let Ok(stamp) = guarded(|| d.fs().stamp()) {
+            lock(&self.shared.damaged).insert(id.clone(), Damage { stamp, reason, is_own: s.has_own_damage });
+        }
+    }
+
+    /// Nothing is wrong with a volume, although it counted as damaged. Maybe the disk only had trouble for a moment. Whoever
+    /// remembers that has to begin again, and that includes all others in the same container.
+    fn begin_again(&mut self, i: usize, all: &[usize]) {
+        let has_found_some = |s: &Slot| {
+            let r = s.drive.as_ref().and_then(|d| d.read_only());
+            matches!(r, Some(ReadOnly::MarkedDamaged | ReadOnly::ListDamaged))
+        };
+        let has_own = |s: &Slot| s.has_own_damage || s.drive.as_ref().is_some_and(|d| d.fs().describe_damage().is_some());
+        let slots = || all.iter().map(|&j| (j, &self.slots[j]));
+        if !slots().any(|(_, s)| s.damage.is_some() || has_found_some(s)) || slots().any(|(j, s)| j != i && has_own(s)) {
+            return;
+        }
+        let closing: Vec<usize> = slots().filter(|(_, s)| s.entry.write || has_found_some(s)).map(|(j, _)| j).collect();
+        if !closing.is_empty() && self.files_in_use_for_long(&closing) > 0 {
+            return;
+        }
+        for &j in &closing {
+            if self.unmount(j).is_err() {
+                self.shared.board.notice(Notice::LostData, &self.slots[j].entry.label);
+            }
+        }
+        for &j in all {
+            (self.slots[j].damage, self.slots[j].has_own_damage) = (None, false);
+            self.slots[j].id.iter().for_each(|id| _ = lock(&self.shared.damaged).remove(id));
+        }
+        closing.into_iter().for_each(|j| self.mount(j));
+    }
+
     /// Finishes writing and gives up the drive letter.
     fn unmount(&mut self, i: usize) -> Result<(), Error> {
+        let checks = std::mem::take(&mut self.slots[i].checks);
+        stop(&checks);
+        let r = self.finish(i);
+        // As long as somebody reads from the disk, Windows does not let go of it. Saving is more important than waiting for that.
+        wait_for(&checks);
+        r
+    }
+
+    fn finish(&mut self, i: usize) -> Result<(), Error> {
         let s = &mut self.slots[i];
         s.entry.letter = None;
         s.container = None;
@@ -874,15 +1036,28 @@ impl Worker {
             // Everybody could already see that something is missing.
             r = Ok(());
         }
+        let stamp = drive.fs().stamp();
         if let Some(reason @ (ReadOnly::ListDamaged | ReadOnly::MarkedDamaged)) = drive.read_only()
-            && let (Some(id), Ok(stamp)) = (&s.id, drive.fs().stamp())
+            && let (Some(id), Ok(stamp)) = (&s.id, &stamp)
         {
-            lock(&self.shared.damaged).insert(id.clone(), (stamp, reason));
+            // An HFS+ volume is alone.
+            let is_own = s.number.is_none() || s.has_own_damage || drive.fs().describe_damage().is_some();
+            lock(&self.shared.damaged).insert(id.clone(), Damage { stamp: *stamp, reason, is_own });
         }
         drop(drive);
         s.entry.state = State::Ejected;
         if let Err(e) = &r {
             crate::log!("{}: ejecting failed: {e}", s.entry.key);
+        }
+        // Whatever was just written has changed the whole container, but nobody has repaired the other volumes in it.
+        let part = s.part.clone();
+        if let Ok(stamp) = stamp {
+            let mut damaged = lock(&self.shared.damaged);
+            for s in self.slots.iter().filter(|s| s.part == part && (s.damage.is_some() || s.has_own_damage)) {
+                if let Some(d) = s.id.as_ref().and_then(|id| damaged.get_mut(id)) {
+                    d.stamp = stamp;
+                }
+            }
         }
         r
     }
@@ -997,6 +1172,7 @@ impl Worker {
 
     /// Closes a volume that does not exist any more, without writing anything.
     fn give_up(&mut self, i: usize) {
+        self.slots[i].checks.drain(..).filter_map(|c| c.upgrade()).for_each(|c| c.stop());
         self.slots[i].container = None;
         self.slots[i].entry.letter = None;
         if let Some(d) = self.slots[i].drive.take() {
@@ -1343,6 +1519,72 @@ impl Manager {
 
     pub fn unlock(&self, key: &str, password: Password) -> Reply {
         self.ask(key, |reply| Message::Unlock { key: key.into(), password, reply })
+    }
+
+    /// Looks for errors on a volume and returns when that is done. Everybody can go on using it meanwhile. `tell` hears several times
+    /// per second how much is done, and how much there is. If it returns false, the check ends.
+    pub fn check(&self, key: &str, mut tell: impl FnMut(u64, u64) -> bool) -> CheckEnd {
+        let number = number_of(key);
+        let sender = lock(&self.disks).values().find(|d| d.number == number).map(|d| d.sender.clone());
+        let Some(sender) = sender else { return CheckEnd::Unknown };
+        let (reply, answer) = mpsc::channel();
+        if sender.send(Message::Check { key: key.into(), reply }).is_err() {
+            return CheckEnd::Unknown;
+        }
+        let Begun { check, progress, about } = match answer.recv_timeout(PATIENCE) {
+            Ok(Ok(begun)) => begun,
+            Ok(Err(end)) => return end,
+            Err(_) => return CheckEnd::Failed("the disk does not answer".into()),
+        };
+        let start = Instant::now();
+        let (finished, wait) = mpsc::channel();
+        let watched = Arc::downgrade(&progress);
+        let unexpected = || Err(Ended::Failed(Error::Corrupt("unexpected contents".into())));
+        // When this thread ends, nothing of the check is left.
+        let worker = std::thread::Builder::new().name("check".into()).spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| check.run(&progress)));
+            drop(progress);
+            let _ = finished.send(result.unwrap_or_else(|_| unexpected()));
+        });
+        if let Err(e) = worker {
+            return CheckEnd::Failed(e.to_string());
+        }
+        let mut is_wanted = true;
+        let result = loop {
+            match wait.recv_timeout(NEWS) {
+                Ok(result) => break result,
+                Err(RecvTimeoutError::Disconnected) => break unexpected(),
+                Err(RecvTimeoutError::Timeout) => {
+                    // This must not hold on to it for long. Somebody may be waiting for the end.
+                    let Some((done, all)) = watched.upgrade().map(|p| p.now()) else { continue };
+                    if is_wanted && !tell(done, all) {
+                        is_wanted = false;
+                        watched.upgrade().iter().for_each(|p| p.stop());
+                    }
+                }
+            }
+        };
+        let time = start.elapsed().as_secs();
+        match result {
+            Ok(mut report) => {
+                crate::log!("{key} was checked in {time} s: {}", report.describe());
+                let (reply, answer) = mpsc::channel();
+                let _ = sender.send(Message::Checked { key: key.into(), about, has_damage: report.has_damage(), reply });
+                if !answer.recv_timeout(PATIENCE).unwrap_or(true) {
+                    crate::log!("{key} was changed by somebody else meanwhile");
+                    return CheckEnd::Disturbed;
+                }
+                report.problems.values_mut().for_each(|f| f.notes.clear());
+                CheckEnd::Done(report)
+            }
+            Err(Ended::Stopped) if !is_wanted => CheckEnd::Stopped,
+            Err(Ended::Stopped) => CheckEnd::Closed,
+            Err(Ended::Disturbed) => CheckEnd::Disturbed,
+            Err(Ended::Failed(e)) => {
+                crate::log!("{key} could not be checked: {e}");
+                CheckEnd::Failed(e.to_string())
+            }
+        }
     }
 
     pub fn set_write(&self, key: &str, on: bool, force: bool, admin: bool) -> Reply {

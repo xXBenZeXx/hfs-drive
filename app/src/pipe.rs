@@ -1,7 +1,7 @@
 //! The connection between the background service and the programs of the users.
 
 use crate::manager::Manager;
-use crate::protocol::{LONGEST_REQUEST, Reply, Request, Snapshot, encode_lines};
+use crate::protocol::{CheckEnd, CheckLines, CheckNews, LONGEST_REQUEST, Reply, Request, Snapshot, encode_lines};
 use crate::win::{self, Owned, wide};
 use std::io;
 use std::ptr::{null, null_mut};
@@ -103,6 +103,11 @@ fn answer(pipe: &Owned, m: &Manager) -> io::Result<()> {
         }
         Request::Describe => {
             send(pipe, &encode_lines(&m.describe(PATIENCE)))?;
+            return finish(pipe);
+        }
+        Request::Check { key } => {
+            let end = m.check(&key, |done, all| send(pipe, &CheckNews::Progress(done, all).encode()).is_ok());
+            send(pipe, &CheckNews::End(end).encode())?;
             return finish(pipe);
         }
         Request::Eject { key, force } => m.eject(&key, force),
@@ -260,6 +265,21 @@ pub fn describe(name: &str) -> io::Result<Vec<String>> {
             return Ok(out);
         }
         out.push(line.to_string());
+    }
+}
+
+/// Looks for errors on a volume. `tell` hears several times per second how much is done, and how much there is. If it returns
+/// false, the check ends.
+pub fn check(name: &str, key: &str, mut tell: impl FnMut(u64, u64) -> bool) -> io::Result<CheckEnd> {
+    let mut c = Client::connect(name, &Request::Check { key: key.into() })?;
+    let mut lines = CheckLines::default();
+    loop {
+        match lines.add(&c.lines.next(&c.pipe, 1 << 16)?) {
+            // The service notices that nobody is there any more.
+            Some(CheckNews::Progress(done, all)) if !tell(done, all) => return Ok(CheckEnd::Stopped),
+            Some(CheckNews::End(end)) => return Ok(end),
+            _ => {}
+        }
     }
 }
 

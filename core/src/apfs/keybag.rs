@@ -112,6 +112,12 @@ impl Keybag {
         entry.map(|e| &e.data[..]).ok_or_else(|| Error::Unsupported("the drive does not contain its keys".into()))
     }
 
+    /// Where the keybags of the volumes are: the first block of each, and their number.
+    pub fn places(&self) -> Vec<(u64, u64)> {
+        let all = self.entries.iter().filter(|e| e.kind == UNLOCK_RECORDS && e.data.len() >= 16);
+        all.map(|e| (le64(&e.data, 0), le64(&e.data, 8))).collect()
+    }
+
     fn of_volume(&self, volume: &Id) -> Result<Vec<Entry>> {
         let place = self.find(volume, UNLOCK_RECORDS)?;
         if place.len() < 16 {

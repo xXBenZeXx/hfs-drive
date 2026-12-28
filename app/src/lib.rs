@@ -2,6 +2,7 @@
 
 #![cfg(windows)]
 
+pub mod check;
 pub mod choose;
 pub mod copy;
 pub mod dialog;

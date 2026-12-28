@@ -1,5 +1,6 @@
 //! What the background service tells the tray program and the command line, as lines of text.
 
+use hfsplus::check::{self, Found, Report};
 use hfsplus::partition::Content;
 use hfsplus::volume::ReadOnly;
 use std::fmt;
@@ -212,6 +213,43 @@ words!(notice: Notice {
 });
 const NOTICE: [Notice; 4] = [Notice::Unplugged, Notice::LostData, Notice::Changed, Notice::Searching];
 
+words!(finding: check::Problem {
+    check::Problem::Unreadable => "unreadable",
+    check::Problem::Broken => "broken",
+    check::Problem::Lost => "lost",
+    check::Problem::Incomplete => "incomplete",
+    check::Problem::Overlapping => "overlapping",
+    check::Problem::Unprotected => "unprotected",
+    check::Problem::Backups => "backups",
+    check::Problem::ChangesLost => "changes-lost",
+    check::Problem::StartLost => "start-lost",
+    check::Problem::Marked => "marked",
+    check::Problem::Neighbour => "neighbour",
+    check::Problem::Numbers => "numbers",
+    check::Problem::Wasted => "wasted",
+    check::Problem::Remains => "remains",
+    check::Problem::NoCopy => "no-copy",
+    check::Problem::Journal => "journal",
+});
+pub const FINDINGS: [check::Problem; 16] = [
+    check::Problem::Unreadable,
+    check::Problem::Broken,
+    check::Problem::Lost,
+    check::Problem::Incomplete,
+    check::Problem::Overlapping,
+    check::Problem::Unprotected,
+    check::Problem::Backups,
+    check::Problem::ChangesLost,
+    check::Problem::StartLost,
+    check::Problem::Marked,
+    check::Problem::Neighbour,
+    check::Problem::Numbers,
+    check::Problem::Wasted,
+    check::Problem::Remains,
+    check::Problem::NoCopy,
+    check::Problem::Journal,
+];
+
 fn find<T: Copy>(all: &[T], word: impl Fn(T) -> &'static str, text: &str) -> Option<T> {
     all.iter().copied().find(|&v| word(v) == text)
 }
@@ -346,6 +384,98 @@ impl Reply {
     }
 }
 
+/// How a check of a volume ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckEnd {
+    /// Without the notes for the log.
+    Done(Report),
+    /// The user did not want to wait any longer.
+    Stopped,
+    /// The volume was ejected or opened in another way.
+    Closed,
+    /// Too much was written to it meanwhile.
+    Disturbed,
+    /// The disk does not answer any more.
+    Failed(String),
+    /// The volume is not open.
+    Unknown,
+}
+
+/// Hundreds of folders can be in each other. Of a path that is too long for a line, the end says more than the beginning.
+fn shortened(path: &str) -> String {
+    const LONGEST: usize = 8000;
+    match path.char_indices().rev().nth(LONGEST) {
+        Some((at, _)) => format!("…{}", &path[at..]),
+        None => path.into(),
+    }
+}
+
+/// What a line about a check says.
+pub enum CheckNews {
+    /// So much is done of so much. The second number is 0 as long as nobody knows it.
+    Progress(u64, u64),
+    End(CheckEnd),
+}
+
+impl CheckNews {
+    /// Several lines at the end, otherwise one.
+    pub fn encode(&self) -> String {
+        match self {
+            CheckNews::Progress(done, all) => format!("progress\t{done}\t{all}\n"),
+            CheckNews::End(CheckEnd::Done(r)) => {
+                let mut out = String::new();
+                for (problem, found) in &r.problems {
+                    out += &format!("problem\t{}\t{}\n", finding::word(*problem), found.count);
+                    found.names.iter().for_each(|n| out += &format!("name\t{}\n", plain(&shortened(n))));
+                }
+                out + &format!("done\t{}\t{}\n", r.files, r.folders)
+            }
+            CheckNews::End(CheckEnd::Stopped) => "stopped\n".into(),
+            CheckNews::End(CheckEnd::Closed) => "closed\n".into(),
+            CheckNews::End(CheckEnd::Disturbed) => "disturbed\n".into(),
+            CheckNews::End(CheckEnd::Failed(m)) => format!("failed\t{}\n", plain(m)),
+            CheckNews::End(CheckEnd::Unknown) => "unknown\n".into(),
+        }
+    }
+}
+
+/// Puts the lines about a check together again.
+#[derive(Default)]
+pub struct CheckLines {
+    report: Report,
+    last: Option<check::Problem>,
+}
+
+impl CheckLines {
+    /// Unknown lines are skipped.
+    pub fn add(&mut self, line: &str) -> Option<CheckNews> {
+        let f: Vec<&str> = line.split('\t').collect();
+        Some(CheckNews::End(match f[..] {
+            ["progress", done, all] => return Some(CheckNews::Progress(done.parse().ok()?, all.parse().ok()?)),
+            ["problem", word, count] => {
+                self.last = find(&FINDINGS, finding::word, word);
+                let found = Found { count: count.parse().ok()?, ..Found::default() };
+                self.report.problems.extend(self.last.map(|p| (p, found)));
+                return None;
+            }
+            ["name", name] => {
+                self.report.problems.get_mut(&self.last?)?.names.push(name.into());
+                return None;
+            }
+            ["done", files, folders] => {
+                (self.report.files, self.report.folders) = (files.parse().ok()?, folders.parse().ok()?);
+                CheckEnd::Done(std::mem::take(&mut self.report))
+            }
+            ["stopped"] => CheckEnd::Stopped,
+            ["closed"] => CheckEnd::Closed,
+            ["disturbed"] => CheckEnd::Disturbed,
+            ["unknown"] => CheckEnd::Unknown,
+            ["failed", message] => CheckEnd::Failed(message.into()),
+            _ => return None,
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Sends a snapshot now and after every change. The bits stand for drive letters the
@@ -359,6 +489,9 @@ pub enum Request {
     Unlock { key: String, password: Password },
     /// Asks for facts about all disks, for a report about an error.
     Describe,
+    /// Looks for errors on a volume. The answer has a line several times per second until it is done. If nobody reads it any more,
+    /// the check ends.
+    Check { key: String },
 }
 
 impl Request {
@@ -372,6 +505,7 @@ impl Request {
             Request::Describe => "describe".into(),
             Request::Eject { key, force } => format!("eject\t{key}\t{}", flag(force)),
             Request::Open { key } => format!("open\t{key}"),
+            Request::Check { key } => format!("check\t{key}"),
             Request::Write { key, on, force } => format!("write\t{key}\t{}\t{}", flag(on), flag(force)),
             Request::Unlock { key, .. } => format!("unlock\t{key}\t"),
         };
@@ -392,6 +526,7 @@ impl Request {
             ["describe"] => Request::Describe,
             ["eject", key, force] => Request::Eject { key: key.into(), force: force == "1" },
             ["open", key] => Request::Open { key: key.into() },
+            ["check", key] => Request::Check { key: key.into() },
             ["write", key, on, force] => Request::Write { key: key.into(), on: on == "1", force: force == "1" },
             ["unlock", key, digits] => {
                 let mut bytes = Zeroizing::new(Vec::with_capacity(digits.len() / 2));
@@ -445,6 +580,7 @@ mod tests {
             Request::Describe,
             Request::Eject { key: "1.2".into(), force: true },
             Request::Open { key: "1.2".into() },
+            Request::Check { key: "1.2".into() },
             Request::Write { key: "1.2".into(), on: true, force: false },
             Request::Unlock { key: "1.2".into(), password: Password::new("Größe\t\"日本\"\n %".into()) },
             Request::Unlock { key: "1.2".into(), password: Password::new(String::new()) },
@@ -459,6 +595,37 @@ mod tests {
         }));
         let secret = Request::Unlock { key: "1.2".into(), password: Password::new("geheim".into()) };
         assert!(!format!("{secret:?}").contains("geheim"));
+    }
+
+    #[test]
+    fn the_result_of_a_check_survives_as_well() {
+        let through = |news: CheckNews| {
+            let mut lines = CheckLines::default();
+            let all: Vec<CheckNews> = news.encode().lines().filter_map(|l| lines.add(l)).collect();
+            assert_eq!(all.len(), 1);
+            all.into_iter().next().unwrap()
+        };
+        let mut report = Report { files: 12_345, folders: 678, ..Report::default() };
+        for (i, p) in FINDINGS.into_iter().enumerate() {
+            let names = (0..i % 4).map(|n| format!("\\Größe {n}\\日本 \"x\"")).collect();
+            report.problems.insert(p, Found { count: i as u64 + 1, names, notes: Vec::new() });
+        }
+        assert_eq!(report.problems.len(), FINDINGS.len(), "every problem is in the list once");
+        for r in [report.clone(), Report::default()] {
+            let CheckNews::End(end) = through(CheckNews::End(CheckEnd::Done(r.clone()))) else { panic!() };
+            assert_eq!(end, CheckEnd::Done(r));
+        }
+        for end in [CheckEnd::Stopped, CheckEnd::Closed, CheckEnd::Disturbed, CheckEnd::Unknown, CheckEnd::Failed("x y".into())] {
+            assert!(matches!(through(CheckNews::End(end.clone())), CheckNews::End(e) if e == end));
+        }
+        assert!(matches!(through(CheckNews::Progress(5, 1 << 40)), CheckNews::Progress(5, all) if all == 1 << 40));
+        // Names come from the drive and can have anything in them.
+        let deep = "\\Ordner 日本".repeat(10_000);
+        report.problems.get_mut(&check::Problem::Lost).unwrap().names = vec!["\\a\ndone\t1\t1".into(), "\\b\tc".into(), deep.clone()];
+        let CheckNews::End(CheckEnd::Done(r)) = through(CheckNews::End(CheckEnd::Done(report))) else { panic!() };
+        let names = &r.problems[&check::Problem::Lost].names;
+        assert_eq!((r.files, &names[..2]), (12_345, &["\\a done 1 1".into(), "\\b c".into()][..]));
+        assert!(names[2].len() < 1 << 15 && deep.ends_with(names[2].strip_prefix('…').unwrap()));
     }
 
     #[test]

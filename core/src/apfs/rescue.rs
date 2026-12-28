@@ -12,7 +12,7 @@ use super::tree::{FOOTER, Node, ROOT as TREE_ROOT};
 use super::volume::{Child, INODE, Inode, NAME, PRIVATE, ROOT, SYSTEM_NUMBERS, Volume, order, owner, text};
 use crate::bytes::*;
 use crate::error::{Error, Result};
-use crate::rescue::{Ask, Got, LOST, LOST_NAME, Numbers, SUSPICIOUS, folder_name, read_patiently};
+use crate::rescue::{Ask, Got, LOST, LOST_NAME, Numbers, SUSPICIOUS, Searching, folder_name, read_patiently};
 use std::collections::{BTreeMap, HashMap};
 
 /// Kind of a tree: the one with all files and folders.
@@ -156,7 +156,7 @@ fn place(vol: &Volume, key: &[u8]) -> Place {
 }
 
 /// The folder and the name an item itself remembers.
-fn own_name(v: &[u8]) -> Option<(u64, String)> {
+pub(super) fn own_name(v: &[u8]) -> Option<(u64, String)> {
     let count = usize::from(le16(v.get(92..96)?, 0));
     let mut at = 96 + count * 4;
     for i in 0..count {
@@ -324,6 +324,22 @@ impl Rescue {
             }
         }
         Ok(())
+    }
+
+    /// Goes through all records that are left, unless somebody stops it. Returns the items without an entry in their folder, with the
+    /// number of that.
+    pub fn everything(&self, vol: &Volume, searching: &Searching, mut f: impl FnMut(&[u8], &[u8])) -> Vec<(u64, Child)> {
+        let numbers: Vec<u64> = self.leaves.iter().filter_map(|l| l.oid).collect();
+        let mut leaves: Vec<(Option<u64>, u64)> = numbers.into_iter().map(|oid| (vol.map.place_of(oid), oid)).collect();
+        leaves.sort_unstable();
+        let mut nodes = leaves.into_iter().take_while(|_| !searching.is_stopped()).filter_map(|(_, oid)| load(vol, oid).ok());
+        for node in nodes.by_ref().filter(|n| n.level == 0) {
+            let places = (0..node.count).filter_map(|i| node.place(i, (0, 0)).ok());
+            places.for_each(|(key, value)| f(&node.block[key], &node.block[value]));
+        }
+        let with_place = self.others.iter().filter(|(folder, _)| **folder != LOST.into());
+        let items = with_place.flat_map(|(folder, list)| list.iter().map(|c| (*folder, c.clone())));
+        items.filter(|(_, c)| c.id != LOST.into()).collect()
     }
 
     /// An item that is not in any folder says itself where it was.

@@ -5,7 +5,8 @@
 mod support;
 
 use hfsdrive::manager::{Manager, number_of};
-use hfsdrive::protocol::{Entry, Notice, Password, Problem, Reply, State};
+use hfsdrive::protocol::{CheckEnd, Entry, Notice, Password, Problem, Reply, State};
+use hfsplus::check::Problem as Error;
 use hfsplus::volume::ReadOnly;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -13,6 +14,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use support::apfs::{self, Volume};
 use support::crypt::Encryption;
@@ -236,7 +238,9 @@ fn several_volumes_in_one_image() {
     }
     assert_ne!(all[0].letter, all[1].letter);
     assert_eq!(user.images.eject(&all[1].key, false), Reply::Done);
-    assert!(all.iter().all(|e| !root(e).exists()), "the whole image is ejected");
+    // Another test can have got one of the letters by now.
+    let is_there = |e: &Entry| fs::read_to_string(root(e).join("a.txt")).is_ok_and(|t| t == e.label);
+    assert!(!all.iter().any(is_there), "the whole image is ejected");
     user.close(number_of(&all[0].key), &user.folder.join("a.dmg"));
 }
 
@@ -300,4 +304,72 @@ fn a_mac_writes_to_the_backup() {
         std::thread::sleep(Duration::from_millis(500));
     }
     assert!(matches!(&notices()[..], [(_, Notice::Changed, label)] if *label == e.label));
+}
+
+/// Looking for errors in images: one that is in order, one that is damaged, and an encrypted one.
+#[test]
+fn checking_images() {
+    let user = User::new("check");
+    let look = |e: &Entry| match user.images.check(&e.key, |_, _| true) {
+        CheckEnd::Done(report) => report,
+        end => panic!("{end:?}"),
+    };
+    let good = disk();
+    let mut damaged = good.clone();
+    let name: Vec<u8> = "Notiz.txt".encode_utf16().chain([2]).flat_map(u16::to_be_bytes).collect();
+    // The record of the file behind its name. The journal has older copies of it.
+    let all: Vec<usize> = (0..damaged.len() - name.len()).filter(|&at| damaged[at..].starts_with(&name)).collect();
+    all.iter().for_each(|at| damaged[at + name.len() - 2..][..200].fill(0xFF));
+    for (name, data, is_good) in [("Gut.dmg", &good, true), ("Kaputt.dmg", &damaged, false)] {
+        let path = user.put(name, data);
+        let e = user.open(&path).remove(0);
+        let report = look(&e);
+        assert_eq!((report.is_fine(), report.has_damage(), report.files), (is_good, !is_good, u64::from(is_good)), "{report:?}");
+        let state = if is_good { ReadOnly::Requested } else { ReadOnly::MarkedDamaged };
+        assert_eq!(user.volumes(number_of(&e.key))[0].state, State::Ready(Some(state)));
+        // Afterwards, nobody holds on to the file.
+        user.close(number_of(&e.key), &path);
+    }
+
+    let mut v = Volume::new("Geheim");
+    v.encryption = Some(Encryption::with(&["Passwort"]));
+    let path = user.put("Geheim.dmg", &apfs::Container::with(300, vec![v]).disk);
+    let e = user.open(&path).remove(0);
+    assert_eq!(user.images.check(&e.key, |_, _| true), CheckEnd::Unknown);
+    assert_eq!(user.unlock(&e, "Passwort"), Reply::Done);
+    // This image does not say which blocks are in use.
+    let report = look(&e);
+    assert_eq!(report.problems.keys().collect::<Vec<_>>(), [&Error::Broken]);
+    user.close(number_of(&e.key), &path);
+}
+
+/// While a Mac goes on with its backup, nobody can say whether something is wrong. Afterwards, that works again.
+#[test]
+fn checking_a_backup_that_changes() {
+    let user = User::new("check-changes");
+    let folder = user.folder.join("Mac.sparsebundle");
+    let (dev, _) = mount(support::image("journaled"), false);
+    bundle(&folder, &dev.snapshot(), 1 << 20, None);
+    let e = &user.open(&folder)[0];
+    let look = || user.images.check(&e.key, |_, _| true);
+    assert!(matches!(look(), CheckEnd::Done(r) if r.is_fine()));
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut band = fs::OpenOptions::new().write(true).open(folder.join("bands").join("0")).unwrap();
+            for n in 0u32.. {
+                // The date of the last change.
+                band.seek(SeekFrom::Start(1024 + 20)).unwrap();
+                band.write_all(&n.to_be_bytes()).unwrap();
+                if is_over.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        });
+        let results: Vec<CheckEnd> = (0..20).map(|_| look()).collect();
+        is_over.store(true, Ordering::Relaxed);
+        assert!(results.contains(&CheckEnd::Disturbed), "{results:?}");
+    });
+    assert!(matches!(look(), CheckEnd::Done(r) if r.is_fine()));
+    assert_eq!(user.volumes(number_of(&e.key))[0].state, State::Ready(Some(ReadOnly::Requested)));
 }

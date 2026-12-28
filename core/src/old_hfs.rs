@@ -5,8 +5,10 @@
 
 use crate::apple_double::{AppleDouble, FinderInfo};
 use crate::bytes::*;
+use crate::check::used::Used;
+use crate::check::{Balance, MOST_NAMES, Problem, Report};
 use crate::decmpfs::Fork;
-use crate::device::{BlockDevice, SameDisk};
+use crate::device::{BlockDevice, SameDisk, Still};
 use crate::error::{Error, Result};
 use crate::format::{ID_CATALOG, ID_ROOT, ID_ROOT_PARENT, SIG_HFS_PLUS, SIG_HFS_STANDARD, windows_date};
 use crate::fs::{BACKSLASH, Entry, Info, Listing, VolumeInfo, number_of, split};
@@ -254,6 +256,11 @@ fn records<'a>(tree: &'a [u8], is_damaged: &mut bool) -> Vec<(&'a [u8], &'a [u8]
         }
     }
     out
+}
+
+/// Checks the volume on a disk, see [`check`](crate::check).
+pub(crate) fn check(dev: Arc<dyn BlockDevice>) -> Result<Report> {
+    Ok(FileSystem::open(dev)?.check())
 }
 
 impl FileSystem {
@@ -640,6 +647,78 @@ impl FileSystem {
             return Err(damaged("pieces of a file are missing"));
         }
         Ok(n)
+    }
+
+    // ---- looking for errors ----
+
+    pub fn begin_check(&self) -> Still {
+        self.dev.still()
+    }
+
+    /// Where an item is. Nothing if folders are in each other.
+    fn path(&self, id: u32) -> Option<String> {
+        let (mut parts, mut at) = (Vec::new(), id);
+        while at != ID_ROOT {
+            let item = self.items.get(&at).filter(|_| parts.len() < 1000)?;
+            parts.push(String::from_utf16_lossy(&item.name));
+            at = item.parent;
+        }
+        let path: String = parts.iter().rev().map(|p| format!("\\{p}")).collect();
+        Some(if path.is_empty() { "\\".into() } else { path })
+    }
+
+    /// Everything that is wrong with the volume. Its lists were already read, and nothing is ever written, so it is about the
+    /// places of the files.
+    fn check(&self) -> Report {
+        let mut report = Report::default();
+        report.add(Problem::Broken, self.is_damaged.into(), || "the lists do not fit together".into());
+        let (mut used, mut twice) = (Used::new(self.blocks.into()), Used::new(self.blocks.into()));
+        let (mut children, mut incomplete, mut places) = (Balance::default(), Vec::new(), Vec::new());
+        let mut claim = |pieces: &[Piece]| {
+            let blocks = pieces.iter().map(|&(_, (start, count))| u64::from(start)..u64::from(start) + u64::from(count));
+            blocks.for_each(|b| used.add(b).into_iter().for_each(|b| _ = twice.add(b)));
+        };
+        for (at, id) in [(130, None), (146, Some(ID_CATALOG))] {
+            let size = u64::from(be32(&self.header, at));
+            claim(&self.known_pieces(id.map(|id| (id, false)), runs(&self.header[at + 4..]), size, size / u64::from(self.bs)).0);
+        }
+        for (&id, item) in self.items.iter().filter(|(id, _)| ![ID_ROOT, LOST].contains(id)) {
+            children.add(item.parent, -1);
+            if item.info.folder {
+                report.folders += 1;
+                continue;
+            }
+            report.files += 1;
+            let (mut is_whole, mut all, contents) = (!item.is_lost, Vec::new(), (item.info.size, item.info.allocated, item.runs));
+            for (is_fork, (size, allocated, first)) in [(false, contents), (true, item.fork)] {
+                let (pieces, is_all) = self.known_pieces(Some((id, is_fork)), first, size, allocated / u64::from(self.bs));
+                claim(&pieces);
+                is_whole &= is_all;
+                all.extend(pieces);
+            }
+            incomplete.extend((!is_whole).then_some(id));
+            places.push((id, all));
+        }
+        self.items.iter().filter_map(|(id, i)| i.count.map(|n| (*id, n))).for_each(|(id, n)| children.add(id, n.into()));
+        let mut lost_in = Vec::new();
+        // Nobody knows how many items there should be in folders that were put back.
+        for (folder, n) in children.rest().into_iter().filter(|(id, _)| self.items.get(id).is_some_and(|i| i.count.is_some())) {
+            if !self.is_damaged {
+                report.add(Problem::Numbers, 1, || format!("folder {folder} counts {n} items too many"));
+            } else if n > 0 {
+                report.add(Problem::Lost, n as u64, || format!("{n} items of folder {folder} are missing"));
+                lost_in.push(folder);
+            }
+        }
+        let is_shared = |p: &Piece| twice.touches(p.1.0.into()..u64::from(p.1.0) + u64::from(p.1.1));
+        let shared: Vec<u32> = places.iter().filter(|(_, pieces)| pieces.iter().any(is_shared)).map(|p| p.0).collect();
+        let is_twice = (0..twice.chunks()).any(|c| twice.bits(c).iter().any(|&w| w != 0));
+        report.add(Problem::Overlapping, if is_twice { shared.len().max(1) as u64 } else { 0 }, || "blocks are used twice".into());
+        report.add(Problem::Incomplete, incomplete.len() as u64, || format!("{} files", incomplete.len()));
+        for (problem, items) in [(Problem::Lost, lost_in), (Problem::Overlapping, shared), (Problem::Incomplete, incomplete)] {
+            report.name(problem, items.into_iter().take(MOST_NAMES).filter_map(|id| self.path(id)));
+        }
+        report
     }
 
     // ---- while the drive is in use ----

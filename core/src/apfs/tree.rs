@@ -28,9 +28,10 @@ const HASHED: u16 = 8;
 const PHYSICAL: u32 = 0x10;
 
 // Properties of an entry in an object map.
-const DELETED: u32 = 1;
-const ENCRYPTED: u32 = 4;
-const NO_HEADER: u32 = 8;
+pub(super) const DELETED: u32 = 1;
+pub(super) const ENCRYPTED: u32 = 4;
+/// Nodes of sealed volumes have neither a number nor a checksum.
+pub(super) const NO_HEADER: u32 = 8;
 /// Changes every time a Mac begins to encrypt or decrypt a volume that already has something on it. The map
 /// has this property as well. Everything that still differs from it has to be done.
 pub(super) const GENERATION: u32 = 0x10;
@@ -163,7 +164,8 @@ impl Tree {
         Tree::open(blocks, blocks.at(no, kind::TREE)?, None)
     }
 
-    pub(super) fn child(&self, node: &Node, i: usize) -> Result<Node> {
+    /// The number of the node to which a record leads.
+    pub(super) fn number_below(&self, node: &Node, i: usize) -> Result<u64> {
         let value = &node.block[node.place(i, self.sizes)?.1];
         if value.len() < 8 {
             return Err(damaged("impossible record"));
@@ -171,7 +173,11 @@ impl Tree {
         let number = le64(value, 0);
         // Apple's description does not mention that these are counted from the root.
         let hashed = self.map.as_ref().filter(|_| node.hashed);
-        let number = hashed.map_or(number, |(_, root)| root.wrapping_add(number));
+        Ok(hashed.map_or(number, |(_, root)| root.wrapping_add(number)))
+    }
+
+    pub(super) fn child(&self, node: &Node, i: usize) -> Result<Node> {
+        let number = self.number_below(node, i)?;
         if node.level == 0 { Err(damaged("node on the wrong level")) } else { self.node(number, node.level - 1) }
     }
 

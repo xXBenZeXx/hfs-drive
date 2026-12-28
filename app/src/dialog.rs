@@ -3,6 +3,7 @@
 use crate::update::Memory;
 use crate::win::{chars, wide};
 use crate::{t, text};
+use std::cell::{Cell, RefCell};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -131,6 +132,11 @@ impl Dialog {
         self.show_at(&OPEN)
     }
 
+    /// The same for a window with a place of its own, also if another dialog is open.
+    pub(crate) fn show_in(&self, place: &'static AtomicUsize) -> i32 {
+        self.show_at(place)
+    }
+
     /// The same, also if another dialog is open.
     pub fn show_beside(&self) -> i32 {
         self.show_at(&BESIDE)
@@ -204,4 +210,112 @@ impl Dialog {
             _ => NOTHING,
         }
     }
+}
+
+// ---- something that takes a while ----
+
+/// Puts a window in front that may be hidden behind others.
+pub(crate) fn show_again(place: &AtomicUsize) {
+    let h = place.load(Ordering::Relaxed) as HWND;
+    if !h.is_null() {
+        unsafe {
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
+    }
+}
+
+/// Something that somebody is waiting for.
+pub(crate) trait Work {
+    fn is_finished(&self) -> bool;
+    fn stop(&self);
+    fn is_stopped(&self) -> bool;
+    /// How much of it is done, from 0 to 1. Nothing as long as nobody knows it.
+    fn part(&self) -> Option<f64>;
+    fn text(&self) -> String;
+}
+
+/// What the window about it has to know.
+struct Waiting<'a> {
+    work: &'a dyn Work,
+    place: &'static AtomicUsize,
+    /// The work has ended, so the window may close.
+    is_closing: Cell<bool>,
+    /// The bar shows how much is done, and not only that something happens.
+    is_counted: Cell<bool>,
+    text: RefCell<String>,
+}
+
+const STOP: i32 = CHOICE;
+
+/// Shows how far something is, until it has ended. The user can stop it.
+pub(crate) fn show_work(headline: &str, footer: &str, work: &dyn Work, place: &'static AtomicUsize) {
+    let (is_closing, is_counted, first) = (Cell::new(false), Cell::new(false), work.text());
+    let [title, headline, content, footer, stop] = [text::NAME, headline, &first, footer, &t!("Stop", "Anhalten")].map(wide);
+    let waiting = Waiting { work, place, is_closing, is_counted, text: RefCell::new(first) };
+    let button = TASKDIALOG_BUTTON { nButtonID: STOP, pszButtonText: stop.as_ptr() };
+    let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+    config.cbSize = size_of::<TASKDIALOGCONFIG>() as u32;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_CAN_BE_MINIMIZED | TDF_CALLBACK_TIMER | TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_USE_HICON_MAIN;
+    config.pszWindowTitle = title.as_ptr();
+    config.Anonymous1 = TASKDIALOGCONFIG_0 { hMainIcon: program_icon(true) };
+    config.pszMainInstruction = headline.as_ptr();
+    config.pszContent = content.as_ptr();
+    config.pszFooter = footer.as_ptr();
+    config.cButtons = 1;
+    config.pButtons = &button;
+    config.pfCallback = Some(on_news);
+    config.lpCallbackData = &raw const waiting as isize;
+    config.cxWidth = 270;
+    let r = unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
+    place.store(0, Ordering::Relaxed);
+    if r < 0 {
+        // The work goes on without a window.
+        crate::log!("the window for the progress could not be shown: {r:#x}");
+    }
+}
+
+unsafe extern "system" fn on_news(h: HWND, event: i32, _: WPARAM, _: LPARAM, waiting: isize) -> i32 {
+    let waiting = unsafe { &*(waiting as *const Waiting) };
+    let send = |message: i32, w: usize, l: isize| unsafe { SendMessageW(h, message as u32, w, l) };
+    match event {
+        TDN_CREATED => {
+            waiting.place.store(h as usize, Ordering::Relaxed);
+            send(TDM_SET_PROGRESS_BAR_MARQUEE, 1, 0);
+            for (size, large) in [(ICON_SMALL, false), (ICON_BIG, true)] {
+                send(WM_SETICON as i32, size as usize, program_icon(large) as isize);
+            }
+            unsafe { SetForegroundWindow(h) };
+        }
+        TDN_BUTTON_CLICKED if waiting.is_closing.get() => {}
+        // Also the cross in the corner. What is going on right now has to come to an end first.
+        TDN_BUTTON_CLICKED => {
+            waiting.work.stop();
+            send(TDM_ENABLE_BUTTON, STOP as usize, 0);
+            return S_FALSE;
+        }
+        TDN_TIMER if waiting.work.is_finished() => {
+            waiting.is_closing.set(true);
+            unsafe { PostMessageW(h, TDM_CLICK_BUTTON as u32, IDCANCEL as usize, 0) };
+        }
+        TDN_TIMER => {
+            let text = waiting.work.text();
+            if *waiting.text.borrow() != text {
+                send(TDM_SET_ELEMENT_TEXT, TDE_CONTENT as usize, wide(&text).as_ptr() as isize);
+                waiting.text.replace(text);
+            }
+            let Some(part) = waiting.work.part() else { return S_OK };
+            if !waiting.is_counted.replace(true) {
+                send(TDM_SET_PROGRESS_BAR_MARQUEE, 0, 0);
+                send(TDM_SET_MARQUEE_PROGRESS_BAR, 0, 0);
+                send(TDM_SET_PROGRESS_BAR_RANGE, 0, 1000 << 16);
+            }
+            let part = (part.clamp(0.0, 1.0) * 1000.0) as usize;
+            send(TDM_SET_PROGRESS_BAR_POS, part, 0);
+            // This is what the taskbar shows.
+            unsafe { SetWindowTextW(h, wide(format!("{} % {}", part / 10, text::NAME)).as_ptr()) };
+        }
+        _ => {}
+    }
+    S_OK
 }

@@ -25,7 +25,7 @@ fn find_bit(bytes: &[u8], from: u32, set: bool) -> Option<u32> {
 }
 
 impl Volume {
-    fn map_bytes(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
+    pub(crate) fn map_bytes(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
         let mut done = 0;
         for (pos, len) in self.bitmap.locate(self.bs, off, buf.len() as u64)? {
             self.cache.read(self.base + pos, &mut buf[done..done + len as usize])?;

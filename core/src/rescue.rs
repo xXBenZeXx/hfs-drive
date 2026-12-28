@@ -50,6 +50,9 @@ impl Searching {
     pub fn stop(&self) {
         self.is_unwanted.store(true, Order::Relaxed);
     }
+    pub fn is_stopped(&self) -> bool {
+        self.is_unwanted.load(Order::Relaxed)
+    }
     pub(crate) fn during<T>(&self, search: impl FnOnce() -> T) -> T {
         let now = Instant::now();
         self.since().push(now);
@@ -71,8 +74,7 @@ pub(crate) struct Ask<'a> {
 impl Ask<'_> {
     /// Fails if somebody has stopped the search.
     pub fn go_on(&self) -> Result<()> {
-        let is_unwanted = self.searching.is_unwanted.load(Order::Relaxed);
-        if is_unwanted { Err(Error::Io(std::io::Error::other("the search was stopped"))) } else { Ok(()) }
+        if self.searching.is_stopped() { Err(Error::Io(std::io::Error::other("the search was stopped"))) } else { Ok(()) }
     }
 
     /// For the end of a search in which the disk had no answer at some places. Fails if it is gone, because then those
@@ -238,9 +240,20 @@ impl Numbers {
         page[(n % Self::PER_PAGE / 64) as usize] |= 1 << (n % 64);
     }
 
+    pub fn len(&self) -> u64 {
+        self.0.values().flat_map(|p| p.iter()).map(|w| u64::from(w.count_ones())).sum()
+    }
+
     pub fn contains(&self, n: u64) -> bool {
         let page = self.0.get(&(n / Self::PER_PAGE));
         page.is_some_and(|p| p[(n % Self::PER_PAGE / 64) as usize] >> (n % 64) & 1 != 0)
+    }
+
+    /// All numbers up to a limit, in their order.
+    pub fn below(&self, limit: u64) -> Vec<u64> {
+        let mut all = self.without(&Numbers::default());
+        all.truncate(all.partition_point(|&n| n < limit));
+        all
     }
 
     /// All numbers that are not in the other set, in their order.
@@ -821,7 +834,14 @@ impl Rescue {
         }
     }
 
-    fn node(&self, tree: &BTree, cache: &mut MetaCache, num: u32) -> Result<Node> {
+    /// See [`Volume::rest_of_files`](crate::volume::Volume::rest_of_files).
+    pub fn rest(&self, tree: &BTree) -> (Vec<u32>, Vec<Item>) {
+        let mut leaves: Vec<u32> = self.leaves.iter().map(|l| l.num).collect();
+        leaves.sort_unstable_by_key(|&num| tree.place(num));
+        (leaves, self.others.values().flatten().cloned().collect())
+    }
+
+    pub fn node(&self, tree: &BTree, cache: &mut MetaCache, num: u32) -> Result<Node> {
         if let Some(n) = self.mended.get(&num) {
             return Ok(n.clone());
         }

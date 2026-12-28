@@ -7,9 +7,10 @@ mod support;
 use hfsdrive::disk::{Change, DiskInfo, Watch};
 use hfsdrive::manager::{Manager, Source};
 use hfsdrive::pipe;
-use hfsdrive::protocol::{Entry, Notice, Password, Problem, Reply, Request, Snapshot, State};
+use hfsdrive::protocol::{CheckEnd, Entry, Notice, Password, Problem, Reply, Request, Snapshot, State};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
+use hfsplus::check::{Problem as Error, Report};
 use hfsplus::device::{BlockDevice, SubDevice};
 use hfsplus::partition::{Content, Partition, scan};
 use hfsplus::volume::{ReadOnly, Volume};
@@ -17,7 +18,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use support::corestorage::{self, Plan};
 use support::crypt::Encryption;
@@ -1637,4 +1638,293 @@ fn failing_with_permission_to_write() {
         reads.push(dev.failed_reads());
     }
     assert!(reads[0] < 12 && reads[1] <= reads[0], "{reads:?}");
+}
+
+// ---- looking for errors ----
+
+const MARKED: State = State::Ready(Some(ReadOnly::MarkedDamaged));
+const ONLY_READING: State = State::Ready(Some(ReadOnly::Requested));
+
+/// Looks for errors on a volume and waits for the result.
+#[track_caller]
+fn look_for_errors(c: &Computer, key: &str) -> Report {
+    match c.manager.check(key, |_, _| true) {
+        CheckEnd::Done(report) => report,
+        end => panic!("{end:?}"),
+    }
+}
+
+/// Nothing changes on a volume that is in order, and it can be used as before.
+#[test]
+fn checking_healthy_volumes() {
+    let c = Computer::new();
+    let (hfs, apfs) = (Fake::new(image("journaled")), with_apfs(&["Eins", "Zwei"]));
+    c.plug_in(&hfs);
+    c.plug_in(&apfs);
+    let before = (hfs.medium().snapshot(), apfs.medium().snapshot());
+    for e in c.drives(3) {
+        let report = look_for_errors(&c, &e.key);
+        assert!(report.is_fine() && c.drives(3).iter().any(|now| *now == e), "{report:?}");
+    }
+    assert!(before == (hfs.medium().snapshot(), apfs.medium().snapshot()), "something was written");
+    // The same while somebody writes.
+    for e in c.drives(3) {
+        assert_eq!(c.manager.set_write(&e.key, true, false, false), Reply::Done);
+        fs::create_dir(root(&e).join("Ordner")).unwrap();
+        let mut open = fs::File::create(root(&e).join("Ordner").join("offen.txt")).unwrap();
+        io::Write::write_all(&mut open, &[1; 50_000]).unwrap();
+        let report = look_for_errors(&c, &e.key);
+        assert!(report.is_fine() && (report.files, report.folders) == (1, 1), "{report:?}");
+        io::Write::write_all(&mut open, &[2; 50_000]).unwrap();
+        drop(open);
+        assert_eq!(fs::read(root(&e).join("Ordner").join("offen.txt")).unwrap(), [[1; 50_000], [2; 50_000]].concat());
+        assert_eq!(c.drives(3).iter().find(|now| now.key == e.key).unwrap().state, State::Ready(None));
+    }
+    assert_eq!(c.manager.check("77.1", |_, _| true), CheckEnd::Unknown);
+    let key = c.drives(3)[0].key.clone();
+    assert_eq!(c.manager.eject(&key, false), Reply::Done);
+    assert_eq!(c.manager.check(&key, |_, _| true), CheckEnd::Unknown);
+    assert!(c.manager.board().snapshot().notices.is_empty());
+}
+
+/// The check finds damage that nobody has come across yet. From then on, nothing new is written until somebody has repaired
+/// it, also after the volume was opened again.
+#[test]
+fn checking_a_damaged_volume() {
+    for photos in [Photos::on_hfs("journaled"), Photos::on_one_apfs_volume()] {
+        let dev = Failing::new(photos.with_damage(), Vec::new(), 0);
+        let (c, all) = Computer::with_failing(&dev, 1, false);
+        let e = &all[0];
+        assert!(matches!(e.state, State::Ready(Some(ReadOnly::Requested | ReadOnly::Apfs))));
+        let before = dev.snapshot();
+        let report = look_for_errors(&c, &e.key);
+        assert!(report.has_damage() && report.problems[&Error::Broken].count == 1, "{report:?}");
+        assert!(report.problems.values().all(|f| f.notes.is_empty()), "notes are only for the log");
+        assert_eq!(c.manager.board().snapshot().entries[0].state, MARKED);
+        // Now writing is allowed, and that is not possible any more.
+        assert_eq!(c.manager.eject(&e.key, false), Reply::Done);
+        assert_eq!(c.manager.open(&e.key), Reply::Done);
+        assert_eq!(c.manager.set_write(&e.key, true, false, false), Reply::Done);
+        let now = c.drives(1).remove(0);
+        assert_eq!((now.state, now.write), (MARKED, true));
+        assert!(fs::write(root(&now).join("neu.txt"), b"x").is_err());
+        assert!(dev.snapshot() == before, "something was written to a damaged volume");
+        // Somebody repairs it on a Mac.
+        assert_eq!(c.manager.eject(&e.key, false), Reply::Done);
+        let repaired = MemDevice::new(photos.data.clone());
+        let fs = damage::open(repaired.clone(), true);
+        for i in 0..5 {
+            fs.put(&format!("\\Repariert {i}.txt"), b"x");
+            fs.flush(None).unwrap();
+        }
+        fs.unmount().unwrap();
+        drop(fs);
+        dev.replace(repaired.snapshot());
+        assert_eq!(c.manager.open(&e.key), Reply::Done);
+        assert!(look_for_errors(&c, &e.key).is_fine());
+        assert_eq!(c.drives(1)[0].state, State::Ready(None));
+    }
+}
+
+/// The same while the volume is open for writing. A file that is open can still be finished. The disk only had trouble for a
+/// moment, so the next check finds nothing, and then the volume can be changed again.
+#[test]
+fn trouble_that_goes_away() {
+    let all = [Photos::on_hfs("journaled"), Photos::on_one_apfs_volume()];
+    for (photos, is_opened_again) in all.iter().flat_map(|p| [(p, false), (p, true)]) {
+        let dev = Failing::new(photos.data.clone(), Vec::new(), 0);
+        let (c, all) = Computer::with_failing(&dev, 1, true);
+        let e = &all[0];
+        let mut open = fs::File::create(root(e).join("offen.txt")).unwrap();
+        io::Write::write_all(&mut open, &[1; 50_000]).unwrap();
+        dev.fail_at(vec![photos.leaves[photos.leaves.len() / 2].clone()], 0);
+        let report = look_for_errors(&c, &e.key);
+        assert!(report.problems.contains_key(&Error::Unreadable), "{report:?}");
+        assert_eq!(c.manager.board().snapshot().entries[0].state, MARKED);
+        assert!(fs::write(root(e).join("neu.txt"), b"x").is_err());
+        io::Write::write_all(&mut open, &[2; 50_000]).unwrap();
+        dev.fail_at(Vec::new(), 0);
+        // As long as somebody has a file open, nobody takes the drive away.
+        let report = look_for_errors(&c, &e.key);
+        assert!(report.is_fine(), "{report:?}");
+        assert_eq!(c.manager.board().snapshot().entries[0].state, MARKED);
+        drop(open);
+        if is_opened_again {
+            assert_eq!(c.manager.eject(&e.key, false), Reply::Done);
+            assert_eq!(c.manager.open(&e.key), Reply::Done);
+            let now = c.drives(1).remove(0);
+            assert_eq!((now.state, now.write), (MARKED, true));
+        }
+        assert!(look_for_errors(&c, &e.key).is_fine());
+        let now = c.drives(1).remove(0);
+        assert_eq!((now.state, now.write), (State::Ready(None), true));
+        assert_eq!(fs::read(root(&now).join("offen.txt")).unwrap(), [[1; 50_000], [2; 50_000]].concat());
+        fs::write(root(&now).join("neu.txt"), b"x").unwrap();
+        assert!(c.manager.board().snapshot().notices.is_empty());
+    }
+}
+
+/// Volumes in the same container share their space. If something is wrong with one of them, writing to another one could destroy
+/// files on it. Everything is in order again as soon as a check of the damaged one finds nothing any more.
+#[test]
+fn damage_concerns_the_whole_container() {
+    let photos = Photos::on_apfs(&[volume("Fotos"), volume("Musik")], 0);
+    let leaf = photos.leaves[photos.leaves.len() / 2].clone();
+    let states = |c: &Computer| c.manager.board().snapshot().entries.iter().map(|e| e.state).collect::<Vec<_>>();
+    let ready = State::Ready(None);
+
+    // Both are open for writing.
+    let dev = Failing::new(photos.data.clone(), Vec::new(), 0);
+    let (c, all) = Computer::with_failing(&dev, 2, true);
+    let mut song = fs::File::create(root(&all[1]).join("Lied.mp3")).unwrap();
+    io::Write::write_all(&mut song, &[1; 50_000]).unwrap();
+    dev.fail_at(vec![leaf.clone()], 0);
+    assert!(look_for_errors(&c, &all[0].key).has_damage());
+    assert_eq!(states(&c), [MARKED, MARKED]);
+    assert!(fs::write(root(&all[1]).join("neu.mp3"), b"x").is_err());
+    io::Write::write_all(&mut song, &[2; 50_000]).unwrap();
+    drop(song);
+    dev.fail_at(Vec::new(), 0);
+    // The other one was never damaged, so that says nothing about this one.
+    assert!(look_for_errors(&c, &all[1].key).is_fine());
+    assert_eq!(states(&c), [MARKED, MARKED]);
+    assert!(look_for_errors(&c, &all[0].key).is_fine());
+    assert_eq!(states(&c), [ready, ready]);
+    for e in c.drives(2) {
+        fs::write(root(&e).join("neu.txt"), b"x").unwrap();
+    }
+    assert_eq!(fs::read(root(&all[1]).join("Lied.mp3")).unwrap(), [[1; 50_000], [2; 50_000]].concat());
+
+    // The damaged one is only open for reading, and somebody writes to the other one. The drive is ejected in between.
+    let dev = Failing::new(photos.with_damage(), Vec::new(), 0);
+    let (c, all) = Computer::with_failing(&dev, 2, false);
+    assert_eq!(c.manager.set_write(&all[1].key, true, false, false), Reply::Done);
+    let mut song = fs::File::create(root(&all[1]).join("Lied.mp3")).unwrap();
+    assert!(look_for_errors(&c, &all[0].key).has_damage());
+    assert_eq!(states(&c), [MARKED, MARKED]);
+    assert!(fs::write(root(&all[1]).join("neu.mp3"), b"x").is_err());
+    // Finishing the file changes the container, but that does not repair anything.
+    io::Write::write_all(&mut song, &[1; 50_000]).unwrap();
+    drop(song);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(c.manager.eject(&all[0].key, false), Reply::Done);
+    all.iter().for_each(|e| assert_eq!(c.manager.open(&e.key), Reply::Done));
+    assert_eq!(c.drives(2)[1].state, MARKED);
+    assert!(look_for_errors(&c, &all[1].key).is_fine());
+    assert_eq!(c.drives(2)[1].state, MARKED);
+    assert!(c.manager.board().snapshot().notices.is_empty());
+}
+
+/// A check can take minutes on a failing disk. Nobody has to wait for it.
+#[test]
+fn the_end_of_a_check() {
+    let photos = Photos::on_hfs("plain");
+    let slow = || Failing::new(photos.data.clone(), photos.leaves.clone(), 100);
+    let begin = |c: &Computer, e: &Entry| {
+        let (manager, key, (told, hears)) = (c.manager.clone(), e.key.clone(), mpsc::channel());
+        let check = std::thread::spawn(move || manager.check(&key, |done, all| told.send((done, all)).is_ok()));
+        // By now, it has begun for sure.
+        let (done, all) = hears.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(done < all, "{done} of {all}");
+        (check, hears)
+    };
+    let within = |limit: u64, what: &str, start: Instant| assert!(start.elapsed() < Duration::from_secs(limit), "{what}: {:?}", start.elapsed());
+
+    // Ejecting it.
+    let dev = slow();
+    let (c, all) = Computer::with_failing(&dev, 1, false);
+    let (check, _hears) = begin(&c, &all[0]);
+    let start = Instant::now();
+    assert_eq!(c.manager.eject(&all[0].key, false), Reply::Done);
+    within(3, "ejecting", start);
+    assert_eq!(check.join().unwrap(), CheckEnd::Closed);
+    // Now nobody has the disk open any more.
+    assert_eq!(Arc::strong_count(&dev), 2);
+
+    // The user does not want to wait any longer.
+    assert_eq!(c.manager.open(&all[0].key), Reply::Done);
+    let e = c.drives(1).remove(0);
+    let (check, hears) = begin(&c, &e);
+    drop(hears);
+    let start = Instant::now();
+    assert_eq!(check.join().unwrap(), CheckEnd::Stopped);
+    within(3, "stopping", start);
+    assert_eq!(c.drives(1)[0].state, ONLY_READING);
+
+    // Pulling it out.
+    let (check, _hears) = begin(&c, &e);
+    dev.fail_at(vec![0..u64::MAX], 0);
+    c.manager.remove("failing");
+    let start = Instant::now();
+    assert!(matches!(check.join().unwrap(), CheckEnd::Closed | CheckEnd::Failed(_)));
+    within(3, "pulling it out", start);
+    c.wait("empty list", |s| s.entries.is_empty());
+    assert!(c.manager.board().snapshot().notices.is_empty());
+}
+
+/// Somebody allows writing on another volume in the same container. What the check reads could change from then on.
+#[test]
+fn a_check_next_to_a_volume_that_changes() {
+    let photos = Photos::on_apfs(&[volume("Fotos"), volume("Musik")], 0);
+    let dev = Failing::new(photos.data.clone(), photos.leaves.clone(), 100);
+    let (c, all) = Computer::with_failing(&dev, 2, false);
+    let ((told, hears), manager, key) = (mpsc::channel(), c.manager.clone(), all[0].key.clone());
+    let check = std::thread::spawn(move || manager.check(&key, |_, _| told.send(()).is_ok()));
+    hears.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(c.manager.set_write(&all[1].key, true, false, false), Reply::Done);
+    assert_eq!(check.join().unwrap(), CheckEnd::Closed);
+    assert_eq!(c.drives(2)[1].state, State::Ready(None));
+    // Both can go on together if the check begins later.
+    dev.fail_at(Vec::new(), 0);
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for n in 0u32.. {
+                fs::write(root(&all[1]).join("Lied.mp3"), vec![n as u8; 100_000]).unwrap();
+                if is_over.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        });
+        for _ in 0..10 {
+            let report = look_for_errors(&c, &all[0].key);
+            assert!(report.is_fine() && report.files > 1000, "{report:?}");
+        }
+        is_over.store(true, Ordering::Relaxed);
+    });
+}
+
+/// The whole way, as the programs of the user go it.
+#[test]
+fn a_check_through_the_pipe() {
+    let photos = Photos::on_hfs("plain");
+    let dev = Failing::new(photos.data.clone(), photos.leaves.clone(), 100);
+    let (c, all) = Computer::with_failing(&dev, 1, false);
+    let healthy = Fake::new(image("journaled"));
+    c.plug_in(&healthy);
+    let name = format!("\\\\.\\pipe\\HfsDriveCheckTest{}", std::process::id());
+    std::thread::spawn({
+        let (manager, name) = (c.manager.clone(), name.clone());
+        move || pipe::serve(manager, &name)
+    });
+    let start = Instant::now();
+    while let Err(e) = pipe::list(&name) {
+        assert!(start.elapsed() < Duration::from_secs(5), "{e}");
+    }
+    let other = c.drives(2).into_iter().find(|e| e.key != all[0].key).unwrap();
+    assert!(matches!(pipe::check(&name, &other.key, |_, _| true).unwrap(), CheckEnd::Done(r) if r.is_fine()));
+    assert_eq!(pipe::check(&name, "77.1", |_, _| true).unwrap(), CheckEnd::Unknown);
+
+    // Somebody stops it, and that also ends it over there.
+    let mut told = 0;
+    assert_eq!(pipe::check(&name, &all[0].key, |_, _| { told += 1; told < 3 }).unwrap(), CheckEnd::Stopped);
+    let failed = || { std::thread::sleep(Duration::from_millis(1500)); dev.failed_reads() };
+    assert_eq!(failed(), failed(), "somebody still reads");
+
+    // Everything arrives, also names with characters that are not in every alphabet.
+    dev.fail_at(photos.leaves.clone(), 0);
+    let here = look_for_errors(&c, &all[0].key);
+    let CheckEnd::Done(there) = pipe::check(&name, &all[0].key, |_, _| true).unwrap() else { panic!() };
+    assert!(there == here && here.has_damage(), "{here:?}");
+    assert!(here.problems.values().any(|f| f.names.iter().any(|n| n.starts_with("\\Fotos"))), "{here:?}");
 }

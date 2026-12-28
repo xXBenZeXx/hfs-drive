@@ -45,6 +45,8 @@ pub(super) struct State {
     broken: bool,
     /// So many searches for what is left of a damaged list of files are going on, see [`Shared::begin_search`].
     searches: usize,
+    /// Checks that still read an earlier state, see [`Shared::begin_check`]. They hear about it if that is not complete any more.
+    checks: Vec<Arc<AtomicBool>>,
     last_change: Instant,
     last_commit: Instant,
 }
@@ -125,6 +127,9 @@ impl State {
         let limit = (self.writer.space.count() / 32).clamp(32, MOST_WAITING);
         if self.writer.blocks().waiting() as u64 > limit || self.writer.space.is_crowded() {
             self.commit()?;
+            if self.writer.space.is_queue_half_full() {
+                self.end_checks();
+            }
             // On very large disks, not everything can become free in one step.
             while self.searches == 0 && self.writer.space.is_queue_half_full() && self.writer.space.has_waiting() {
                 self.recycle()?;
@@ -180,6 +185,19 @@ impl State {
         result
     }
 
+    /// As long as somebody still reads this state, nothing that belongs to it is overwritten.
+    fn update_hold(&mut self) {
+        let is_needed = self.searches > 0 || !self.checks.is_empty();
+        let hold = &mut self.writer.space.hold;
+        *hold = if is_needed { hold.or(Some(self.writer.xid)) } else { None };
+    }
+
+    /// Writing is more important than a check.
+    fn end_checks(&mut self) {
+        self.checks.drain(..).for_each(|c| c.store(true, Ordering::Relaxed));
+        self.update_hold();
+    }
+
     /// Makes freed blocks available that the state on the disk does not need any more.
     fn recycle(&mut self) -> Result<()> {
         let r = self.writer.recycle();
@@ -189,6 +207,7 @@ impl State {
 
     /// Tries to get more free space. Returns false if there is nothing to gain.
     fn make_space(&mut self) -> Result<bool> {
+        self.end_checks();
         let reserved = !self.ahead.is_empty();
         for (_, (start, end)) in std::mem::take(&mut self.ahead) {
             self.writer.space.give_back(start, end);
@@ -294,6 +313,7 @@ impl Shared {
             promised: HashMap::new(),
             broken: false,
             searches: 0,
+            checks: Vec::new(),
             last_change: Instant::now(),
             last_commit: Instant::now(),
         };
@@ -340,11 +360,21 @@ impl Shared {
     pub(super) fn begin_search(&self) -> Result<Held<'_>> {
         let mut s = self.lock();
         s.commit()?;
-        if s.searches == 0 {
-            s.writer.space.hold = Some(s.writer.xid);
-        }
         s.searches += 1;
+        s.update_hold();
         Ok(Held(self))
+    }
+
+    /// Prepares a check, which can take minutes. `open` gets to see the disk while nobody changes anything. As long as the second
+    /// part of the result exists, everything in this state stays where it is. If the space is needed, that ends earlier.
+    pub(super) fn begin_check<T>(self: &Arc<Self>, open: impl FnOnce() -> Result<T>) -> Result<(T, Kept)> {
+        let mut s = self.lock();
+        s.commit()?;
+        let opened = open()?;
+        let is_lost = Arc::new(AtomicBool::new(false));
+        s.checks.push(is_lost.clone());
+        s.update_hold();
+        Ok((opened, Kept { shared: self.clone(), is_lost }))
     }
 
     /// Something is damaged, so nothing new can be written from now on.
@@ -487,9 +517,28 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut s = self.0.lock_even_asleep();
         s.searches -= 1;
-        if s.searches == 0 {
-            s.writer.space.hold = None;
-        }
+        s.update_hold();
         self.0.awake.notify_all();
+    }
+}
+
+/// The same for a check, but only until somebody needs the space.
+pub(super) struct Kept {
+    shared: Arc<Shared>,
+    is_lost: Arc<AtomicBool>,
+}
+
+impl Kept {
+    /// From now on, something of the earlier state can be missing.
+    pub fn is_lost(&self) -> bool {
+        self.is_lost.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let mut s = self.shared.lock_even_asleep();
+        s.checks.retain(|c| !Arc::ptr_eq(c, &self.is_lost));
+        s.update_hold();
     }
 }

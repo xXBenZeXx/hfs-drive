@@ -249,7 +249,6 @@ pub(super) struct Space {
 impl Space {
     /// Checks everything that can be checked quickly. `objects` finds what belongs to the checkpoint.
     pub fn open(blocks: &Arc<Blocks>, raw: Vec<u8>, objects: &Arc<ObjectMap>) -> Result<Space> {
-        let size = blocks.size();
         let unsupported = |what: &str| Err(Error::Unsupported(format!("space manager: {what}")));
         if le64(&raw, SECOND_COUNT) != 0 {
             return unsupported("there is a second device");
@@ -257,9 +256,19 @@ impl Space {
         if le64(&raw, RESERVED_BY_VOLUMES) != 0 {
             return unsupported("some volumes have space of their own");
         }
+        if le64(&raw, COUNT) > blocks.count() {
+            return unsupported("not all of the last block exists");
+        }
+        Space::read(blocks, raw, objects)
+    }
+
+    /// The same for somebody who does not want to change anything. If a Mac has made the container from an HFS+ volume, only a
+    /// part of the last block can exist.
+    pub fn read(blocks: &Arc<Blocks>, raw: Vec<u8>, objects: &Arc<ObjectMap>) -> Result<Space> {
+        let size = blocks.size();
         let (count, chunk) = (le64(&raw, COUNT), u64::from(le32(&raw, CHUNK_BLOCKS)));
         let (per_list, per_group) = (u64::from(le32(&raw, LIST_CHUNKS)), u64::from(le32(&raw, GROUP_LISTS)));
-        let possible = le32(&raw, BLOCK_SIZE) == size && chunk == u64::from(size) * 8 && count <= blocks.count();
+        let possible = le32(&raw, BLOCK_SIZE) == size && chunk == u64::from(size) * 8 && count <= blocks.count() + 1;
         if !possible || per_list == 0 || per_group == 0 || (size as usize - ENTRIES) / ENTRY < per_list as usize {
             return Err(damaged("impossible sizes"));
         }
@@ -390,6 +399,22 @@ impl Space {
             0 => Ok(f(&vec![0; self.blocks.size() as usize])),
             place => Ok(f(&self.blocks.raw(place)?)),
         }
+    }
+
+    /// For somebody who wants to compare it with something else: the first block of every part, how many blocks it has, how many
+    /// of them are free as they are counted, and the bits. The parts come in the order in which their bits are on the disk.
+    pub fn chunks(&self) -> impl Iterator<Item = (u64, u64, u64, Result<Vec<u8>>)> + '_ {
+        let place = |c: u64| { let (list, at) = self.entry(c); le64(&self.lists[list].data, at + 24) };
+        let mut all: Vec<(u64, u64)> = (0..self.count.div_ceil(self.chunk)).map(|c| (place(c), c)).collect();
+        all.sort_unstable();
+        all.into_iter().map(|(_, c)| (c * self.chunk, self.chunk_len(c), self.chunk_free(c), self.with_bits(c, |b| b.to_vec())))
+    }
+
+    /// Blocks that count as used although no volume needs them: those that wait in the queue, the pool and the ring.
+    pub fn others(&self) -> Vec<(u64, u64)> {
+        let own = [(le64(&self.raw, RING), le32(&self.raw, RING_COUNT).into()), (le64(&self.raw, POOL), le64(&self.raw, POOL_COUNT))];
+        let waiting = self.queue.entries.iter().map(|(&(_, start), &count)| (start, count));
+        waiting.chain(own).map(|(start, count)| (start, start + count)).collect()
     }
 
     // ---- what is free ----

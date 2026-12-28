@@ -1,6 +1,6 @@
 //! An opened HFS+ volume: finding files and folders and reading their contents.
 
-use crate::btree::{AttrKey, BTree, CatalogKey, ExtentKey, ForkMap, expected_blocks};
+use crate::btree::{AttrKey, BTree, CatalogKey, ExtentKey, ForkMap, Node, expected_blocks};
 use crate::bytes::*;
 use crate::cache::{MetaCache, PAGE};
 use crate::decmpfs::Fork;
@@ -65,6 +65,8 @@ pub(crate) enum JournalState {
     Ready(Journal),
     /// It cannot be read, or contradicts itself.
     Unusable,
+    /// It is on another drive.
+    Elsewhere,
     /// Freshly formatted, or changed by a system that ignores journals: must be set up before use.
     Stale { info_at: u64, base: u64, size: u64, init: bool },
 }
@@ -86,6 +88,8 @@ pub struct Volume {
     /// The list of files turned out to be damaged. Files that were open before still get their contents, and nothing else
     /// is changed.
     pub(crate) damage: Option<ReadOnly>,
+    /// The next Mac will know about it.
+    pub(crate) is_announced: bool,
     pub(crate) private_files: Option<u32>,
     pub(crate) private_folders: Option<u32>,
     case_sensitive: bool,
@@ -144,7 +148,7 @@ fn is_damage(trouble: Trouble, is_complete: bool, has_bad_places: bool) -> bool 
     trouble == Trouble::Damage || !is_complete || has_bad_places
 }
 
-fn disk_answers(dev: &dyn BlockDevice, header_at: u64) -> bool {
+pub(crate) fn disk_answers(dev: &dyn BlockDevice, header_at: u64) -> bool {
     dev.read_at(header_at, &mut [0; VOLUME_HEADER_SIZE]).is_ok()
 }
 
@@ -241,7 +245,7 @@ fn unused_number(vh: &VolumeHeader, is_up_to_date: bool) -> u32 {
 
 /// Tries something twice, because some disks only have trouble for a moment. Nothing if it is on a bad place. It fails if the
 /// whole disk does not answer, or for any other reason.
-fn on_good_place<T>(answers: &dyn Fn() -> Result<()>, mut read: impl FnMut() -> Result<T>) -> Result<Option<T>> {
+pub(crate) fn on_good_place<T>(answers: &dyn Fn() -> Result<()>, mut read: impl FnMut() -> Result<T>) -> Result<Option<T>> {
     for _ in 0..2 {
         match read() {
             Err(Error::Io(_)) => answers()?,
@@ -322,7 +326,7 @@ impl Volume {
             match info {
                 Some(i) if i.flags & !JOURNAL_NEEDS_INIT == JOURNAL_ON_OTHER_DISK => {
                     read_only.get_or_insert(ReadOnly::ExternalJournal);
-                    journal = JournalState::Unusable;
+                    journal = JournalState::Elsewhere;
                 }
                 Some(i) if is_possible(&i) => {
                     let (at, init) = (base + i.offset, i.flags & JOURNAL_NEEDS_INIT != 0);
@@ -353,7 +357,7 @@ impl Volume {
                 }
                 _ => journal = JournalState::Unusable,
             }
-            if let JournalState::Unusable = journal {
+            if let JournalState::Unusable | JournalState::Elsewhere = journal {
                 if is_lost || !is_clean {
                     // Whatever else there is, this is what everybody has to know.
                     read_only = Some(ReadOnly::ChangesLost);
@@ -444,6 +448,7 @@ impl Volume {
             bitmap,
             read_only,
             damage: None,
+            is_announced: false,
             private_files: None,
             private_folders: None,
             case_sensitive,
@@ -646,6 +651,20 @@ impl Volume {
         (!all.is_empty()).then(|| all.join("; "))
     }
 
+    /// The leaves that are left of a damaged list of files, in the order in which they are on the disk, and all items without
+    /// a proper record in them. Files that have the number 0 there only have a name.
+    pub(crate) fn rest_of_files(&self) -> Option<(Vec<u32>, Vec<Item>)> {
+        self.rescue.as_ref().map(|r| r.rest(&self.catalog))
+    }
+
+    /// One of the leaves of the list of files.
+    pub(crate) fn leaf_of_files(&mut self, num: u32) -> Result<Node> {
+        match &self.rescue {
+            Some(r) => r.node(&self.catalog, &mut self.cache, num),
+            None => self.catalog.read_node(&mut self.cache, num),
+        }
+    }
+
     /// If something in the lists could not be read, this prepares the search for everything that is left. Nothing if somebody
     /// has done that already, or if it makes no sense.
     pub(crate) fn begin_search(&self, trouble: Troubles) -> Option<Search> {
@@ -686,13 +705,19 @@ impl Volume {
         let is_known = |r: ReadOnly| r != ReadOnly::Requested && (is_complete || r == ReadOnly::WriteFailed);
         match self.read_only {
             None => {
-                if self.damage.is_none() {
-                    self.announce_damage();
-                }
+                self.announce_damage();
                 self.damage = self.damage.filter(|_| is_complete).or(Some(reason));
             }
             Some(r) if is_known(r) => {}
             Some(_) => self.read_only = Some(reason),
+        }
+    }
+
+    /// The same after a check has found something. That must not change anything on the disk, so there is no mark for the next Mac
+    /// unless something else turns up as well.
+    pub(crate) fn stop_after_check(&mut self) {
+        if self.read_only.is_none() {
+            self.damage.get_or_insert(ReadOnly::MarkedDamaged);
         }
     }
 

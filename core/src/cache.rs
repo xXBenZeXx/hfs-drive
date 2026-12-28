@@ -150,6 +150,11 @@ impl MetaCache {
         }
     }
 
+    /// The next search does not have to find out again what the last one has found out about bad pages.
+    pub(crate) fn know_found_bad_pages(&mut self) {
+        self.known_bad = std::mem::take(&mut self.found_bad);
+    }
+
     /// The next search does not have to find out about these pages again.
     pub(crate) fn know_bad_pages_of(&mut self, other: &mut MetaCache) {
         self.known_bad = std::mem::take(&mut other.found_bad);

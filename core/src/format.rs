@@ -120,6 +120,8 @@ pub enum SpecialFile {
     Extents = 192,
     Catalog = 272,
     Attributes = 352,
+    /// Only for computers that cannot read the format when they start.
+    Startup = 432,
 }
 
 #[derive(Clone)]
@@ -251,6 +253,8 @@ pub const FILE_RECORD_SIZE: usize = 248;
 pub const FLAG_LOCKED: u16 = 0x0001;
 pub const FLAG_THREAD_EXISTS: u16 = 0x0002;
 pub const FLAG_HAS_ATTRIBUTES: u16 = 0x0004;
+/// One of the attributes has access rights in it.
+pub const FLAG_HAS_RIGHTS: u16 = 0x0008;
 pub const FLAG_HAS_FOLDER_COUNT: u16 = 0x0010;
 pub const FLAG_HAS_LINK_CHAIN: u16 = 0x0020;
 

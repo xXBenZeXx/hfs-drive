@@ -9,7 +9,7 @@ use crate::btree::ForkMap;
 use crate::bytes::{be16, be32, be64};
 use crate::cache::PAGE;
 use crate::decmpfs::{self, Compressed, Fork};
-use crate::device::{BlockDevice, SameDisk};
+use crate::device::{BlockDevice, SameDisk, Still};
 use crate::error::{Error, Result};
 use crate::format::*;
 use crate::names;
@@ -631,6 +631,20 @@ impl FileSystem {
         &self.searching
     }
 
+    /// Prepares a check of the whole volume: everything that was changed up to now gets to the disk, and the result shows the disk
+    /// as it is then.
+    pub fn begin_check(&self) -> Still {
+        let mut s = self.lock();
+        // If that is not possible, the disk is still in order as it is.
+        let _ = s.commit(true);
+        self.dev.still()
+    }
+
+    /// A check has found something, so nothing new is written from now on.
+    pub fn stop_because_of_damage(&self) {
+        self.lock().vol.stop_after_check();
+    }
+
     fn small_blocks(&self) -> bool {
         (self.bs as usize) < PAGE
     }
@@ -861,7 +875,7 @@ impl FileSystem {
         let mut vol = vol;
         for (pos, len) in map.locate(self.bs, off, data.len() as u64)? {
             let piece = &data[done..done + len as usize];
-            self.dev.write_at(self.base + pos, piece)?;
+            self.dev.write_contents(self.base + pos, piece)?;
             if let Some(v) = vol.as_deref_mut() {
                 v.cache.written_directly(self.base + pos, piece);
             }

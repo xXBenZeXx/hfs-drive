@@ -10,7 +10,7 @@ use crate::bytes::*;
 use crate::crypt::{Key, UNIT};
 use crate::decmpfs::{self, Compressed, Fork};
 use crate::error::{Error, Result};
-use crate::rescue::{Ask, LOST, Trouble};
+use crate::rescue::{Ask, LOST, Searching, Trouble};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ const KNOWN: u64 = 0x7F;
 pub(super) const PHYSICAL: u32 = 0x4000_0000;
 
 // Kinds of records.
-const SNAPSHOT: u8 = 1;
+pub(super) const SNAPSHOT: u8 = 1;
 pub(super) const INODE: u8 = 3;
 pub(super) const ATTRIBUTE: u8 = 4;
 pub(super) const EXTENT: u8 = 8;
@@ -44,6 +44,8 @@ pub(super) const NAME: u8 = 9;
 // Kinds of additional fields of an inode.
 pub(super) const FINDER_INFO: u8 = 7;
 pub(super) const CONTENTS: u8 = 8;
+/// How many bytes of the contents were never written.
+pub(super) const SPARSE_BYTES: u8 = 13;
 /// The size a file had before it became longer. A Mac removes this when the new contents are safely on
 /// the disk. If it is still there, somebody has pulled out the drive before.
 pub(super) const PREVIOUS_SIZE: u8 = 5;
@@ -134,6 +136,10 @@ pub struct Inode {
     /// A Mac was interrupted while the size changed. Contents behind the end have to go first.
     pub(super) is_unfinished: bool,
     unpacked: Option<u64>,
+    /// It has a size and a place for contents.
+    pub(super) has_contents: bool,
+    /// How many bytes of them were never written, as it is noted.
+    pub(super) holes: u64,
     /// How many names a file has, and how many entries a folder.
     names: u32,
 }
@@ -150,6 +156,10 @@ impl Inode {
     pub fn is_link(&self) -> bool {
         self.mode & 0o170000 == 0o120000
     }
+    /// What it is, with the same numbers as in the entries of folders.
+    pub(super) fn kind(&self) -> u16 {
+        self.mode >> 12
+    }
     pub fn is_hidden(&self) -> bool {
         self.marks & HIDDEN != 0 || be16(&self.finder, 8) & INVISIBLE != 0
     }
@@ -164,6 +174,10 @@ impl Inode {
     pub fn is_compressed(&self) -> bool {
         self.marks & COMPRESSED != 0 && !self.is_folder() && !self.is_dataless()
     }
+    /// How many names a file has, or how many entries a folder, as it is noted.
+    pub(super) fn count(&self) -> u32 {
+        self.names
+    }
     pub fn has_several_names(&self) -> bool {
         !self.is_folder() && self.names > 1
     }
@@ -174,6 +188,16 @@ impl Inode {
         put_le64(&mut v, 0, parent);
         put_le16(&mut v, 80, 0o040755);
         Inode::parse(id, &v).expect("a description without fields")
+    }
+
+    /// Whether the additional fields fill exactly the space that they say.
+    pub(super) fn has_usual_fields(v: &[u8]) -> bool {
+        if v.len() < 96 {
+            return v.len() == 92;
+        }
+        let list = v[96..].chunks_exact(4).take(le16(v, 92).into());
+        let used: usize = list.map(|e| usize::from(le16(e, 2)).next_multiple_of(8)).sum();
+        used == le16(v, 94).into() && v.len() == 96 + 4 * usize::from(le16(v, 92)) + used
     }
 
     pub(super) fn parse(id: u64, v: &[u8]) -> Result<Inode> {
@@ -197,6 +221,8 @@ impl Inode {
             allocated: 0,
             is_unfinished: flags & BEING_SHORTENED != 0,
             unpacked: (flags & UNCOMPRESSED_SIZE_KNOWN != 0).then(|| le64(v, 84)),
+            has_contents: false,
+            holes: 0,
             names: le32(v, 56),
         };
         if v.len() < 96 {
@@ -211,9 +237,12 @@ impl Inode {
             let len = usize::from(le16(e, 2));
             let Some(field) = v.get(at..at + len) else { return Err(damaged("impossible field")) };
             match e[0] {
-                CONTENTS if len >= 16 => (inode.size, inode.allocated) = (le64(field, 0), le64(field, 8)),
+                CONTENTS if len >= 16 => {
+                    (inode.size, inode.allocated, inode.has_contents) = (le64(field, 0), le64(field, 8), true);
+                }
                 FINDER_INFO => inode.finder.iter_mut().zip(field).for_each(|(to, from)| *to = *from),
                 PREVIOUS_SIZE if len >= 8 => previous = Some(le64(field, 0)),
+                SPARSE_BYTES if len >= 8 => inode.holes = le64(field, 0),
                 _ => {}
             }
             at += len.next_multiple_of(8);
@@ -479,6 +508,16 @@ impl Volume {
     /// order can be different by now, and that one always comes first.
     pub(super) fn with_rescue_of(&self, other: &Volume) -> Volume {
         Volume { root: other.root, rescue: other.rescue.clone(), ..self.clone() }
+    }
+
+    /// Where all contents are, if they have a tree of their own.
+    pub(super) fn extents(&self) -> Option<&Tree> {
+        self.extents.as_ref()
+    }
+
+    /// Goes through all records that are left of the tree, see [`Rescue::everything`].
+    pub(super) fn everything_left(&self, searching: &Searching, f: impl FnMut(&[u8], &[u8])) -> Vec<(u64, Child)> {
+        self.rescue.as_ref().map_or(Vec::new(), |r| r.everything(self, searching, f))
     }
 
     /// The volume as it is on the disk, for a search. Changes that happen meanwhile do not matter for it.
@@ -779,6 +818,20 @@ impl Volume {
         // Without encryption, this does not matter.
         let encrypted_at = if v.len() < 24 { block } else { le64(v, 16) };
         Ok(Part { at, len, block, encrypted_at, properties: v[7] })
+    }
+
+    /// Whether nothing is missing in some contents up to this size. Behind it, there can be gaps.
+    pub(super) fn has_all_parts(&self, id: u64, size: u64) -> bool {
+        self.stream(id, size).is_ok_and(|s| {
+            let mut end = 0;
+            for p in &s.parts {
+                if p.at != end {
+                    break;
+                }
+                end += p.len;
+            }
+            end >= size
+        })
     }
 
     /// Looks up where contents are.

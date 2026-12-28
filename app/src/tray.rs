@@ -7,7 +7,7 @@ use crate::manager::{Manager, number_of};
 use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
 use crate::update::{self, Memory, Version};
-use crate::{choose, password, pipe, report, save, t, text, toast};
+use crate::{check, choose, password, pipe, report, save, t, text, toast};
 use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
@@ -427,7 +427,8 @@ fn on_news(new: Option<Snapshot>) {
     damaged.iter().for_each(|e| save::on_damage(e));
     for e in &new.entries {
         let is_new = before(&e.key).is_none_or(|o| o.state == State::Opening);
-        if is_new || damaged.contains(&e) || has_failed(before(&e.key), e, &damaged) {
+        let has_failed = has_failed(before(&e.key), e, &damaged) && !check::is_about(&e.key);
+        if is_new || damaged.contains(&e) || has_failed {
             announce(e);
         }
     }
@@ -925,14 +926,15 @@ enum Action {
     OpenAgain,
     Explain,
     Unlock,
+    Check,
 }
 
 fn actions(e: &Entry) -> Vec<Action> {
     match e.state {
-        State::Ready(_) if e.image => vec![Action::Open, Action::Save, Action::Eject],
+        State::Ready(_) if e.image => vec![Action::Open, Action::Save, Action::Check, Action::Eject],
         State::Encrypted if e.image => vec![Action::Unlock, Action::Eject],
-        s if s.is_only_for_reading() && !e.write => vec![Action::Open, Action::Save, Action::Eject],
-        State::Ready(_) => vec![Action::Open, Action::Save, Action::Write, Action::Eject],
+        s if s.is_only_for_reading() && !e.write => vec![Action::Open, Action::Save, Action::Check, Action::Eject],
+        State::Ready(_) => vec![Action::Open, Action::Save, Action::Check, Action::Write, Action::Eject],
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
         State::Encrypted => vec![Action::Unlock],
@@ -949,6 +951,7 @@ fn run_action(action: Action, e: &Entry) {
             }
         }
         Action::Save => save::start(e),
+        Action::Check => check::start(e, app(|a| a.images.clone())),
         Action::Write if e.write => perform(Request::Write { key, on: false, force: false }, e.clone()),
         Action::Write => {
             let name = text::name(e);
@@ -1034,6 +1037,7 @@ fn show_menu(x: i32, y: i32) {
                 match a {
                     Action::Open => add(0, id, &t!("    Open", "    Öffnen")),
                     Action::Save => add(0, id, &t!("    Copy everything …", "    Alles sichern …")),
+                    Action::Check => add(0, id, &t!("    Check drive", "    Laufwerk prüfen")),
                     Action::Write => {
                         let name = if e.apfs { t!("    Allow writing (experimental)", "    Schreiben erlauben (experimentell)") } else { t!("    Allow writing", "    Schreiben erlauben") };
                         add(if e.write { MF_CHECKED } else { 0 }, id, &name)
@@ -1163,6 +1167,10 @@ fn show_entry(e: &Entry) {
             Action::Save => (
                 t!("Copy everything", "Alles sichern"),
                 t!("Copies all files to the PC and compares every copy.", "Kopiert alle Dateien auf den PC und vergleicht jede Kopie."),
+            ),
+            Action::Check => (
+                t!("Check drive", "Laufwerk prüfen"),
+                t!("Looks for errors in the list of files. Nothing is changed.", "Sucht Fehler in der Liste der Dateien. Geändert wird nichts."),
             ),
             Action::Write if e.write => {
                 (t!("Stop writing", "Schreiben ausschalten"), t!("Protects the drive against changes.", "Schützt das Laufwerk vor Änderungen."))
@@ -1488,6 +1496,19 @@ mod tests {
     const STOPPED: State = State::Ready(Some(ReadOnly::MarkedDamaged));
     const OLDER: State = State::Ready(Some(ReadOnly::ChangesLost));
     const READ: State = State::Ready(Some(ReadOnly::Requested));
+
+    /// The menu has room for eight commands per volume, because their numbers are made of both.
+    #[test]
+    fn every_open_volume_can_be_checked() {
+        let old = State::Ready(Some(ReadOnly::OldFormat));
+        for state in [READ, State::Ready(None), old, LIST, FAILED, STOPPED, OLDER] {
+            for image in [false, true] {
+                let all = actions(&Entry { image, ..e("1.1", state) });
+                assert!(all.contains(&Action::Check) && all.iter().all(|a| (*a as usize) < 8), "{state:?}");
+            }
+        }
+        assert!([State::Opening, State::Encrypted, State::Ejected].into_iter().all(|s| !actions(&e("1.1", s)).contains(&Action::Check)));
+    }
 
     #[test]
     fn windows_of_a_damaged_drive_stay_open() {

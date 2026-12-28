@@ -43,8 +43,9 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 
 1. **Open:** Plug in the drive. It gets a drive letter after a few seconds. For an encrypted drive, choose "Enter password" first.
 2. **Copy everything:** Choose "Copy everything" to save all files of a drive in a folder on the PC. HFS Drive checks every copy and lists what it could not read.
-3. **Change files:** Choose "Allow writing". Until then, nothing on the drive can be changed. Have a backup of important files first.
-4. **Unplug:** Always choose "Eject" first.
+3. **Check drive:** Choose "Check drive" to find out whether the list of files is damaged. This changes nothing on the drive.
+4. **Change files:** Choose "Allow writing". Until then, nothing on the drive can be changed. Have a backup of important files first.
+5. **Unplug:** Always choose "Eject" first.
 
 **Disk images:** Double-click a `.dmg` file. If Windows asks which program to use, choose HFS Drive.
 

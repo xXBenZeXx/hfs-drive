@@ -12,6 +12,7 @@
 //! * [`volume`]: folders, files and their contents
 //! * [`rescue`]: takes over if the list of files on a volume is damaged
 //! * [`files`]: paths, open files and Windows names
+//! * [`check`]: looks for errors on a whole volume
 //!
 //! And for writing, which is only possible if there is nothing unknown on the drive:
 //! * [`characters`]: which characters new names may have
@@ -24,6 +25,7 @@
 
 pub mod blocks;
 mod characters;
+pub(crate) mod check;
 pub mod container;
 mod edit;
 pub mod files;

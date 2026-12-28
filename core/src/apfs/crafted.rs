@@ -245,6 +245,9 @@ fn a_file_with_several_names() {
     c.fs.mkdir("\\Ordner");
     c.fs.mv("\\zwei", "\\Ordner\\zwei");
     c.check();
+    // Somebody who looks for errors sees as many files as in the Explorer.
+    let r = c.fs.begin_check(&[]).unwrap().run(&crate::check::Progress::default()).unwrap();
+    assert!(r.is_fine() && (r.files, r.folders) == (3, 1), "{}", r.describe());
     // The name that counts is gone, so another one takes its place.
     c.fs.rm("\\eins");
     c.check();
@@ -469,6 +472,75 @@ fn the_resource_fork_of_a_deleted_file() {
     c.fs.put("\\neu", &[9; 200_000]);
     assert!(matches!(fork.read(0, &mut part), Err(Error::NotFound)));
     c.fs.close(h).unwrap();
+}
+
+/// macOS notes files that it may delete if it needs space. The notes look like entries in a folder that does not exist.
+#[test]
+fn files_that_macos_may_delete() {
+    const PURGEABLE: u64 = 7;
+    let c = Crafted::new();
+    ["\\a", "\\b"].iter().for_each(|name| c.fs.put(name, &[7; 9000]));
+    c.change(|v, w| {
+        let (entry, key) = (v.entry(ROOT, "a")?, v.name_key(PURGEABLE, "a"));
+        v.put(w, &key, &entry.value)
+    });
+    c.fs.flush(None).unwrap();
+    let r = c.fs.begin_check(&[]).unwrap().run(&crate::check::Progress::default()).unwrap();
+    assert!(r.is_fine() && r.files == 2, "{}", r.describe());
+}
+
+/// Somebody has deleted a file while a program had it open, and then the drive was pulled out. For a Mac, such a file has an entry
+/// in a hidden folder, but that does not count as a name, and the file does not count either. The next time that a Mac uses the
+/// drive, it is gone. Until then, nothing is wrong with the volume.
+#[test]
+fn a_deleted_file_that_was_still_open() {
+    let volumes = [false, true].map(|has_new_name| {
+        let c = Crafted::new();
+        for name in ["bleibt", "weg"] {
+            c.fs.put(&format!("\\{name}"), &[7; 9000]);
+        }
+        let id = c.id("\\weg");
+        c.change(|v, w| {
+            let (e, hidden) = (v.entry(ROOT, "weg")?, format!("{id:#x}-dead"));
+            v.remove_record(w, &e.key)?;
+            let key = v.name_key(PRIVATE, &hidden);
+            v.put(w, &key, &e.value)?;
+            v.touch_folder(w, ROOT, -1, now())?;
+            v.touch_folder(w, PRIVATE, 1, now())?;
+            v.count(0o100644, -1);
+            let mut d = v.describe(id)?;
+            if has_new_name {
+                d.set_name(ROOT, &hidden);
+            }
+            put_le32(&mut d.raw, 56, 0);
+            v.save_description(w, &d)
+        });
+        c.fs.flush(None).unwrap();
+        let r = c.fs.begin_check(&[]).unwrap().run(&crate::check::Progress::default()).unwrap();
+        assert!(r.is_fine() && r.files == 1, "{}", r.describe());
+        (format!("new-name-{has_new_name}"), c.disk.count(), c.disk.contents())
+    });
+    apfsck_all(&volumes, false).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// During a check, nothing that belongs to its state is used again. After it, everything that was freed meanwhile is free.
+#[test]
+fn nothing_waits_for_a_check_that_is_over() {
+    let c = Crafted::new();
+    c.fs.put("\\groß", &[1; 400_000]);
+    let waiting = || {
+        for n in 0..3 {
+            c.fs.put("\\klein", &[n; 5000]);
+            c.fs.flush(None).unwrap();
+        }
+        c.check().waiting
+    };
+    let check = c.fs.begin_check(&[]).unwrap();
+    c.fs.rm("\\groß");
+    let during = waiting();
+    drop(check);
+    let after = waiting();
+    assert!(during > 97 && after < 97, "{during} {after}");
 }
 
 #[test]

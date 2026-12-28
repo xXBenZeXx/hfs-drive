@@ -315,7 +315,7 @@ impl Container {
         Header::new(self.map.load(self.volume_oid(index)?)?)
     }
 
-    fn keybag(&self) -> Result<Keybag> {
+    pub(super) fn keybag(&self) -> Result<Keybag> {
         let id = self.head[72..88].try_into().unwrap();
         Keybag::open(&self.blocks, (le64(&self.head, 1296), le64(&self.head, 1304)), &id)
     }

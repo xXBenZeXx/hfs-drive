@@ -8,6 +8,7 @@
 //! snapshots, and each of them appears here as a folder with its date, like in the Finder.
 
 use super::blocks::{Vault, lock};
+use super::check::View;
 use super::container::Container;
 use super::names::{folded, shown};
 use super::shared::{Shared, State};
@@ -164,6 +165,8 @@ pub struct FileSystem {
     first: Arc<Moment>,
     pub(super) shared: Option<Arc<Shared>>,
     pub(super) number: usize,
+    /// Only if the volume is encrypted.
+    key: Option<Key>,
     /// Why nothing can be written.
     refused: Option<String>,
     /// Open files by number, with the number of handles. Only needed if they can change.
@@ -242,7 +245,7 @@ impl FileSystem {
         let older = container.is_behind.then(|| dev.claim(false).ok_or_else(|| Error::corrupt("the latest state is not complete")));
         let older = older.transpose()?;
         let mut fs = FileSystem::new(dev, container, vol, index, None, None)?;
-        fs._older = older;
+        (fs._older, fs.key) = (older, key.cloned());
         Ok(fs)
     }
 
@@ -252,7 +255,9 @@ impl FileSystem {
         let (vol, refused) = shared.open_volume(index, key)?;
         // There is something left to read, and meanwhile nobody may write to the same places.
         let _nobody = shared.lock_even_asleep();
-        FileSystem::new(shared.dev.clone(), shared.container.clone(), vol, index, Some(shared.clone()), refused)
+        let mut fs = FileSystem::new(shared.dev.clone(), shared.container.clone(), vol, index, Some(shared.clone()), refused)?;
+        fs.key = key.cloned();
+        Ok(fs)
     }
 
     fn new(
@@ -277,6 +282,7 @@ impl FileSystem {
             first,
             shared,
             number,
+            key: None,
             refused,
             open: Mutex::default(),
             backups,
@@ -399,6 +405,23 @@ impl FileSystem {
             return Some(ReadOnly::ListDamaged);
         }
         (!rescued.is_empty()).then_some(ReadOnly::MarkedDamaged)
+    }
+
+    // ---- looking for errors ----
+
+    /// Prepares a check of the whole volume. `writing` is what all volumes share that are open for writing, if this is not
+    /// one of them.
+    pub(crate) fn begin_check(&self, writing: Option<Arc<Shared>>) -> Result<View> {
+        let open = || View::open(self.dev.clone(), self.number, self.key.as_ref());
+        match self.shared.as_ref().filter(|s| !s.has_failed()).or(writing.as_ref()) {
+            Some(shared) => shared.begin_check(open).map(|(view, kept)| view.with(kept)),
+            None => open(),
+        }
+    }
+
+    /// A check has found something, so nothing new is written from now on.
+    pub fn stop_because_of_damage(&self) {
+        self.shared.iter().for_each(|s| s.stop());
     }
 
     // ---- about the volume ----

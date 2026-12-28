@@ -109,10 +109,10 @@ impl Volume {
         if let Err(Error::Corrupt(_)) = result {
             if self.is_space_wrong {
                 self.mark_damaged();
-            } else if self.damage.is_none() {
+            } else {
                 // Other files that are open can still be finished.
                 self.announce_damage();
-                self.damage = Some(ReadOnly::MarkedDamaged);
+                self.damage.get_or_insert(ReadOnly::MarkedDamaged);
             }
         }
         result
@@ -265,6 +265,9 @@ impl Volume {
 
     /// The next Mac has to check the volume. If nothing was written up to now, that is no reason to begin with it.
     pub(crate) fn announce_damage(&mut self) {
+        if std::mem::replace(&mut self.is_announced, true) {
+            return;
+        }
         self.vh.set_attributes(self.vh.attributes() | ATTR_INCONSISTENT);
         if self.in_use && self.commit().and_then(|()| self.write_header(false)).is_err() {
             self.read_only = Some(ReadOnly::WriteFailed);

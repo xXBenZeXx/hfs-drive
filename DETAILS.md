@@ -68,14 +68,29 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - Mac drives can have two names in a folder that only differ in upper and lower case, such as "a.txt" and "A.txt". On the PC, one of them gets a number.
 - The copy is not encrypted, even if the Mac drive is.
 - The second part that some old Mac files have, the resource fork, becomes a hidden file next to the copy. These parts come after all the files, so nothing about them can harm the files if a drive is failing. See [Files](#files).
-- The index that macOS makes for its search is left out. What the section about files says applies to the copies as well.
+- The index that macOS makes for its search is left out. What the section "Files" says applies to the copies as well.
 - If the list of files on the drive itself is damaged, everything that is left of it is copied. The report names the folders in which something may be missing.
+
+## Checking a drive
+
+"Check drive" is in the menu of every open drive, also for images and backups on a NAS. It reads the whole list of files, compares its parts with each other and with the space that counts as used, and tells you whether something is wrong. It only reads, and it cannot repair anything.
+
+- The more files a drive has, the longer it takes. You can stop it at any time and use the drive meanwhile. If something is written to it, the result is about the moment when the check began.
+- If no errors were found, the list of files is in order, every file has all of its parts, and no two files are in the same place by mistake.
+- What is inside of the files is not checked. Mac drives do not keep anything that would show whether it is still right.
+- "Only small errors" means that all files are there, but some numbers are wrong, or space counts as used although nothing is there. First Aid in Disk Utility on a Mac can correct this.
+- In rare cases, HFS Drive then also names files that are empty and may have lost their contents. Look at them before you repair the drive.
+- If the drive is damaged, you can see the names of the files that are affected. Choose "Copy everything" first. HFS Drive writes nothing new to the drive until it was repaired.
+- If a place cannot be read, the drive may be failing. If the next check finds nothing any more, HFS Drive can write to the drive again.
+- If an APFS drive has several volumes, you check one of them at a time. Of the others, HFS Drive only looks at which space they need. If one of them is damaged, nothing new is written to the others either, because they share their space.
+- Of older Time Machine backups on APFS, HFS Drive only checks whether their lists can still be read, and it does not count their files. On drives with old HFS, it does not look at the used space.
+- If a Mac writes to a backup on a NAS during the check, there is no result. Wait until it is done.
 
 ## Damaged drives
 
 Every drive has a list of all its files. If a part of it is damaged or cannot be read, HFS Drive goes through all the other parts and shows everything that is still in them.
 
-- HFS Drive notices the damage when somebody opens a folder or file that it concerns. A message tells you about it. From then on, the drive can only be read. Files that programs are just writing to can still be finished.
+- HFS Drive notices the damage when somebody opens a folder or file that it concerns, or when you choose "Check drive". A message tells you about it. From then on, the drive can only be read. Files that programs are just writing to can still be finished.
 - Choose "Copy everything" first. The report lists what is missing. After that, First Aid in Disk Utility on a Mac can try to repair the drive. As soon as it has changed the drive, HFS Drive can write to it again.
 - A folder that has lost its entry in the list still has its contents. Mostly it gets its name and its place back. If nobody knows them any more, it is in the folder "lost+found" on the top level, with a number instead of its name.
 - Of some files, only the name is left. They appear in their folder, but they cannot be opened. In rare cases, a damaged file looks like an empty one, or like one without a resource fork, and nothing on the drive tells the difference.
@@ -103,6 +118,7 @@ Every drive has a list of all its files. If a part of it is damaged or cannot be
 hfsdrive list                shows all Mac drives
 hfsdrive eject E:            ejects a drive
 hfsdrive write E: on         allows writing (or: off)
+hfsdrive check E:            looks for errors on a drive
 hfsdrive unlock NAME         asks for the password of an encrypted drive
 hfsdrive mount IMAGE E:      opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report              shows the report about an error
@@ -132,6 +148,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - **Old HFS, with 0.10.0:** Only with disk images. 765 files on disks from a Mac, an Apple IIGS and Linux were the same as what another program reads from them.
 - **Resource forks, with the version after 0.11.0:** Only with disk images, and not yet with a Mac. On 17 images, most of them made by Macs, 7-Zip and hfsutils found the same resource forks. In thousands of images that were broken on purpose, missing ones were noted, except in the rare case described in [Damaged drives](#damaged-drives). Copying to a Samba server worked, also if it does not accept names that begin with "._".
 - **Damaged drives, with 0.11.0:** Only with thousands of disk images that were broken on purpose. Files either had the right contents or led to an error. On a badly damaged HFS+ drive, files that were deleted earlier can appear again. 21 intact volumes, most of them made by Macs, were never called damaged.
+- **Check drive:** Only with disk images. About 250 volumes, nearly all of them made or changed by Macs, were never called damaged by mistake. More than 40,000 volumes were changed at random, and whenever files were missing or different after that, HFS Drive noticed it. There is one exception: if only the size of a file is lost, it looks like an empty file. Of 1,800 broken HFS+ volumes, HFS Drive called 232 healthy, and Apple's own checker agreed. For APFS, the checker `apfsck` was used. It also notices wrong values in some internal fields that do not change any file.
 
 **Not tested yet**
 
@@ -143,6 +160,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - a real disk from before 1998
 - a drive that is really damaged or failing
 - whether macOS puts the resource forks from a copy together with their files again
+- "Check drive" with a real drive
 - "Copy everything" to a drive with FAT32 or exFAT, or to a real NAS
 
 ## Building

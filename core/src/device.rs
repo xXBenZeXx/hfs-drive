@@ -1,10 +1,11 @@
 //! Raw access to a disk, a partition or an image file.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 /// Something that can be read and written in place, like a disk.
@@ -192,6 +193,9 @@ pub struct SameDisk {
     known: Arc<Known>,
     /// Nothing may be written any more.
     closed: AtomicBool,
+    /// Everybody who wants to know how the disk was before something is written, see [`Still`].
+    stills: Mutex<Vec<Weak<Kept>>>,
+    has_stills: AtomicBool,
 }
 
 fn nanoseconds(d: Duration) -> u64 {
@@ -210,12 +214,16 @@ impl SameDisk {
         let all = places.iter().flat_map(|&(at, len)| (at..at + len).step_by(PIECE as usize).map(move |i| (i, at + len)));
         let marks = all.map(|(at, end)| read(at, end)).collect::<io::Result<Vec<Mark>>>().unwrap_or_default();
         let known = Known { marks: Mutex::new(marks), compared, changed: AtomicBool::new(false), claims: Mutex::default() };
-        SameDisk { inner, known: Arc::new(known), closed: AtomicBool::new(false) }
+        SameDisk::with(inner, Arc::new(known))
     }
 
     /// The same disk, opened once more. Each of them knows what the other one has written.
     pub fn again(&self, inner: Arc<dyn BlockDevice>) -> SameDisk {
-        SameDisk { inner, known: self.known.clone(), closed: AtomicBool::new(false) }
+        SameDisk::with(inner, self.known.clone())
+    }
+
+    fn with(inner: Arc<dyn BlockDevice>, known: Arc<Known>) -> SameDisk {
+        SameDisk { inner, known, closed: AtomicBool::new(false), stills: Mutex::default(), has_stills: AtomicBool::new(false) }
     }
 
     /// As soon as somebody writes, the space of older states is used again. So nobody can write while somebody
@@ -295,6 +303,38 @@ impl SameDisk {
         Ok(())
     }
 
+    /// The disk as it is now, whatever is written to it later.
+    pub fn still(self: &Arc<Self>) -> Still {
+        let kept = Arc::new(Kept::default());
+        self.stills.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&kept));
+        self.has_stills.store(true, Ordering::SeqCst);
+        Still { disk: self.clone(), kept }
+    }
+
+    /// Everybody who has a [`Still`] gets to keep what is about to be overwritten.
+    fn keep(&self, offset: u64, len: usize) {
+        if !self.has_stills.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut stills = self.stills.lock().unwrap_or_else(PoisonError::into_inner);
+        stills.retain(|s| s.upgrade().is_some_and(|kept| { kept.keep(&*self.inner, offset, len); true }));
+        self.has_stills.store(!stills.is_empty(), Ordering::SeqCst);
+    }
+
+    /// Writes contents of files. They only ever go to places that are free or already belong to the file, so nobody
+    /// who looks at the lists of a [`Still`] needs what was there before.
+    pub fn write_contents(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(io::Error::other("nothing is written to this drive any more"));
+        }
+        self.check()?;
+        self.note(offset, buf, false);
+        self.inner.write_at(offset, buf)?;
+        self.note(offset, buf, true);
+        // The computer may have slept in the middle of it.
+        self.check()
+    }
+
     /// Takes over what is written to one of the places.
     fn note(&self, offset: u64, data: &[u8], is_done: bool) {
         let end = offset + data.len() as u64;
@@ -322,15 +362,8 @@ impl BlockDevice for SameDisk {
         self.check()
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(io::Error::other("nothing is written to this drive any more"));
-        }
-        self.check()?;
-        self.note(offset, buf, false);
-        self.inner.write_at(offset, buf)?;
-        self.note(offset, buf, true);
-        // The computer may have slept in the middle of it.
-        self.check()
+        self.keep(offset, buf.len());
+        self.write_contents(offset, buf)
     }
     fn flush(&self) -> io::Result<()> {
         self.check()?;
@@ -339,6 +372,83 @@ impl BlockDevice for SameDisk {
     }
     fn time_asleep(&self) -> (Duration, Duration) {
         self.inner.time_asleep()
+    }
+}
+
+/// Parts of a disk are kept in this size, and so many of them at most.
+const KEPT: u64 = 4096;
+const MOST_KEPT: usize = if cfg!(test) { 40 } else { 65_536 };
+
+/// What was on a disk before somebody has written something else to these places.
+#[derive(Default)]
+struct Kept {
+    parts: RwLock<HashMap<u64, Box<[u8]>>>,
+    /// Something could not be kept, or it was too much.
+    is_lost: AtomicBool,
+}
+
+impl Kept {
+    fn keep(&self, disk: &dyn BlockDevice, offset: u64, len: usize) {
+        let mut parts = self.parts.write().unwrap_or_else(PoisonError::into_inner);
+        for no in offset / KEPT..(offset + len as u64).div_ceil(KEPT) {
+            if self.is_lost.load(Ordering::Relaxed) {
+                return;
+            }
+            if parts.contains_key(&no) {
+                continue;
+            }
+            let mut old = vec![0; KEPT.min(disk.size().saturating_sub(no * KEPT)) as usize];
+            if parts.len() < MOST_KEPT && disk.read_at(no * KEPT, &mut old).is_ok() {
+                parts.insert(no, old.into());
+            } else {
+                // Writing is more important than whoever is reading here.
+                self.is_lost.store(true, Ordering::Relaxed);
+                parts.clear();
+            }
+        }
+    }
+}
+
+/// How a disk was at one moment, for somebody who reads for minutes while others go on writing. Everything that is not
+/// the contents of a file is kept before it is overwritten.
+pub struct Still {
+    disk: Arc<SameDisk>,
+    kept: Arc<Kept>,
+}
+
+impl Still {
+    /// So much was written that nobody knows any more how the disk was.
+    pub fn is_lost(&self) -> bool {
+        self.kept.is_lost.load(Ordering::Relaxed)
+    }
+}
+
+impl BlockDevice for Still {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+    fn sector_size(&self) -> u32 {
+        self.disk.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        // Whoever wants to write something waits until this is done. After that, the old contents are in here.
+        let parts = self.kept.parts.read().unwrap_or_else(PoisonError::into_inner);
+        self.disk.read_at(offset, buf)?;
+        if self.is_lost() {
+            return Err(io::Error::other("too much was written to the drive meanwhile"));
+        }
+        let end = offset + buf.len() as u64;
+        for no in offset / KEPT..end.div_ceil(KEPT) {
+            if let Some(old) = parts.get(&no) {
+                let (from, to) = (offset.max(no * KEPT), end.min(no * KEPT + old.len() as u64));
+                buf[(from - offset) as usize..(to - offset) as usize]
+                    .copy_from_slice(&old[(from - no * KEPT) as usize..(to - no * KEPT) as usize]);
+            }
+        }
+        Ok(())
+    }
+    fn time_asleep(&self) -> (Duration, Duration) {
+        self.disk.time_asleep()
     }
 }
 
@@ -604,6 +714,64 @@ mod tests {
         stick.change(6000);
         stick.sleep();
         assert!(two.read_at(0, &mut [0; 10]).is_err() && one.is_outdated() && !one.is_same().unwrap());
+    }
+
+    #[test]
+    fn a_disk_as_it_was() {
+        let stick = Stick::new();
+        let disk = Arc::new(SameDisk::new(stick.clone(), &PLACES));
+        let old = stick.data.lock().unwrap().clone();
+        disk.write_at(100, &[1; 10]).unwrap();
+        let still = disk.still();
+        let before = stick.data.lock().unwrap().clone();
+        assert_ne!(old, before);
+        // In the middle of parts, over several of them, twice at the same place, and at the end of the disk.
+        for (at, len) in [(100, 10), (4090, 10_000), (5000, 20), (199_990, 10), (150_000, 1)] {
+            disk.write_at(at, &vec![7; len]).unwrap();
+        }
+        let read = |d: &dyn BlockDevice, at: usize, len: usize| {
+            let mut b = vec![0; len];
+            d.read_at(at as u64, &mut b).unwrap();
+            b
+        };
+        for (at, len) in [(0, 200_000), (101, 3), (4080, 30), (14_000, 200), (199_985, 15), (60_000, 5000)] {
+            assert!(read(&still, at, len) == before[at..at + len], "{at} {len}");
+        }
+        assert!(read(&*disk, 0, 200_000) == *stick.data.lock().unwrap() && read(&*disk, 5000, 20) == [7; 20]);
+        // Contents of files do not matter to it.
+        disk.write_contents(80_000, &[8; 100]).unwrap();
+        assert_eq!(read(&still, 80_000, 100), [8; 100]);
+        // A second one begins later.
+        let second = disk.still();
+        disk.write_at(5000, &[9; 20]).unwrap();
+        assert!(read(&still, 5000, 20) == before[5000..5020] && read(&second, 5000, 20) == [7; 20]);
+        // It can only be read, and it goes on without it.
+        assert!(still.write_at(0, &[1]).is_err() && !still.is_lost());
+        drop((still, second));
+        disk.write_at(5000, &[1; 20]).unwrap();
+        assert!(!disk.has_stills.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn writing_is_more_important() {
+        let stick = Stick::new();
+        let disk = Arc::new(SameDisk::new(stick.clone(), &[(1024, 512)]));
+        let still = disk.still();
+        stick.is_gone.store(true, Ordering::Relaxed);
+        // The old contents cannot be read any more, but that is no reason not to write the new ones.
+        disk.write_at(8192, &[5; 4096]).unwrap();
+        stick.is_gone.store(false, Ordering::Relaxed);
+        assert!(stick.data.lock().unwrap()[8192..12_288] == [5; 4096]);
+        assert!(still.is_lost() && still.read_at(0, &mut [0; 10]).is_err());
+        disk.write_at(8192, &[6; 4096]).unwrap();
+        // It must not need more and more memory either.
+        let still = disk.still();
+        for no in 0..MOST_KEPT as u64 {
+            disk.write_at(no * KEPT, &[7; 10]).unwrap();
+        }
+        assert!(!still.is_lost());
+        disk.write_at(MOST_KEPT as u64 * KEPT, &[7; 10]).unwrap();
+        assert!(still.is_lost() && still.kept.parts.read().unwrap().is_empty());
     }
 
     #[test]

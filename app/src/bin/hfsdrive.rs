@@ -2,10 +2,10 @@
 
 use hfsdrive::drive::Drive;
 use hfsdrive::manager::{FakeDisk, Manager};
-use hfsdrive::protocol::{Entry, PIPE, Password, Reply, Request};
+use hfsdrive::protocol::{CheckEnd, Entry, PIPE, Password, Reply, Request};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
-use hfsdrive::{log, pipe, report, service, t, text};
+use hfsdrive::{check, log, pipe, report, service, t, text};
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::image::Image;
@@ -24,6 +24,7 @@ fn usage() -> String {
         "hfsdrive list                    shows all Mac drives
 hfsdrive eject E:                ejects a drive
 hfsdrive write E: on             allows writing to a drive (or: off)
+hfsdrive check E:                looks for errors on a drive, without changing anything
 hfsdrive unlock NAME             asks for the password of an encrypted drive
 hfsdrive mount IMAGE E: [--write]
                                  opens a disk image or a backup on a NAS until it is ejected
@@ -32,6 +33,7 @@ Add --force to go on although files are open.",
         "hfsdrive list                    zeigt alle Mac-Laufwerke
 hfsdrive eject E:                wirft ein Laufwerk aus
 hfsdrive write E: on             erlaubt Schreiben auf ein Laufwerk (oder: off)
+hfsdrive check E:                sucht Fehler auf einem Laufwerk, ohne etwas zu ändern
 hfsdrive unlock NAME             fragt nach dem Passwort eines verschlüsselten Laufwerks
 hfsdrive mount ABBILD E: [--write]
                                  öffnet ein Abbild oder ein Backup auf einem NAS, bis es ausgeworfen wird
@@ -194,6 +196,27 @@ fn ask(request: Request) -> Result<(), Failure> {
     }
 }
 
+/// Shows what a check has found.
+fn look_for_errors(key: &str) -> Result<(), Failure> {
+    let report = match pipe::check(PIPE, key, |_, _| true).map_err(|_| text::no_service())? {
+        CheckEnd::Done(report) => report,
+        CheckEnd::Disturbed => return Err(t!("Too much on the drive has changed meanwhile. Try again when nothing is being copied to it.", "Auf dem Laufwerk hat sich inzwischen zu viel geändert. Bitte noch einmal versuchen, wenn nichts mehr darauf kopiert wird.").into()),
+        CheckEnd::Failed(m) => return Err(t!("The drive could not be checked: {m}", "Das Laufwerk ließ sich nicht prüfen: {m}").into()),
+        CheckEnd::Stopped | CheckEnd::Closed | CheckEnd::Unknown => {
+            return Err(t!("The drive is not open any more.", "Das Laufwerk ist nicht mehr geöffnet.").into());
+        }
+    };
+    println!("{}", check::amount(&report));
+    if report.is_fine() {
+        println!("{}", t!("No errors were found.", "Keine Fehler gefunden."));
+    }
+    for (problem, found) in &report.problems {
+        println!("{}", check::describe(*problem, found.count));
+        found.names.iter().for_each(|n| println!("    {n}"));
+    }
+    if report.has_damage() { Err(t!("The drive is damaged.", "Das Laufwerk ist beschädigt.").into()) } else { Ok(()) }
+}
+
 fn run(args: &[&str]) -> Result<(), Failure> {
     let force = args.contains(&"--force");
     let args: Vec<&str> = args.iter().copied().filter(|a| *a != "--force").collect();
@@ -227,6 +250,7 @@ fn run(args: &[&str]) -> Result<(), Failure> {
             println!("{}", text::explanation(&find(&key)?));
             Ok(())
         }
+        ["check", name] => look_for_errors(&find(name)?.key),
         ["unlock", name] => {
             let key = find(name)?.key;
             ask(Request::Unlock { key: key.clone(), password: read_password()? })?;

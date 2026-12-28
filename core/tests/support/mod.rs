@@ -409,9 +409,18 @@ impl Rng {
     }
 }
 
-/// Lets Apple's checker look at images. `Err` holds its complaints. Without the checker, the
+/// Looks for errors on a volume the way a user can do it. Whatever another checker accepts has to be fine here as well.
+fn check_as_well(name: &str, fs: &any::FileSystem) -> Result<(), String> {
+    let r = fs.begin_check(&[]).unwrap().run(&hfsplus::check::Progress::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    if r.is_fine() { Ok(()) } else { Err(format!("{name}: the own check says: {}", r.describe())) }
+}
+
+/// Lets Apple's checker look at images, and the own one. `Err` holds its complaints. Without the checker, the
 /// images pass, unless HFS_REQUIRE_FSCK is set.
 pub fn fsck_all(images: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (name, data) in images {
+        any::FileSystem::open_volume(MemDevice::new(data.clone()), false).map_or(Ok(()), |fs| check_as_well(name, &fs))?;
+    }
     judge("fsck.hfsplus", "-fn", |dir| {
         for (name, data) in images {
             std::fs::write(dir.join(name), data).unwrap();
@@ -422,6 +431,13 @@ pub fn fsck_all(images: &[(String, Vec<u8>)]) -> Result<(), String> {
 /// The same for APFS with `apfsck` from the Linux tools for it. It only accepts containers with at
 /// least 512 MB, but they do not have to be full. If they were `ejected`, that has to be visible.
 pub fn apfsck_all(disks: &[(String, u64, blank::Contents)], ejected: bool) -> Result<(), String> {
+    for (name, count, blocks) in disks {
+        let disk = blank::Disk::new(*count, blocks.clone());
+        let container = any::Container::open(disk.clone(), &hfsplus::partition::scan(&*disk).unwrap()[0]).unwrap();
+        for (number, _) in container.volumes() {
+            check_as_well(name, &work::volume_in(&container, number, false))?;
+        }
+    }
     // That program cannot open encrypted volumes, and does not want to have anything to do with them.
     let has_keys = |blocks: &blank::Contents| blocks[&0][1296..1304] != [0; 8];
     let disks: Vec<_> = disks.iter().filter(|d| !has_keys(&d.2)).collect();

@@ -70,7 +70,6 @@ const SPARSE: u64 = 0x200;
 
 // Additional fields of a file, and of an entry in a folder.
 const NAME_FIELD: u8 = 4;
-const SPARSE_BYTES: u8 = 13;
 const LINK_FIELD: u8 = 1;
 /// Says something about the contents, so it is wrong as soon as they change.
 const ABOUT_CONTENTS: u8 = 0x1;

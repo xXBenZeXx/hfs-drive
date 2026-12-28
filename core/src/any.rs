@@ -4,6 +4,7 @@ use crate::apfs::container::Container as ApfsContainer;
 use crate::apfs::files as apfs;
 use crate::apfs::shared::Shared;
 use crate::apple_double::AppleDouble;
+use crate::check::{Check, Kind};
 use crate::corestorage::CoreStorage;
 use crate::crypt::Key;
 use crate::device::{BlockDevice, SameDisk, SubDevice};
@@ -58,6 +59,12 @@ impl Container {
             }
             Container::CoreStorage(_) => false,
         }
+    }
+
+    /// What all volumes share that are open for writing.
+    fn writing(&self) -> Option<Arc<Shared>> {
+        let Container::Apfs(_, _, shared) = self else { return None };
+        shared.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|s| !s.has_failed())
     }
 
     /// The volumes that are meant for the user, with their numbers. Those that are too damaged
@@ -342,6 +349,27 @@ impl FileSystem {
             FileSystem::Hfs(fs) => Some(fs.searching()),
             FileSystem::Apfs(fs, ..) => Some(fs.searching()),
             FileSystem::Old(_) => None,
+        }
+    }
+
+    // ---- looking for errors ----
+
+    /// Prepares a check of the whole volume. Everybody can go on meanwhile, and the check does not need this file system any more.
+    /// `others` are all containers that are open for the same partition, because somebody can write through one of them.
+    pub fn begin_check(&self, others: &[Arc<Container>]) -> Result<Check> {
+        Ok(Check(match self {
+            FileSystem::Hfs(fs) => Kind::Hfs(fs.begin_check()),
+            FileSystem::Apfs(fs, ..) => Kind::Apfs(Box::new(fs.begin_check(others.iter().find_map(|c| c.writing()))?)),
+            FileSystem::Old(fs) => Kind::Old(fs.begin_check()),
+        }))
+    }
+
+    /// A check has found damage. From now on, nothing new is written.
+    pub fn stop_because_of_damage(&self) {
+        match self {
+            FileSystem::Hfs(fs) => fs.stop_because_of_damage(),
+            FileSystem::Apfs(fs, ..) => fs.stop_because_of_damage(),
+            FileSystem::Old(_) => {}
         }
     }
 
