@@ -111,6 +111,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 
 **Windows**
 
+- **Reading and writing, with 0.11.0:** On the real PC, 0.11.0 read all files on a USB stick with HFS+ and APFS exactly like 0.10.0. About 200 new files on each volume were still right after writing, changing and opening it again.
 - **Copy everything, with 0.10.0:** A USB stick with HFS+ and APFS was copied on the real PC, 3,654 and 7,378 files. Every copy was the same as the original. This also worked when it was stopped and continued, and when the stick was pulled out in the middle of a large file and plugged in again.
 - **Messages, with 0.10.0:** Clicks on them worked in Windows 10 and Windows 11, also later in the notification center.
 - **Windows 11 (26H2), freshly installed, in a virtual machine, with 0.9.0:** Installing, reading and writing on HFS+ and APFS, ejecting and a restart worked without a problem. An encrypted drive was not opened there. With Smart App Control on, Windows blocked installing, updating and uninstalling. HFS Drive kept running if it was already installed.
