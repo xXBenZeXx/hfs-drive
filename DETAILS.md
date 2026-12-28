@@ -61,7 +61,7 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - If something cannot be read, HFS Drive notes it and goes on with the next file. At the end, a report next to the folder lists everything that is missing or not complete.
 - Files that are hard to read come last. If a drive is failing, everything else is safe by then.
 - If only a part of a file cannot be read, the rest is saved with "(incomplete)" in its name. The missing part is filled with zeros.
-- If the drive loses its connection for a moment, HFS Drive waits up to a minute for it.
+- If the drive loses its connection for a moment, HFS Drive waits up to a minute for it. If another drive gets the same letter meanwhile, its files do not end up in the copy.
 - You can stop at any time. Until everything is done, the folder has "unfinished" in its name. Choose "Copy everything" and the same place again, and it goes on from there. This also works after the PC was switched off or the drive was unplugged. Of incomplete files, it only reads what is still missing.
 - If you change a copy before everything is done, your version stays, and the file from the Mac drive gets a number.
 - On a drive of Time Machine, you choose one of the backups. Each of them shows all files of that time, so a copy of all backups would need very much space. If there are other files next to the backups, you can also copy only those.
@@ -113,6 +113,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 
 - **Reading and writing, with 0.11.0:** On the real PC, 0.11.0 read all files on a USB stick with HFS+ and APFS exactly like 0.10.0. About 200 new files on each volume were still right after writing, changing and opening it again.
 - **Copy everything, with 0.10.0:** A USB stick with HFS+ and APFS was copied on the real PC, 3,654 and 7,378 files. Every copy was the same as the original. This also worked when it was stopped and continued, and when the stick was pulled out in the middle of a large file and plugged in again.
+- **Swapped drives, with a test build shortly before 0.11.1:** Two copies of 427 files from a USB stick were paused, and another stick with the same file names got its letter. HFS Drive waited for the right one and then went on, and every file was right.
 - **Messages, with 0.10.0:** Clicks on them worked in Windows 10 and Windows 11, also later in the notification center.
 - **Windows 11 (26H2), freshly installed, in a virtual machine, with 0.9.0:** Installing, reading and writing on HFS+ and APFS, ejecting and a restart worked without a problem. An encrypted drive was not opened there. With Smart App Control on, Windows blocked installing, updating and uninstalling. HFS Drive kept running if it was already installed.
 - **Windows 10 (22H2) in a virtual machine, with 0.9.0:** HFS+, APFS and encrypted APFS could be read and changed, and everything was still right after a restart.
