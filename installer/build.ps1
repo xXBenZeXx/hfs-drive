@@ -9,5 +9,6 @@ cargo build --release --manifest-path "$root\Cargo.toml"
 if ($LASTEXITCODE) { exit 1 }
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root\target" }
 $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+& "$PSScriptRoot\readme.ps1"
 & $Iscc /Qp "/DVersion=$version" "/DBin=$target\release" "$PSScriptRoot\hfsdrive.iss"
 exit $LASTEXITCODE

@@ -75,7 +75,7 @@ Source: "{#Bin}\hfsdrive.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\hfsdrive-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\README.md"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion
+Source: "output\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\DETAILS.md"; DestDir: "{app}"; DestName: "DETAILS.txt"; Flags: ignoreversion
 Source: "..\app\assets\hfsdrive.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#WinFsp}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsWinFsp
