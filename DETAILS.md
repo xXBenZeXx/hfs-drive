@@ -86,6 +86,22 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - Of older Time Machine backups on APFS, HFS Drive only checks whether their lists can still be read, and it does not count their files. On drives with old HFS, it does not look at the used space.
 - If a Mac writes to a backup on a NAS during the check, there is no result. Wait until it is done.
 
+## Formatting a drive
+
+"Format a drive for Mac" is at the end of the menu. It deletes everything on a USB drive or an SD card and sets it up with one empty volume. If you do not see the symbol next to the clock, because no Mac drive is connected, open HFS Drive in the start menu.
+
+- **Mac OS Extended (HFS+)** is the best choice for most people. Every Mac can use it, and HFS Drive can read and write it.
+- **APFS** needs macOS 10.13 or later. Writing to it in Windows is still experimental.
+- After that, HFS Drive may write to the new volume at once. Other PCs with Windows also need HFS Drive to open it.
+- HFS Drive only offers drives that are connected with USB or FireWire, and memory cards. It never offers disks inside of the computer, or a drive that Windows itself is on.
+- Look at the name, the size and the contents in the window before you go on. An administrator has to allow it, so Windows usually asks once more.
+- If a program still uses something on the drive, nothing is deleted. The same goes if there is another card in the reader than the one you have seen.
+- It only takes a moment, because the old files are not overwritten one by one. Until new files take their place, special programs could still find some of them. Do not give a drive with private files away like that.
+- If you stop it or unplug the drive in the middle, the drive is empty and has to be formatted again.
+- HFS Drive notices many sticks and cards that have less space than they say.
+- The drive gets the same small hidden partition that a Mac makes on every larger drive. On HFS+ drives, 128 MB at the end stay free, also like on a Mac.
+- HFS Drive cannot encrypt a new drive. A Mac can do that later.
+
 ## Damaged drives
 
 Every drive has a list of all its files. If a part of it is damaged or cannot be read, HFS Drive goes through all the other parts and shows everything that is still in them.
@@ -120,6 +136,8 @@ hfsdrive eject E:            ejects a drive
 hfsdrive write E: on         allows writing (or: off)
 hfsdrive check E:            looks for errors on a drive
 hfsdrive unlock NAME         asks for the password of an encrypted drive
+hfsdrive disks               shows all drives that can be formatted for a Mac
+hfsdrive format 3 hfs NAME   deletes everything on drive 3 and formats it (or: apfs)
 hfsdrive mount IMAGE E:      opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report              shows the report about an error
 ```
@@ -149,6 +167,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - **Resource forks, with the version after 0.11.0:** Only with disk images, and not yet with a Mac. On 17 images, most of them made by Macs, 7-Zip and hfsutils found the same resource forks. In thousands of images that were broken on purpose, missing ones were noted, except in the rare case described in [Damaged drives](#damaged-drives). Copying to a Samba server worked, also if it does not accept names that begin with "._".
 - **Damaged drives, with 0.11.0:** Only with thousands of disk images that were broken on purpose. Files either had the right contents or led to an error. On a badly damaged HFS+ drive, files that were deleted earlier can appear again. 21 intact volumes, most of them made by Macs, were never called damaged.
 - **Check drive:** Only with disk images. About 250 volumes, nearly all of them made or changed by Macs, were never called damaged by mistake. More than 40,000 volumes were changed at random, and whenever files were missing or different after that, HFS Drive noticed it. There is one exception: if only the size of a file is lost, it looks like an empty file. Of 1,800 broken HFS+ volumes, HFS Drive called 232 healthy, and Apple's own checker agreed. For APFS, the checker `apfsck` was used. It also notices wrong values in some internal fields that do not change any file.
+- **Formatting:** Only with disk images from 64 MB to 36 TB. Up to 8 TB, Apple's own checker (HFS+), `apfsck` (APFS) and `sgdisk` (partition table) found nothing wrong, neither before nor after files were written. This includes disks with old contents and disks that were pulled out in the middle.
 
 **Not tested yet**
 
@@ -161,6 +180,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - a drive that is really damaged or failing
 - whether macOS puts the resource forks from a copy together with their files again
 - "Check drive" with a real drive
+- formatting a real drive, and using a drive on a Mac that was formatted in Windows
 - "Copy everything" to a drive with FAT32 or exFAT, or to a real NAS
 
 ## Building

@@ -2,12 +2,12 @@
 //! user wants. The work itself is done by the background service. Only disk images are opened here,
 //! because they can be in places that nobody but the user may read.
 
-use crate::dialog::{self, ABOUT, CHOICE, Dialog, OPEN_IMAGE, REPORT};
+use crate::dialog::{self, ABOUT, CHOICE, Dialog, OPEN_IMAGE, REPORT, SETUP};
 use crate::manager::{Manager, number_of};
 use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
 use crate::update::{self, Memory, Version};
-use crate::{check, choose, password, pipe, report, save, t, text, toast};
+use crate::{check, choose, password, pipe, report, save, setup, t, text, toast};
 use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, Q
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -428,6 +428,8 @@ fn on_news(new: Option<Snapshot>) {
     for e in &new.entries {
         let is_new = before(&e.key).is_none_or(|o| o.state == State::Opening);
         let has_failed = has_failed(before(&e.key), e, &damaged) && !check::is_about(&e.key);
+        // Somebody who has just set up a drive sees the result anyway.
+        let is_new = is_new && !setup::is_about(number_of(&e.key));
         if is_new || damaged.contains(&e) || has_failed {
             announce(e);
         }
@@ -783,13 +785,20 @@ fn perform_with_image(images: &Manager, request: &Request) -> Reply {
 /// Windows asks the user for permission first.
 fn ask_as_admin(request: &Request) -> io::Result<Reply> {
     let Request::Write { key, on: true, force } = request else { return Ok(Reply::NeedsAdmin) };
+    as_admin(&format!("write {key} on{}", if *force { " --force" } else { "" }), null_mut())?;
+    Ok(Reply::Done)
+}
+
+/// Runs the command line of this program with administrator rights. Returns how it ended, 0 if everything went well.
+/// The question of Windows belongs to the window `owner`. Without one, it can stay in the taskbar where nobody notices it.
+pub(crate) fn as_admin(command: &str, owner: HWND) -> io::Result<u32> {
     let program = std::env::current_exe()?.with_file_name("hfsdrive.exe");
-    let args = wide(format!("write {key} on{}", if *force { " --force" } else { "" }));
-    let (program, verb) = (wide(program), wide("runas"));
+    let (program, verb, args, mut result) = (wide(program), wide("runas"), wide(command), 1);
     unsafe {
         let mut e: SHELLEXECUTEINFOW = std::mem::zeroed();
         e.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         e.fMask = SEE_MASK_NOCLOSEPROCESS;
+        e.hwnd = owner;
         e.lpVerb = verb.as_ptr();
         e.lpFile = program.as_ptr();
         e.lpParameters = args.as_ptr();
@@ -797,8 +806,9 @@ fn ask_as_admin(request: &Request) -> io::Result<Reply> {
         win::ok(ShellExecuteExW(&mut e))?;
         let process = Owned::check(e.hProcess)?;
         WaitForSingleObject(process.0, INFINITE);
+        win::ok(GetExitCodeProcess(process.0, &mut result))?;
     }
-    Ok(Reply::Done)
+    Ok(result)
 }
 
 fn on_answer(a: Answer) {
@@ -1019,6 +1029,7 @@ fn show_menu(x: i32, y: i32) {
     const ABOUT_ITEM: usize = 1;
     const OPEN_ITEM: usize = 2;
     const VERSION_ITEM: usize = 3;
+    const SETUP_ITEM: usize = 4;
     let chosen = unsafe {
         let menu = CreatePopupMenu();
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -1051,6 +1062,7 @@ fn show_menu(x: i32, y: i32) {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
         add(0, OPEN_ITEM, &t!("Open a disk image or a backup …", "Abbild oder Backup öffnen …"));
+        add(0, SETUP_ITEM, &t!("Format a drive for Mac …", "Laufwerk für den Mac formatieren …"));
         if let Some(v) = Memory::of_user().available() {
             add(0, VERSION_ITEM, &t!("Download new version {v}", "Neue Version {v} herunterladen"));
         }
@@ -1066,6 +1078,7 @@ fn show_menu(x: i32, y: i32) {
     match chosen {
         ABOUT_ITEM => show_about(),
         OPEN_ITEM => show_open_image(),
+        SETUP_ITEM => setup::start(),
         VERSION_ITEM => dialog::open(&update::page()),
         _ => {
             let Some(e) = chosen.checked_sub(16).and_then(|n| list.get(n / 8)) else { return };
@@ -1157,7 +1170,12 @@ fn show_entry(e: &Entry) {
         headline: text::name(e),
         text: format!("{}\n\n{}", text::summary(e), text::explanation(e)),
         warning: matches!(e.state, State::Failed(_)),
-        footer: about_link() + "     " + &t!("<a href=\"open\">Open a disk image or a backup</a>", "<a href=\"open\">Abbild oder Backup öffnen</a>"),
+        footer: [
+            about_link(),
+            t!("<a href=\"open\">Open a disk image or a backup</a>", "<a href=\"open\">Abbild oder Backup öffnen</a>"),
+            t!("<a href=\"setup\">Format a drive for Mac</a>", "<a href=\"setup\">Laufwerk für den Mac formatieren</a>"),
+        ]
+        .join("     "),
         ..Dialog::default()
     };
     let choices = actions(e);
@@ -1198,6 +1216,7 @@ fn show_entry(e: &Entry) {
     match chosen {
         ABOUT => show_about(),
         OPEN_IMAGE => show_open_image(),
+        SETUP => setup::start(),
         _ => {
             if let Some(a) = choices.into_iter().find(|a| CHOICE + *a as i32 == chosen) {
                 run_action(a, e);
@@ -1241,9 +1260,10 @@ fn show_all() {
         footer: about_link(),
         ..Dialog::default()
     };
-    match d.with_open_image().show() {
+    match d.with_open_image().with_setup().show() {
         ABOUT => show_about(),
         OPEN_IMAGE => show_open_image(),
+        SETUP => setup::start(),
         n => {
             if let Some(e) = list.get((n - CHOICE) as usize).filter(|_| n >= CHOICE) {
                 show_entry(e);

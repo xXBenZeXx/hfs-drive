@@ -8,7 +8,8 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
@@ -19,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const NOTHING: i32 = 2;
 /// The user clicked on the link to the page about this program.
 pub const ABOUT: i32 = 3;
+/// The user wants to erase a drive and set it up for a Mac.
+pub const SETUP: i32 = 97;
 /// The user wants to open a disk image or a backup.
 pub const OPEN_IMAGE: i32 = 98;
 /// The user wants to have a report about an error.
@@ -36,6 +39,8 @@ pub struct Dialog {
     pub footer: String,
     /// There is nothing left that could be cancelled.
     pub is_over: bool,
+    /// The choices cannot be undone, so Enter cancels.
+    pub careful: bool,
     /// Shows the switch for looking for new versions, and whether it is on.
     pub look_for_updates: Option<bool>,
 }
@@ -94,8 +99,11 @@ unsafe extern "system" fn on_event(h: HWND, event: i32, _: WPARAM, l: LPARAM, li
             match target.as_str() {
                 "about" => follow(ABOUT),
                 "open" => follow(OPEN_IMAGE),
+                "setup" => follow(SETUP),
                 "log" => open(&crate::service::log_file().to_string_lossy()),
-                web => open(web),
+                // Names of drives can look like links.
+                web if web.starts_with("https://") => open(web),
+                _ => {}
             }
         }
         _ => {}
@@ -120,6 +128,16 @@ impl Dialog {
             OPEN_IMAGE,
             t!("Open a disk image or a backup", "Abbild oder Backup öffnen"),
             t!("A .dmg file, or a Time Machine backup on a NAS.", "Eine .dmg-Datei oder ein Time-Machine-Backup auf einem NAS."),
+        ));
+        self
+    }
+
+    /// Adds the offer to erase a drive and set it up for a Mac.
+    pub fn with_setup(mut self) -> Dialog {
+        self.choices.push((
+            SETUP,
+            t!("Format a drive for Mac", "Laufwerk für den Mac formatieren"),
+            t!("Deletes everything on a USB drive or an SD card and sets it up again.", "Löscht alles auf einem USB-Laufwerk oder einer SD-Karte und richtet es neu ein."),
         ));
         self
     }
@@ -157,7 +175,11 @@ impl Dialog {
             wide(t!("Look for new versions at github.com", "Bei github.com nach neuen Versionen suchen"))
         });
         let pointer = |t: &Vec<u16>| if t.is_empty() { null() } else { t.as_ptr() };
-        let mut flags = TDF_ENABLE_HYPERLINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+        let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+        // Every dialog with links has some at the bottom. In all others, names of drives must not turn into links.
+        if !footer.is_empty() {
+            flags |= TDF_ENABLE_HYPERLINKS;
+        }
         if !buttons.is_empty() {
             flags |= TDF_USE_COMMAND_LINKS;
         }
@@ -183,7 +205,7 @@ impl Dialog {
             pszContent: pointer(&text),
             cButtons: buttons.len() as u32,
             pButtons: if buttons.is_empty() { null() } else { buttons.as_ptr() },
-            nDefaultButton: 0,
+            nDefaultButton: if self.careful { NOTHING } else { 0 },
             cRadioButtons: 0,
             pRadioButtons: null(),
             nDefaultRadioButton: 0,
@@ -206,7 +228,7 @@ impl Dialog {
         }
         match chosen {
             _ if link.chosen != NOTHING => link.chosen,
-            c if c >= OPEN_IMAGE => c,
+            c if c >= SETUP => c,
             _ => NOTHING,
         }
     }
@@ -229,10 +251,63 @@ pub(crate) fn show_again(place: &AtomicUsize) {
 pub(crate) trait Work {
     fn is_finished(&self) -> bool;
     fn stop(&self);
-    fn is_stopped(&self) -> bool;
     /// How much of it is done, from 0 to 1. Nothing as long as nobody knows it.
     fn part(&self) -> Option<f64>;
     fn text(&self) -> String;
+}
+
+/// Work that somebody else does and counts.
+pub(crate) struct Counted {
+    done: AtomicU64,
+    all: AtomicU64,
+    is_unwanted: AtomicBool,
+    is_finished: AtomicBool,
+    text: Mutex<String>,
+}
+
+impl Counted {
+    pub fn new(text: String) -> Counted {
+        let (done, all, is_unwanted, is_finished) = Default::default();
+        Counted { done, all, is_unwanted, is_finished, text: Mutex::new(text) }
+    }
+    /// Something else is going on now.
+    pub fn say(&self, text: String) {
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    }
+    pub fn has_begun(&self) -> bool {
+        self.done.load(Ordering::Relaxed) > 0
+    }
+    /// As long as nobody knows how much there is, the second number is 0.
+    pub fn set(&self, done: u64, all: u64) {
+        self.done.store(done, Ordering::Relaxed);
+        self.all.store(all, Ordering::Relaxed);
+    }
+    pub fn finish(&self) {
+        self.is_finished.store(true, Ordering::Relaxed);
+    }
+    pub fn has_finished(&self) -> bool {
+        self.is_finished.load(Ordering::Relaxed)
+    }
+    /// The user has stopped it.
+    pub fn is_unwanted(&self) -> bool {
+        self.is_unwanted.load(Ordering::Relaxed)
+    }
+}
+
+impl Work for Counted {
+    fn is_finished(&self) -> bool {
+        self.has_finished()
+    }
+    fn stop(&self) {
+        self.is_unwanted.store(true, Ordering::Relaxed);
+    }
+    fn part(&self) -> Option<f64> {
+        let (done, all) = (self.done.load(Ordering::Relaxed), self.all.load(Ordering::Relaxed));
+        (all > 0).then(|| done as f64 / all as f64)
+    }
+    fn text(&self) -> String {
+        if self.is_unwanted() { t!("Stopping …", "Wird angehalten …") } else { self.text.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    }
 }
 
 /// What the window about it has to know.

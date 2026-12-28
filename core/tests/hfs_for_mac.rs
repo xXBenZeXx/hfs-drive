@@ -22,6 +22,13 @@ fn name(path: &Path) -> String {
 #[test]
 fn hfs_images_for_a_mac() {
     let (Some(out), Some(images)) = (folder("HFS_FOR_MAC"), folder("HFS_IMAGES")) else { return };
+    // One volume was not made on the Mac, but formatted by this program.
+    if !images_in(&images).iter().any(|p| name(p) == "formatted") {
+        let (count, contents) = formatted(200 << 20, hfsplus::create::Kind::HfsPlus);
+        let mut data = vec![0; count as usize * blank::SIZE];
+        contents.iter().for_each(|(no, b)| data[*no as usize * blank::SIZE..][..blank::SIZE].copy_from_slice(&b[..]));
+        std::fs::write(images.join("formatted.dmg"), data).unwrap();
+    }
     for path in images_in(&images) {
         let target = out.join(format!("{}.dmg", name(&path)));
         std::fs::copy(&path, &target).unwrap();

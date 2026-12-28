@@ -1,7 +1,7 @@
 //! The windows around looking for errors on a volume: how far it is, and what was found. They run in a thread of their own,
 //! so that the symbol next to the clock can still be used. The work is done where the volume is open.
 
-use crate::dialog::{self, CHOICE, Dialog, Work};
+use crate::dialog::{self, CHOICE, Counted, Dialog};
 use crate::manager::Manager;
 use crate::protocol::{CheckEnd, Entry, PIPE, State};
 use crate::{log, pipe, save, t, text};
@@ -9,7 +9,7 @@ use hfsplus::check::{Problem, Report};
 use hfsplus::volume::ReadOnly;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -74,54 +74,25 @@ enum Next {
     Again,
 }
 
-/// How far a check is, for the window.
-#[derive(Default)]
-struct Status {
-    done: AtomicU64,
-    all: AtomicU64,
-    is_unwanted: AtomicBool,
-    is_finished: AtomicBool,
-}
-
-impl Work for Status {
-    fn is_finished(&self) -> bool {
-        self.is_finished.load(Ordering::Relaxed)
-    }
-    fn stop(&self) {
-        self.is_unwanted.store(true, Ordering::Relaxed);
-    }
-    fn is_stopped(&self) -> bool {
-        self.is_unwanted.load(Ordering::Relaxed)
-    }
-    fn part(&self) -> Option<f64> {
-        let (done, all) = (self.done.load(Ordering::Relaxed), self.all.load(Ordering::Relaxed));
-        (all > 0).then(|| done as f64 / all as f64)
-    }
-    fn text(&self) -> String {
-        if self.is_stopped() {
-            return t!("Stopping …", "Wird angehalten …");
-        }
-        t!("The list of all files and the used space are being compared.", "Die Liste aller Dateien und der belegte Platz werden verglichen.")
-    }
-}
-
 /// Runs the check and shows how far it is if that takes longer. Nothing if the user has stopped it, and an error if the service
 /// does not answer.
 fn work(e: &Entry, images: Arc<Manager>) -> Option<io::Result<CheckEnd>> {
-    let status = Arc::new(Status::default());
+    let status = Arc::new(Counted::new(t!(
+        "The list of all files and the used space are being compared.",
+        "Die Liste aller Dateien und der belegte Platz werden verglichen.",
+    )));
     let (finished, wait) = mpsc::channel();
     let (key, is_image, s) = (e.key.clone(), e.image, status.clone());
     std::thread::spawn(move || {
         let tell = |done, all| {
-            s.done.store(done, Ordering::Relaxed);
-            s.all.store(all, Ordering::Relaxed);
-            !s.is_stopped()
+            s.set(done, all);
+            !s.is_unwanted()
         };
         let end = if is_image { Ok(images.check(&key, tell)) } else { pipe::check(PIPE, &key, tell) };
         if let Err(e) = &end {
             log!("the service did not finish a check: {e}");
         }
-        s.is_finished.store(true, Ordering::Relaxed);
+        s.finish();
         let _ = finished.send(end);
     });
     let end = match wait.recv_timeout(QUICK) {

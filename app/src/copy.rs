@@ -225,10 +225,10 @@ impl Outcome {
 }
 
 /// The computer must not fall asleep over this.
-struct Awake;
+pub(crate) struct Awake;
 
 impl Awake {
-    fn new() -> Awake {
+    pub fn new() -> Awake {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
         Awake
     }

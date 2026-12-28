@@ -40,3 +40,8 @@ pub mod tree;
 pub mod volume;
 mod write;
 mod writer;
+
+/// Whether every Mac that knows APFS accepts a name.
+pub(crate) fn is_allowed_everywhere(name: &str) -> bool {
+    characters::Characters::Unicode9.allow(name)
+}

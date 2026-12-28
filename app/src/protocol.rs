@@ -1,6 +1,7 @@
 //! What the background service tells the tray program and the command line, as lines of text.
 
 use hfsplus::check::{self, Found, Report};
+use hfsplus::create::Kind;
 use hfsplus::partition::Content;
 use hfsplus::volume::ReadOnly;
 use std::fmt;
@@ -401,6 +402,167 @@ pub enum CheckEnd {
     Unknown,
 }
 
+/// Whether a disk can be erased and set up for a Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fitness {
+    Good,
+    /// The switch on the card or stick is set to read-only.
+    Locked,
+    /// It is too small, or has unusual sectors.
+    Unsuitable,
+}
+
+words!(fitness: Fitness {
+    Fitness::Good => "good",
+    Fitness::Locked => "locked",
+    Fitness::Unsuitable => "unsuitable",
+});
+const FITNESS: [Fitness; 3] = [Fitness::Good, Fitness::Locked, Fitness::Unsuitable];
+
+words!(kind: Kind {
+    Kind::HfsPlus => "hfs",
+    Kind::Apfs => "apfs",
+});
+const KIND: [Kind; 2] = [Kind::HfsPlus, Kind::Apfs];
+
+/// The format that somebody has written in a command.
+pub fn kind_of(word: &str) -> Option<Kind> {
+    find(&KIND, kind::word, word)
+}
+
+/// An external disk, whatever is on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskEntry {
+    /// Names the disk in commands. It never gets another meaning.
+    pub number: u32,
+    pub name: String,
+    pub size: u64,
+    /// Depends on what is on it. If it is different later, there is another card in the reader, or somebody has formatted it.
+    pub seen: String,
+    pub fitness: Fitness,
+    /// Letters and names of everything that Windows or this program shows from it.
+    pub volumes: Vec<(Option<char>, String)>,
+}
+
+impl DiskEntry {
+    /// Ends with an empty line. `silent` is the number of disks that did not answer.
+    pub fn encode_all(all: &[DiskEntry], silent: usize) -> String {
+        let mut out = format!("silent\t{silent}\n");
+        for d in all {
+            out += &format!("disk\t{}\t{}\t{}\t{}\t{}\n", d.number, d.size, d.seen, fitness::word(d.fitness), plain(&d.name));
+            d.volumes.iter().for_each(|(l, label)| out += &format!("on-it\t{}\t{}\n", l.unwrap_or('-'), plain(label)));
+        }
+        out + "\n"
+    }
+
+    /// Reads one line into a list. Unknown lines are skipped.
+    pub fn add_line((all, silent): &mut (Vec<DiskEntry>, usize), line: &str) {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f[..] {
+            ["disk", number, size, seen, fitness, name] => {
+                let parsed = (number.parse(), size.parse(), find(&FITNESS, fitness::word, fitness));
+                if let (Ok(number), Ok(size), Some(fitness)) = parsed {
+                    all.push(DiskEntry { number, name: name.into(), size, seen: seen.into(), fitness, volumes: Vec::new() });
+                }
+            }
+            ["silent", n] => *silent = n.parse().unwrap_or(0),
+            ["on-it", letter, label] => {
+                if let Some(d) = all.last_mut() {
+                    d.volumes.push((letter.chars().next().filter(|c| c.is_ascii_uppercase()), label.into()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a disk is going to be, and which one it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub disk: u32,
+    /// See [`DiskEntry::seen`].
+    pub seen: String,
+    pub kind: Kind,
+    pub label: String,
+    /// Goes on although files on the Mac volumes of the disk are open.
+    pub force: bool,
+}
+
+/// How setting up a disk ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupEnd {
+    /// The new volume with this key is open, if everything went well.
+    Done(Option<String>),
+    /// The user did not want to wait any longer. If that is true, the disk is empty now, and otherwise nothing has happened.
+    Stopped(bool),
+    /// So many files on it are open. Nothing has happened.
+    InUse(usize),
+    /// Another program uses something on it. Nothing has happened.
+    Busy,
+    /// There is something else on it than the user has seen. Nothing has happened.
+    Changed,
+    /// This disk may not or cannot be erased.
+    Refused,
+    /// No administrator has allowed it.
+    Denied,
+    /// The disk is not there any more.
+    Unknown,
+    /// The disk does not keep what is written to it. Nobody can tell whether the old contents are still there.
+    Forgetful,
+    /// There was an error. If it is `empty`, everything that was on it is gone.
+    Failed { message: String, empty: bool },
+}
+
+/// What a line about setting up a disk says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupNews {
+    /// An administrator has to confirm it with [`Request::Allow`] and this code.
+    Permission(String),
+    Progress(u64, u64),
+    End(SetupEnd),
+}
+
+impl SetupNews {
+    pub fn encode(&self) -> String {
+        let end = match self {
+            SetupNews::Permission(code) => return format!("permission\t{code}\n"),
+            SetupNews::Progress(done, all) => return format!("progress\t{done}\t{all}\n"),
+            SetupNews::End(end) => end,
+        };
+        (match end {
+            SetupEnd::Done(key) => format!("done\t{}", key.as_deref().unwrap_or_default()),
+            SetupEnd::Stopped(empty) => format!("stopped\t{}", u8::from(*empty)),
+            SetupEnd::InUse(n) => format!("in-use\t{n}"),
+            SetupEnd::Busy => "busy".into(),
+            SetupEnd::Changed => "changed".into(),
+            SetupEnd::Refused => "refused".into(),
+            SetupEnd::Denied => "denied".into(),
+            SetupEnd::Unknown => "unknown".into(),
+            SetupEnd::Forgetful => "forgetful".into(),
+            SetupEnd::Failed { message, empty } => format!("failed\t{}\t{}", u8::from(*empty), plain(message)),
+        }) + "\n"
+    }
+
+    pub fn decode(line: &str) -> Option<SetupNews> {
+        let f: Vec<&str> = line.split('\t').collect();
+        Some(SetupNews::End(match f[..] {
+            ["permission", code] => return Some(SetupNews::Permission(code.into())),
+            ["progress", done, all] => return Some(SetupNews::Progress(done.parse().ok()?, all.parse().ok()?)),
+            ["done", key] => SetupEnd::Done(Some(key.to_string()).filter(|k| !k.is_empty())),
+            ["stopped", empty] => SetupEnd::Stopped(empty == "1"),
+            ["in-use", n] => SetupEnd::InUse(n.parse().ok()?),
+            ["busy"] => SetupEnd::Busy,
+            ["changed"] => SetupEnd::Changed,
+            ["refused"] => SetupEnd::Refused,
+            ["denied"] => SetupEnd::Denied,
+            ["unknown"] => SetupEnd::Unknown,
+            ["forgetful"] => SetupEnd::Forgetful,
+            ["failed", empty, message] => SetupEnd::Failed { message: message.into(), empty: empty == "1" },
+            _ => return None,
+        }))
+    }
+}
+
 /// Hundreds of folders can be in each other. Of a path that is too long for a line, the end says more than the beginning.
 fn shortened(path: &str) -> String {
     const LONGEST: usize = 8000;
@@ -492,6 +654,13 @@ pub enum Request {
     /// Looks for errors on a volume. The answer has a line several times per second until it is done. If nobody reads it any more,
     /// the check ends.
     Check { key: String },
+    /// Asks for all disks that can be erased.
+    Disks,
+    /// Erases a disk and sets it up for a Mac. The answer is like that for a check. Unless an administrator asks, one has to allow it
+    /// first, because any program could send this.
+    Setup(Setup),
+    /// An administrator allows what somebody else has asked for.
+    Allow { code: String },
 }
 
 impl Request {
@@ -506,6 +675,9 @@ impl Request {
             Request::Eject { key, force } => format!("eject\t{key}\t{}", flag(force)),
             Request::Open { key } => format!("open\t{key}"),
             Request::Check { key } => format!("check\t{key}"),
+            Request::Disks => "disks".into(),
+            Request::Setup(s) => format!("setup\t{}\t{}\t{}\t{}\t{}", s.disk, s.seen, kind::word(s.kind), flag(&s.force), plain(&s.label)),
+            Request::Allow { code } => format!("allow\t{code}"),
             Request::Write { key, on, force } => format!("write\t{key}\t{}\t{}", flag(on), flag(force)),
             Request::Unlock { key, .. } => format!("unlock\t{key}\t"),
         };
@@ -527,6 +699,15 @@ impl Request {
             ["eject", key, force] => Request::Eject { key: key.into(), force: force == "1" },
             ["open", key] => Request::Open { key: key.into() },
             ["check", key] => Request::Check { key: key.into() },
+            ["disks"] => Request::Disks,
+            ["setup", disk, seen, kind, force, label] => Request::Setup(Setup {
+                disk: disk.parse().ok()?,
+                seen: seen.into(),
+                kind: kind_of(kind)?,
+                label: label.into(),
+                force: force == "1",
+            }),
+            ["allow", code] => Request::Allow { code: code.into() },
             ["write", key, on, force] => Request::Write { key: key.into(), on: on == "1", force: force == "1" },
             ["unlock", key, digits] => {
                 let mut bytes = Zeroizing::new(Vec::with_capacity(digits.len() / 2));
@@ -581,6 +762,10 @@ mod tests {
             Request::Eject { key: "1.2".into(), force: true },
             Request::Open { key: "1.2".into() },
             Request::Check { key: "1.2".into() },
+            Request::Disks,
+            Request::Setup(Setup { disk: 7, seen: "0af3".into(), kind: Kind::Apfs, label: "Größe 1".into(), force: true }),
+            Request::Setup(Setup { disk: 8, seen: "1".into(), kind: Kind::HfsPlus, label: "日本".into(), force: false }),
+            Request::Allow { code: "12ab".into() },
             Request::Write { key: "1.2".into(), on: true, force: false },
             Request::Unlock { key: "1.2".into(), password: Password::new("Größe\t\"日本\"\n %".into()) },
             Request::Unlock { key: "1.2".into(), password: Password::new(String::new()) },
@@ -595,6 +780,34 @@ mod tests {
         }));
         let secret = Request::Unlock { key: "1.2".into(), password: Password::new("geheim".into()) };
         assert!(!format!("{secret:?}").contains("geheim"));
+    }
+
+    #[test]
+    fn setting_up_a_disk_survives_as_well() {
+        let disk = |number, fitness, volumes| DiskEntry { number, name: "Größe 1 USB".into(), size: 1 << 41, seen: "ab12".into(), fitness, volumes };
+        let all = [
+            disk(3, Fitness::Good, vec![(Some('E'), "Fotos".into()), (None, "日本".into()), (Some('F'), String::new())]),
+            disk(9, Fitness::Locked, Vec::new()),
+            disk(10, Fitness::Unsuitable, Vec::new()),
+        ];
+        let mut read = Default::default();
+        DiskEntry::encode_all(&all, 2).lines().for_each(|l| DiskEntry::add_line(&mut read, l));
+        assert_eq!(read, (all.to_vec(), 2));
+        let failed = |empty| SetupEnd::Failed { message: "x y".into(), empty };
+        let ends = [
+            SetupEnd::Done(Some("3.1.0".into())), SetupEnd::Done(None), SetupEnd::Stopped(true), SetupEnd::Stopped(false), SetupEnd::InUse(3), SetupEnd::Busy,
+            SetupEnd::Changed, SetupEnd::Refused, SetupEnd::Denied, SetupEnd::Unknown, SetupEnd::Forgetful, failed(true), failed(false),
+        ];
+        let news = ends.into_iter().map(SetupNews::End).chain([SetupNews::Permission("ab".into()), SetupNews::Progress(5, 1 << 40)]);
+        for n in news {
+            assert_eq!(SetupNews::decode(n.encode().trim_end_matches('\n')), Some(n));
+        }
+        // Names come from the disk and can have anything in them.
+        let odd = [DiskEntry { name: "a\ndisk\t1".into(), ..disk(1, Fitness::Good, vec![(None, "x\ty\n".into())]) }];
+        let mut read = Default::default();
+        DiskEntry::encode_all(&odd, 0).lines().for_each(|l| DiskEntry::add_line(&mut read, l));
+        let read = read.0;
+        assert!(read.len() == 1 && read[0].volumes == [(None, "x y ".into())] && read[0].name == "a disk 1");
     }
 
     #[test]

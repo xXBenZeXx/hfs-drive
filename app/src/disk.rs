@@ -2,7 +2,7 @@
 //! one is added or is about to be removed.
 
 use crate::win::{self, Owned, ok, wide};
-use hfsplus::device::{AlignedDevice, SectorIo};
+use hfsplus::device::{AlignedDevice, BlockDevice, SectorIo};
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null, null_mut};
@@ -13,6 +13,8 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::*;
+use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 /// What Windows knows about a disk without looking at its contents.
@@ -23,6 +25,9 @@ pub struct DiskInfo {
     pub external: bool,
     /// Media come and go without the device, as in a card reader.
     pub removable_media: bool,
+    /// It is connected in a way that only external drives and cards are. Windows also takes some disks inside of a computer for
+    /// external ones, so this is stricter. Nothing else may ever be erased.
+    pub erasable: bool,
     /// Name of the file, if it is only an image of a disk. It is private, so the log must not have it.
     pub image: Option<String>,
 }
@@ -133,6 +138,9 @@ pub fn info(path: &str) -> DiskInfo {
             info.name = format!("{} {}", text(d.VendorIdOffset), text(d.ProductIdOffset)).trim().to_string();
             info.removable_media = d.RemovableMedia != 0;
             info.external = [BusTypeUsb, BusType1394, BusTypeSd, BusTypeMmc].contains(&d.BusType);
+            // Small computers have memory inside that Windows takes for a card, but nobody can take it out.
+            let is_card = [BusTypeSd, BusTypeMmc].contains(&d.BusType);
+            info.erasable = info.external && (!is_card || info.removable_media);
         }
     }
     let policy = device_node(path).and_then(|node| device_number(node, REMOVAL_POLICY));
@@ -147,11 +155,175 @@ pub fn has_media(path: &str) -> bool {
         .is_ok()
 }
 
+/// How often the medium was changed since the device is connected. 0 if nobody counts it.
+pub fn media_changes(path: &str) -> u32 {
+    let mut n = 0u32;
+    let asked = open_device(path, FILE_READ_ATTRIBUTES, 0).and_then(|h| unsafe { control::<(), _>(&h, IOCTL_STORAGE_CHECK_VERIFY2, None, &mut n, 4) });
+    if asked.is_ok() { n } else { 0 }
+}
+
 /// Some cards and sticks have a switch against writing.
 pub fn is_write_protected(path: &str) -> bool {
     let r = open_device(path, FILE_READ_ATTRIBUTES, 0)
         .and_then(|h| unsafe { control::<(), ()>(&h, IOCTL_DISK_IS_WRITABLE, None, null_mut(), 0) });
     r.is_err_and(|e| e.raw_os_error() == Some(ERROR_WRITE_PROTECT as i32))
+}
+
+/// The number that Windows gives a disk for as long as it is connected.
+fn number_of(path: &str) -> io::Result<u32> {
+    let mut disk = STORAGE_DEVICE_NUMBER { DeviceType: 0, DeviceNumber: 0, PartitionNumber: 0 };
+    let h = open_device(path, 0, 0)?;
+    unsafe { control::<(), _>(&h, IOCTL_STORAGE_GET_DEVICE_NUMBER, None, &mut disk, size_of::<STORAGE_DEVICE_NUMBER>()) }?;
+    // Several disks that belong together have no number.
+    if disk.DeviceNumber == u32::MAX { Err(io::ErrorKind::Unsupported.into()) } else { Ok(disk.DeviceNumber) }
+}
+
+/// The numbers of all disks that have a part of a volume.
+fn disks_of(volume: &str) -> io::Result<Vec<u32>> {
+    // The number of parts, and then 24 bytes for each of them that begin with the number of the disk.
+    let mut b = [0u64; 512];
+    let h = open_device(volume, 0, 0)?;
+    unsafe { control::<(), _>(&h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, b.as_mut_ptr(), size_of_val(&b)) }?;
+    Ok((0..b[0] as u32 as usize).map(|i| b[1 + 3 * i] as u32).collect())
+}
+
+/// Something on a disk that Windows can use.
+pub struct WindowsVolume {
+    path: String,
+    pub letter: Option<char>,
+    pub label: String,
+    /// Windows can read what is in it.
+    pub is_known: bool,
+}
+
+/// Everything on a disk that belongs to Windows. Fails if that is not known for sure.
+pub fn volumes(path: &str) -> io::Result<Vec<WindowsVolume>> {
+    let disk = number_of(path)?;
+    let mut out = Vec::new();
+    let mut name = [0u16; 100];
+    unsafe {
+        let search = FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32);
+        if search == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        loop {
+            let root = win::text(&name);
+            // With the backslash at the end, this would be the top folder.
+            let volume = root.trim_end_matches('\\').to_string();
+            match disks_of(&volume) {
+                Ok(disks) if disks.contains(&disk) => {
+                    let (mut letters, mut label, mut n) = ([0u16; 512], [0u16; 256], 0);
+                    GetVolumePathNamesForVolumeNameW(name.as_ptr(), letters.as_mut_ptr(), letters.len() as u32, &mut n);
+                    let read = GetVolumeInformationW(name.as_ptr(), label.as_mut_ptr(), 256, null_mut(), null_mut(), null_mut(), null_mut(), 0);
+                    // It can also be in a folder of another volume.
+                    let mut places = letters.split(|&c| c == 0).filter(|p| p.len() == 3 && p[1..] == [u16::from(b':'), u16::from(b'\\')]);
+                    let letter = places.next().and_then(|p| char::from_u32(p[0].into())).filter(|c| c.is_ascii_uppercase());
+                    out.push(WindowsVolume { path: volume, letter, label: win::text(&label), is_known: read != 0 });
+                }
+                // Drives for discs and empty card readers.
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA as i32) => {
+                    FindVolumeClose(search);
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+            if FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) == 0 {
+                let e = io::Error::last_os_error();
+                FindVolumeClose(search);
+                return if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(out) } else { Err(e) };
+            }
+        }
+    }
+}
+
+/// Whether Windows itself is on a disk, or what it starts with, or this program. If that is not known for sure, it counts as yes.
+pub fn is_needed(path: &str) -> bool {
+    let is_on = || -> io::Result<bool> {
+        let disk = number_of(path)?;
+        let mut windows = [0u16; 300];
+        if unsafe { GetWindowsDirectoryW(windows.as_mut_ptr(), windows.len() as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let program = std::env::current_exe()?.to_string_lossy().trim_start_matches("\\\\?\\").to_string();
+        for place in [win::text(&windows), program] {
+            let Some(letter) = place.chars().next().filter(|_| place.get(1..).is_some_and(|p| p.starts_with(':'))) else { return Ok(true) };
+            if disks_of(&format!("\\\\.\\{letter}:"))?.contains(&disk) {
+                return Ok(true);
+            }
+        }
+        // Without this entry, or if it is about something that is not there any more, the computer starts from the disk with Windows.
+        let Some(start) = win::registry_text(HKEY_LOCAL_MACHINE, "SYSTEM\\Setup", "SystemPartition") else { return Ok(false) };
+        match disks_of(&format!("\\\\?\\GLOBALROOT{start}")) {
+            Ok(disks) => Ok(disks.contains(&disk)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    is_on().unwrap_or(true)
+}
+
+/// A disk that is about to be erased. Until this is gone, nobody else can use anything on it.
+pub struct Erasing {
+    path: String,
+    volumes: Vec<Owned>,
+    device: AlignedDevice<RawDisk>,
+}
+
+/// Takes a disk away from Windows. If a program still uses something on it, that fails, and nothing has happened.
+pub fn begin_erase(path: &str) -> io::Result<Erasing> {
+    const ATTEMPTS: u32 = 20;
+    if is_needed(path) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows needs this disk"));
+    }
+    // Some programs do not share what they use.
+    let busy = |e: io::Error| match e.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => io::ErrorKind::ResourceBusy.into(),
+        _ => e,
+    };
+    let mut locked = Vec::new();
+    for v in volumes(path)? {
+        let h = open_device(&v.path, GENERIC_READ | GENERIC_WRITE, 0).map_err(busy)?;
+        let mut attempt = 0;
+        // Virus scanners and the Explorer let go of it after a moment.
+        while let Err(e) = unsafe { control::<(), ()>(&h, FSCTL_LOCK_VOLUME, None, null_mut(), 0) } {
+            attempt += 1;
+            if attempt == ATTEMPTS {
+                crate::log!("a volume on the disk could not be locked: {e}");
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        locked.push(h);
+    }
+    let device = open(path, true).map_err(busy)?;
+    // Only after all of them are locked. What Windows knows about them is of no use any more.
+    for h in &locked {
+        unsafe { control::<(), ()>(h, FSCTL_DISMOUNT_VOLUME, None, null_mut(), 0) }?;
+    }
+    Ok(Erasing { path: path.into(), volumes: locked, device })
+}
+
+impl Erasing {
+    pub fn device(&self) -> &dyn BlockDevice {
+        &self.device
+    }
+    /// Lets Windows look at the new partition table.
+    pub fn finish(self) {
+        let Erasing { path, volumes, device } = self;
+        drop(device);
+        let tell = || {
+            let told = open_device(&path, GENERIC_READ | GENERIC_WRITE, 0)
+                .and_then(|h| unsafe { control::<(), ()>(&h, IOCTL_DISK_UPDATE_PROPERTIES, None, null_mut(), 0) });
+            if let Err(e) = told {
+                crate::log!("Windows does not look at the new partitions: {e}");
+            }
+        };
+        tell();
+        // Some old volumes only go away after nobody holds on to them any more.
+        drop(volumes);
+        tell();
+    }
 }
 
 /// Number of the disk, and where on it a volume of Windows starts and ends.
@@ -401,7 +573,23 @@ impl Drop for Watch {
 
 #[cfg(test)]
 mod tests {
-    use super::who;
+    use super::{info, is_needed, list, volumes, who};
+
+    /// Only looks at the disks of this computer.
+    #[test]
+    fn the_disk_with_windows_is_never_erased() {
+        let system = std::env::var("SystemDrive").unwrap().chars().next();
+        let disks = list();
+        for path in &disks {
+            let (info, all) = (info(path), volumes(path).unwrap_or_default());
+            let shown: Vec<_> = all.iter().map(|v| (v.letter, !v.label.is_empty())).collect();
+            println!("{}: erasable {}, needed {}, {shown:?}", info.name, info.erasable, is_needed(path));
+            assert!(is_needed(path) || all.iter().all(|v| v.letter != system));
+        }
+        assert!(disks.iter().any(|d| volumes(d).unwrap().iter().any(|v| v.letter == system) && is_needed(d)));
+        // Nobody knows anything about a disk that does not exist, so it must not be erased.
+        assert!(is_needed("\\\\?\\nothing") && volumes("\\\\?\\nothing").is_err());
+    }
 
     #[test]
     fn serial_numbers_stay_out_of_the_log() {

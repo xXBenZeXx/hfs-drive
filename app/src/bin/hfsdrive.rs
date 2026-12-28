@@ -2,10 +2,10 @@
 
 use hfsdrive::drive::Drive;
 use hfsdrive::manager::{FakeDisk, Manager};
-use hfsdrive::protocol::{CheckEnd, Entry, PIPE, Password, Reply, Request};
+use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, PIPE, Password, Reply, Request, Setup, SetupEnd, kind_of};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
-use hfsdrive::{check, log, pipe, report, service, t, text};
+use hfsdrive::{check, log, pipe, report, service, setup, t, text};
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::image::Image;
@@ -26,6 +26,8 @@ hfsdrive eject E:                ejects a drive
 hfsdrive write E: on             allows writing to a drive (or: off)
 hfsdrive check E:                looks for errors on a drive, without changing anything
 hfsdrive unlock NAME             asks for the password of an encrypted drive
+hfsdrive disks                   shows all drives that can be formatted for a Mac
+hfsdrive format NUMBER hfs NAME  deletes everything on such a drive and formats it (or: apfs)
 hfsdrive mount IMAGE E: [--write]
                                  opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report                  shows a report that helps to find an error
@@ -35,6 +37,8 @@ hfsdrive eject E:                wirft ein Laufwerk aus
 hfsdrive write E: on             erlaubt Schreiben auf ein Laufwerk (oder: off)
 hfsdrive check E:                sucht Fehler auf einem Laufwerk, ohne etwas zu ändern
 hfsdrive unlock NAME             fragt nach dem Passwort eines verschlüsselten Laufwerks
+hfsdrive disks                   zeigt alle Laufwerke, die sich für den Mac formatieren lassen
+hfsdrive format NUMMER hfs NAME  löscht alles auf so einem Laufwerk und formatiert es (oder: apfs)
 hfsdrive mount ABBILD E: [--write]
                                  öffnet ein Abbild oder ein Backup auf einem NAS, bis es ausgeworfen wird
 hfsdrive report                  zeigt einen Bericht, der beim Finden von Fehlern hilft
@@ -217,6 +221,50 @@ fn look_for_errors(key: &str) -> Result<(), Failure> {
     if report.has_damage() { Err(t!("The drive is damaged.", "Das Laufwerk ist beschädigt.").into()) } else { Ok(()) }
 }
 
+fn all_disks() -> Result<Vec<DiskEntry>, Failure> {
+    let (all, silent) = pipe::disks(PIPE).map_err(|_| text::no_service())?;
+    if silent > 0 {
+        eprintln!("{}", setup::not_answering());
+    }
+    Ok(all)
+}
+
+/// Erases a disk and sets it up for a Mac. Somebody has to type the word that is shown, so that it never happens by accident.
+fn format_disk(number: &str, kind: &str, label: &str, force: bool) -> Result<(), Failure> {
+    let kind = kind_of(kind).ok_or_else(usage)?;
+    let wanted: Option<u32> = number.parse().ok();
+    let missing = || t!("There is no drive with the number {number}.", "Es gibt kein Laufwerk mit der Nummer {number}.");
+    let disk = all_disks()?.into_iter().find(|d| Some(d.number) == wanted).ok_or_else(missing)?;
+    let (name, word) = (setup::name(&disk), t!("delete", "alles"));
+    println!("{name}\n    {}", setup::contents(&disk));
+    println!("{}", t!("Everything on this drive will be deleted. Type \"{word}\" to go on:", "Alles auf diesem Laufwerk wird gelöscht. Zum Fortfahren „{word}“ eingeben:"));
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != word {
+        return Err(t!("Nothing was deleted.", "Gelöscht wurde nichts.").into());
+    }
+    let setup = Setup { disk: disk.number, seen: disk.seen, kind, label: label.into(), force };
+    let end = pipe::set_up(PIPE, setup, |_| false, |_, _| true).map_err(|_| text::no_service())?;
+    Err(match end {
+        SetupEnd::Done(key) => {
+            let open = list()?.into_iter().find(|e| Some(&e.key) == key.as_ref());
+            println!("{}", open.map_or(label.into(), |e| text::name(&e)));
+            return Ok(());
+        }
+        SetupEnd::Denied => t!("Only an administrator can do this.", "Das kann nur ein Administrator."),
+        SetupEnd::InUse(n) => text::files_open(n),
+        SetupEnd::Busy => t!("A program still uses something on the drive.", "Ein Programm verwendet noch etwas auf dem Laufwerk."),
+        SetupEnd::Changed => t!("There is something else on the drive now.", "Auf dem Laufwerk ist jetzt etwas anderes."),
+        SetupEnd::Unknown => missing(),
+        SetupEnd::Refused => t!("This drive cannot be formatted.", "Dieses Laufwerk lässt sich nicht formatieren."),
+        SetupEnd::Forgetful => t!("The drive does not keep what is written to it.", "Das Laufwerk behält nicht, was darauf geschrieben wird."),
+        SetupEnd::Stopped(_) => t!("It was stopped.", "Es wurde angehalten."),
+        SetupEnd::Failed { message, empty: false } => t!("Nothing was deleted: {message}", "Gelöscht wurde nichts: {message}"),
+        SetupEnd::Failed { message, empty: true } => t!("The drive is empty now, but there was an error: {message}", "Das Laufwerk ist jetzt leer, aber es gab einen Fehler: {message}"),
+    }
+    .into())
+}
+
 fn run(args: &[&str]) -> Result<(), Failure> {
     let force = args.contains(&"--force");
     let args: Vec<&str> = args.iter().copied().filter(|a| *a != "--force").collect();
@@ -251,6 +299,20 @@ fn run(args: &[&str]) -> Result<(), Failure> {
             Ok(())
         }
         ["check", name] => look_for_errors(&find(name)?.key),
+        ["disks"] => {
+            for d in all_disks()? {
+                let note = match d.fitness {
+                    Fitness::Good => String::new(),
+                    Fitness::Locked => t!("  (write-protected)", "  (schreibgeschützt)"),
+                    Fitness::Unsuitable => t!("  (not suitable)", "  (nicht geeignet)"),
+                };
+                println!("{}  {}{note}\n    {}", d.number, setup::name(&d), setup::contents(&d));
+            }
+            Ok(())
+        }
+        ["format", number, kind, label] => format_disk(number, kind, label, force),
+        // The program next to the clock starts this with administrator rights.
+        ["allow", code] => ask(Request::Allow { code: code.into() }),
         ["unlock", name] => {
             let key = find(name)?.key;
             ask(Request::Unlock { key: key.clone(), password: read_password()? })?;

@@ -298,6 +298,17 @@ pub fn save_for_mac(folder: &Path, name: &str, count: u64, contents: &blank::Con
     save_in(folder, name, count, contents, None)
 }
 
+/// The volume on a disk that this program has set up for a Mac, without the partition table: how many blocks, and what is in them.
+pub fn formatted(size: u64, kind: hfsplus::create::Kind) -> (u64, blank::Contents) {
+    let disk = Disk::new(size / blank::SIZE as u64, blank::Contents::new());
+    let wanted = hfsplus::create::Wanted { kind, label: w("Aus Windows"), time_zone: 3600 };
+    let plan = hfsplus::create::plan(disk.size(), 512, &wanted).unwrap();
+    plan.write(&*disk, &Default::default()).unwrap();
+    let (first, count) = (plan.volume().start / blank::SIZE as u64, (plan.volume().end - plan.volume().start) / blank::SIZE as u64);
+    let inside = disk.contents().into_iter().filter(|(no, _)| (first..first + count).contains(no));
+    (count, inside.map(|(no, b)| (no - first, b)).collect())
+}
+
 /// The same with the image it comes from, if that only has parts of a very large disk.
 pub fn save_in(folder: &Path, name: &str, count: u64, contents: &blank::Contents, sparse: Option<&[u8]>) {
     check::check_from_mac(count, contents).unwrap_or_else(|e| panic!("{name}: {e}"));

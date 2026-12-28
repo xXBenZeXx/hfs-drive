@@ -444,25 +444,37 @@ pub fn apfsck_all(disks: &[(String, u64, blank::Contents)], ejected: bool) -> Re
     if disks.is_empty() {
         return Ok(());
     }
-    judge("apfsck", if ejected { "-cuw" } else { "-uw" }, |dir| {
-        for (name, count, blocks) in disks {
-            use std::io::{Seek, SeekFrom, Write};
-            assert!(*count >= 131_072, "{name} is too small for apfsck");
-            let path = dir.join(name);
-            let mut f = std::fs::File::create(&path).unwrap();
-            if cfg!(windows) {
-                // Otherwise hundreds of megabytes with zeros would be written.
-                Command::new("fsutil").args(["sparse", "setflag"]).arg(&path).output().unwrap();
-            }
-            f.set_len(count * blank::SIZE as u64).unwrap();
-            let mut list: Vec<_> = blocks.iter().collect();
-            list.sort_by_key(|b| b.0);
-            for (no, b) in list {
-                f.seek(SeekFrom::Start(no * blank::SIZE as u64)).unwrap();
-                f.write_all(&b[..]).unwrap();
-            }
-        }
-    })
+    disks.iter().for_each(|(name, count, _)| assert!(*count >= 131_072, "{name} is too small for apfsck"));
+    judge("apfsck", if ejected { "-cuw" } else { "-uw" }, |dir| disks.iter().for_each(|d| save_sparse(dir, d)))
+}
+
+/// Large HFS+ volumes that are almost empty, see [`fsck_all`].
+pub fn fsck_large(disks: &[(String, u64, blank::Contents)]) -> Result<(), String> {
+    judge("fsck.hfsplus", "-fn", |dir| disks.iter().for_each(|d| save_sparse(dir, d)))
+}
+
+/// Checks the partition tables of whole disks with a program from Linux.
+pub fn sgdisk_all(disks: &[(String, u64, blank::Contents)]) -> Result<(), String> {
+    // It never fails, but it says so if there are no problems.
+    judge("sgdisk", r#"-v "{}" | grep -q "No problems found" && true"#, |dir| disks.iter().for_each(|d| save_sparse(dir, d)))
+}
+
+/// Writes only what is on a disk.
+fn save_sparse(dir: &std::path::Path, (name, count, blocks): &(String, u64, blank::Contents)) {
+    use std::io::{Seek, SeekFrom, Write};
+    let path = dir.join(name);
+    let mut f = std::fs::File::create(&path).unwrap();
+    if cfg!(windows) {
+        // Otherwise hundreds of megabytes with zeros would be written.
+        Command::new("fsutil").args(["sparse", "setflag"]).arg(&path).output().unwrap();
+    }
+    f.set_len(count * blank::SIZE as u64).unwrap();
+    let mut list: Vec<_> = blocks.iter().collect();
+    list.sort_by_key(|b| b.0);
+    for (no, b) in list {
+        f.seek(SeekFrom::Start(no * blank::SIZE as u64)).unwrap();
+        f.write_all(&b[..]).unwrap();
+    }
 }
 
 /// Lets a program look at all files that `fill` puts into a folder.

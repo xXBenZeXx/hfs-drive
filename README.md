@@ -21,7 +21,7 @@ An open source alternative to MacDrive, and to HFS+ for Windows and APFS for Win
 
 **Writing to APFS is experimental.** A mistake could destroy everything on the drive. Only allow it if there is a copy of all files somewhere else.
 
-Time Machine backups and startup disks with APFS can be read, but not changed. Mac apps do not run on Windows. HFS Drive cannot format or repair drives.
+Time Machine backups and startup disks with APFS can be read, but not changed. Mac apps do not run on Windows. HFS Drive cannot repair drives.
 
 ## Install
 
@@ -46,6 +46,7 @@ All commands are in the menu of the HFS Drive symbol next to the clock. If you d
 3. **Check drive:** Choose "Check drive" to find out whether the list of files is damaged. This changes nothing on the drive.
 4. **Change files:** Choose "Allow writing". Until then, nothing on the drive can be changed. Have a backup of important files first.
 5. **Unplug:** Always choose "Eject" first.
+6. **Format for Mac:** Choose "Format a drive for Mac" to set up a USB drive or an SD card for a Mac. This deletes everything on it. More in the [details](DETAILS.md#formatting-a-drive).
 
 **Disk images:** Double-click a `.dmg` file. If Windows asks which program to use, choose HFS Drive.
 

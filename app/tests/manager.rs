@@ -5,19 +5,20 @@
 mod support;
 
 use hfsdrive::disk::{Change, DiskInfo, Watch};
-use hfsdrive::manager::{Manager, Source};
+use hfsdrive::manager::{Erase, Manager, Source};
 use hfsdrive::pipe;
-use hfsdrive::protocol::{CheckEnd, Entry, Notice, Password, Problem, Reply, Request, Snapshot, State};
+use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, Notice, Password, Problem, Reply, Request, Setup, SetupEnd, Snapshot, State};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
 use hfsplus::check::{Problem as Error, Report};
+use hfsplus::create::Kind;
 use hfsplus::device::{BlockDevice, SubDevice};
 use hfsplus::partition::{Content, Partition, scan};
 use hfsplus::volume::{ReadOnly, Volume};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use support::corestorage::{self, Plan};
@@ -40,6 +41,12 @@ struct Fake {
     /// Windows still needs another part of the disk.
     busy: AtomicBool,
     switched_off: AtomicBool,
+    /// Another program uses something on it.
+    in_use: AtomicBool,
+    /// Every write takes a moment.
+    slow: AtomicBool,
+    /// How often somebody has put in another card.
+    changes: AtomicU32,
     listener: Mutex<Option<Arc<Listener>>>,
     /// Volumes for which Windows was asked to take back useless letters, for every time.
     useless_letters: Mutex<Vec<Vec<(u64, u64)>>>,
@@ -57,6 +64,9 @@ impl Fake {
             protected: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             switched_off: AtomicBool::new(false),
+            in_use: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
+            changes: AtomicU32::new(1),
             listener: Mutex::new(None),
             useless_letters: Mutex::default(),
         })
@@ -97,7 +107,7 @@ struct Connection(Arc<Fake>);
 
 impl Source for Connection {
     fn info(&self) -> DiskInfo {
-        DiskInfo { name: "Fake Disk".into(), external: self.0.external, removable_media: self.0.removable_media, image: None }
+        DiskInfo { name: "Fake Disk".into(), external: self.0.external, removable_media: self.0.removable_media, erasable: self.0.external, image: None }
     }
     fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         match &*self.0.media.lock().unwrap() {
@@ -126,6 +136,45 @@ impl Source for Connection {
         self.0.useless_letters.lock().unwrap().push(volumes.to_vec());
         false
     }
+    fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
+        Ok(vec![(Some('Q'), "Windows".into()), (None, "EFI".into())])
+    }
+    fn media_changes(&self) -> u32 {
+        self.0.changes.load(Ordering::Relaxed)
+    }
+    fn begin_erase(&self) -> io::Result<Box<dyn Erase>> {
+        if self.0.in_use.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        Ok(Box::new(Slow(self.open(true)?, self.0.slow.load(Ordering::Relaxed))))
+    }
+}
+
+struct Slow(Arc<dyn BlockDevice>, bool);
+
+impl BlockDevice for Slow {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn sector_size(&self) -> u32 {
+        self.0.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if self.1 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        self.0.write_at(offset, buf)
+    }
+}
+
+impl Erase for Slow {
+    fn device(&self) -> &dyn BlockDevice {
+        self
+    }
+    fn finish(self: Box<Self>) {}
 }
 
 /// Drive letters for tests that run at the same time. Each one gets three, or has to wait.
@@ -367,10 +416,10 @@ fn with_volumes(wanted: &[Wanted]) -> Arc<Fake> {
 
 fn apfs_in_order(disk: &Fake) {
     let data = disk.medium().snapshot();
-    let start = scan(&*disk.medium()).unwrap().iter().find(|p| p.content == Content::Apfs).unwrap().offset as usize;
+    let part = scan(&*disk.medium()).unwrap().into_iter().find(|p| p.content == Content::Apfs).unwrap();
     let mut contents = Contents::new();
-    store(&mut contents, 0, &data[start..start + APFS_BLOCKS * SIZE]);
-    check::check(APFS_BLOCKS as u64, &contents).unwrap_or_else(|e| panic!("{e}"));
+    store(&mut contents, 0, &data[part.offset as usize..(part.offset + part.len) as usize]);
+    check::check(part.len / SIZE as u64, &contents).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The volumes of a container share their space, no matter which of them can be changed.
@@ -1927,4 +1976,199 @@ fn a_check_through_the_pipe() {
     let CheckEnd::Done(there) = pipe::check(&name, &all[0].key, |_, _| true).unwrap() else { panic!() };
     assert!(there == here && here.has_damage(), "{here:?}");
     assert!(here.problems.values().any(|f| f.names.iter().any(|n| n.starts_with("\\Fotos"))), "{here:?}");
+}
+
+// ---- setting up a disk for a Mac ----
+
+fn setup(d: &DiskEntry, kind: Kind, label: &str) -> Setup {
+    Setup { disk: d.number, seen: d.seen.clone(), kind, label: label.into(), force: false }
+}
+
+#[track_caller]
+fn only_disk(c: &Computer) -> DiskEntry {
+    let (mut all, silent) = c.manager.disks(Duration::from_secs(10));
+    assert_eq!((all.len(), silent), (1, 0), "{all:?}");
+    all.remove(0)
+}
+
+/// What somebody has formatted can be used at once, whatever was on the disk before.
+#[test]
+fn setting_up_a_disk() {
+    let disk = Fake::new(image("journaled"));
+    let c = Computer::new();
+    c.plug_in(&disk);
+    let old = c.drives(1).remove(0);
+    let mut seen = Vec::new();
+    for (kind, label) in [(Kind::HfsPlus, "Größe 1"), (Kind::Apfs, "日本"), (Kind::Apfs, "Noch einmal"), (Kind::HfsPlus, "Zurück")] {
+        let d = only_disk(&c);
+        let before = c.manager.board().snapshot().entries.remove(0);
+        assert_eq!((d.name.as_str(), d.size, d.fitness), ("Fake Disk", 64 << 20, Fitness::Good));
+        assert_eq!(d.volumes, [(before.letter, before.label.clone()), (Some('Q'), "Windows".into())]);
+        assert!(!seen.contains(&d.seen), "every state of the disk is another one");
+        seen.push(d.seen.clone());
+        let mut last = (0, 0);
+        let end = c.manager.set_up(setup(&d, kind, label), |done, all| { last = (done, all); true });
+        let SetupEnd::Done(Some(key)) = end else { panic!("{end:?}") };
+        let e = c.manager.board().snapshot().entries.remove(0);
+        assert_eq!((&e.key, e.label.as_str(), e.state, e.write, e.apfs), (&key, label, State::Ready(None), true, kind == Kind::Apfs));
+        assert!(!root(&e).join("Dokumente").exists() && fs::read_dir(root(&e)).unwrap().next().is_none());
+        for n in 0..20 {
+            fs::write(root(&e).join(format!("Datei {n}.txt")), vec![n; 50_000]).unwrap();
+        }
+        // Only looking at it or using it changes nothing about what the user has seen.
+        assert_eq!(only_disk(&c).seen, only_disk(&c).seen);
+        assert_eq!(c.manager.eject(&key, false), Reply::Done);
+        if kind == Kind::HfsPlus {
+            disk.check();
+        } else {
+            apfs_in_order(&disk);
+        }
+        assert_eq!(c.manager.open(&key), Reply::Done);
+        let e = c.drives(1).remove(0);
+        assert!((0..20).all(|n| fs::read(root(&e).join(format!("Datei {n}.txt"))).unwrap() == vec![n; 50_000]));
+    }
+    assert_ne!(old.label, "Zurück");
+    assert_eq!(c.manager.board().snapshot().notices, []);
+}
+
+/// If anything is not as it should be, not a single byte on the disk may change.
+#[test]
+fn disks_that_must_not_be_erased() {
+    let data = image("special");
+    let refused = |disk: &Arc<Fake>, c: &Computer, s: Setup, expected: SetupEnd| {
+        // Ejecting the volume notes that this has happened.
+        assert_eq!(c.manager.set_up(s, |_, _| true), expected);
+        let now = disk.medium().snapshot();
+        assert!(now == data, "{expected:?}: something was written");
+    };
+    // Inside of the computer.
+    let (disk, c) = (Fake::with(data.clone(), false, false), Computer::new());
+    c.plug_in(&disk);
+    let number: u32 = c.drives(1)[0].key.split('.').next().unwrap().parse().unwrap();
+    assert_eq!(c.manager.disks(Duration::from_secs(10)), (Vec::new(), 0));
+    let blind = Setup { disk: number, seen: String::new(), kind: Kind::Apfs, label: "Weg".into(), force: true };
+    refused(&disk, &c, blind.clone(), SetupEnd::Refused);
+    refused(&disk, &c, Setup { disk: 77, ..blind }, SetupEnd::Unknown);
+    drop(c);
+
+    let (disk, c) = (Fake::with(data.clone(), true, true), Computer::new());
+    c.plug_in(&disk);
+    c.drives(1);
+    let d = only_disk(&c);
+    // A name that cannot be.
+    let end = c.manager.set_up(setup(&d, Kind::HfsPlus, "a/b"), |_, _| true);
+    assert!(matches!(end, SetupEnd::Failed { empty: false, .. }), "{end:?}");
+    // The switch on the card.
+    disk.protected.store(true, Ordering::Relaxed);
+    assert_eq!(only_disk(&c).fitness, Fitness::Locked);
+    refused(&disk, &c, setup(&d, Kind::Apfs, "Weg"), SetupEnd::Refused);
+    disk.protected.store(false, Ordering::Relaxed);
+    // Another program uses it. After that, the old volume is there again.
+    disk.in_use.store(true, Ordering::Relaxed);
+    refused(&disk, &c, setup(&d, Kind::Apfs, "Weg"), SetupEnd::Busy);
+    disk.in_use.store(false, Ordering::Relaxed);
+    let e = c.drives(1).remove(0);
+    // A file on it is open.
+    let file = fs::File::open(fs::read_dir(root(&e)).unwrap().map(|f| f.unwrap().path()).find(|p| p.is_file()).unwrap()).unwrap();
+    refused(&disk, &c, setup(&d, Kind::Apfs, "Weg"), SetupEnd::InUse(1));
+    drop(file);
+    // Somebody has put another card into the reader.
+    let other = image("journaled");
+    *disk.media.lock().unwrap() = Some(MemDevice::new(other.clone()));
+    assert_eq!(c.manager.set_up(setup(&d, Kind::Apfs, "Weg"), |_, _| true), SetupEnd::Changed);
+    assert!(disk.medium().snapshot() == other);
+    // Cards that were made from the same image look the same, but Windows has noticed the change.
+    *disk.media.lock().unwrap() = Some(MemDevice::new(data.clone()));
+    disk.changes.store(2, Ordering::Relaxed);
+    refused(&disk, &c, setup(&d, Kind::Apfs, "Weg"), SetupEnd::Changed);
+    // Several disks that Windows uses as one.
+    let spaces = [0x8F, 0xAF, 0x5C, 0xE7, 0x80, 0xF6, 0xEE, 0x4C, 0xAF, 0xA3, 0xB0, 0x01, 0xE5, 0x6E, 0xFC, 0x2D];
+    let mut pool = gpt(512, &[(APFS, &vec![0; 70 << 20])]);
+    let entries = 1024;
+    pool[entries..entries + 16].copy_from_slice(&spaces);
+    *disk.media.lock().unwrap() = Some(MemDevice::new(pool));
+    assert_eq!(c.manager.disks(Duration::from_secs(10)), (Vec::new(), 0));
+    *disk.media.lock().unwrap() = None;
+    assert_eq!(c.manager.set_up(setup(&d, Kind::Apfs, "Weg"), |_, _| true), SetupEnd::Refused);
+    drop(c);
+
+    // Nothing can be read from it. It must not be missing in the list without a word.
+    let (silent, c) = (Fake::new(image("journaled")), Computer::new());
+    silent.medium().broken.store(true, Ordering::Relaxed);
+    c.plug_in(&silent);
+    assert_eq!(c.manager.disks(Duration::from_secs(20)), (Vec::new(), 1));
+    drop(c);
+
+    let (small, c) = (Fake::new(image("tiny")), Computer::new());
+    c.plug_in(&small);
+    c.drives(1);
+    let d = only_disk(&c);
+    assert_eq!(d.fitness, Fitness::Unsuitable);
+    assert_eq!(c.manager.set_up(setup(&d, Kind::HfsPlus, "Weg"), |_, _| true), SetupEnd::Refused);
+    assert!(small.medium().snapshot() == image("tiny"));
+}
+
+/// Files that are open only matter until the user says so.
+#[test]
+fn setting_up_a_disk_in_use() {
+    let (disk, c) = (Fake::new(image("special")), Computer::new());
+    c.plug_in(&disk);
+    let e = c.drives(1).remove(0);
+    let path = fs::read_dir(root(&e)).unwrap().map(|f| f.unwrap().path()).find(|p| p.is_file()).unwrap();
+    let file = fs::File::open(path).unwrap();
+    let d = only_disk(&c);
+    assert_eq!(c.manager.set_up(setup(&d, Kind::HfsPlus, "Neu"), |_, _| true), SetupEnd::InUse(1));
+    assert!(matches!(c.manager.set_up(Setup { force: true, ..setup(&d, Kind::HfsPlus, "Neu") }, |_, _| true), SetupEnd::Done(Some(_))));
+    drop(file);
+    assert_eq!(c.drives(1)[0].label, "Neu");
+}
+
+#[test]
+fn setting_up_a_disk_through_the_pipe() {
+    let (disk, c) = (Fake::new(image("journaled")), Computer::new());
+    c.plug_in(&disk);
+    c.drives(1);
+    let names = [false, true].map(|is_careful| {
+        let name = format!("\\\\.\\pipe\\HfsDriveSetupTest{}-{is_careful}", std::process::id());
+        std::thread::spawn({
+            let (manager, name) = (c.manager.clone(), name.clone());
+            move || pipe::serve_with(manager, &name, is_careful)
+        });
+        let start = Instant::now();
+        while let Err(e) = pipe::list(&name) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{e}");
+        }
+        name
+    });
+    let d = pipe::disks(&names[0]).unwrap().0.remove(0);
+    assert_eq!(d, only_disk(&c));
+    // Nobody but an administrator can erase a disk of the whole computer, not even with the code.
+    let before = disk.medium().snapshot();
+    let mut answers = Vec::new();
+    let allow = |code: &str| {
+        assert_eq!(code.len(), 32);
+        for code in [code, "1234", ""] {
+            answers.push(pipe::ask(&names[1], &Request::Allow { code: code.into() }).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        false
+    };
+    assert_eq!(pipe::set_up(&names[1], setup(&d, Kind::Apfs, "Weg"), allow, |_, _| true).unwrap(), SetupEnd::Denied);
+    assert_eq!(answers, [Reply::NeedsAdmin, Reply::NeedsAdmin, Reply::NeedsAdmin]);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(disk.medium().snapshot() == before);
+
+    // The user stops it in the middle. Then the disk is empty, and everybody knows that.
+    disk.slow.store(true, Ordering::Relaxed);
+    let mut told = 0;
+    let end = pipe::set_up(&names[0], setup(&d, Kind::HfsPlus, "Neu"), |_| panic!(), |done, _| { told += u32::from(done > 0); told < 2 });
+    assert_eq!(end.unwrap(), SetupEnd::Stopped(true));
+    c.wait("no drives", |s| s.entries.is_empty());
+    assert!(scan(&*disk.medium()).unwrap().is_empty());
+    // The next attempt works.
+    disk.slow.store(false, Ordering::Relaxed);
+    let d = pipe::disks(&names[0]).unwrap().0.remove(0);
+    let end = pipe::set_up(&names[0], setup(&d, Kind::HfsPlus, "Größe 1"), |_| panic!(), |_, _| true).unwrap();
+    assert!(matches!(end, SetupEnd::Done(Some(_))), "{end:?}");
+    assert_eq!(c.drives(1)[0].label, "Größe 1");
 }

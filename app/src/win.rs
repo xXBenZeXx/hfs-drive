@@ -11,6 +11,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Time::*;
 use windows_sys::Win32::System::WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime};
 use windows_sys::core::{GUID, HRESULT};
@@ -32,6 +33,25 @@ pub fn utc_of_local(local: u64) -> u64 {
             && SystemTimeToFileTime(&utc, &mut to) != 0
     };
     if done { u64::from(to.dwHighDateTime) << 32 | u64::from(to.dwLowDateTime) } else { local }
+}
+
+/// Seconds between the time at this place and that in Greenwich.
+pub fn time_zone() -> i32 {
+    // Any moment will do, but it has to be summer or winter as it is now.
+    let (mut now, mut asked) = (FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }, 0);
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    let now = u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime);
+    for _ in 0..2 {
+        // The first answer is about an hour that may still be in the other half of the year.
+        asked = now as i64 - utc_of_local((now as i64 + asked) as u64) as i64 + asked;
+    }
+    (asked / 10_000_000) as i32
+}
+
+/// The bytes of a number like {E75CAF8F-…} in the order in which people write it. On disk, some of them are the other way round.
+pub fn guid_bytes(b: [u8; 16]) -> [u8; 16] {
+    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    ORDER.map(|i| b[i])
 }
 
 /// Text up to the first zero.

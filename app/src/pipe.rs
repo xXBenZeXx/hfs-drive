@@ -1,12 +1,16 @@
 //! The connection between the background service and the programs of the users.
 
 use crate::manager::Manager;
-use crate::protocol::{CheckEnd, CheckLines, CheckNews, LONGEST_REQUEST, Reply, Request, Snapshot, encode_lines};
+use crate::protocol::{
+    CheckEnd, CheckLines, CheckNews, DiskEntry, LONGEST_REQUEST, Reply, Request, Setup, SetupEnd, SetupNews, Snapshot, encode_lines,
+};
 use crate::win::{self, Owned, wide};
+use std::collections::BTreeMap;
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
@@ -26,6 +30,8 @@ const MOST_CONNECTIONS: usize = 100;
 const HEARTBEAT: Duration = Duration::from_secs(30);
 /// Time for all disks to describe themselves. One with bad spots can be slow.
 const PATIENCE: Duration = Duration::from_secs(15);
+/// How long an administrator has time to allow something.
+const TIME_TO_ALLOW: Duration = Duration::from_secs(180);
 
 fn offer(name: &str, first: bool) -> io::Result<Owned> {
     unsafe {
@@ -55,6 +61,12 @@ fn offer(name: &str, first: bool) -> io::Result<Owned> {
 
 /// Answers requests until the program ends.
 pub fn serve(manager: Arc<Manager>, name: &str) {
+    let is_careful = manager.is_for_everyone();
+    serve_with(manager, name, is_careful)
+}
+
+/// The same. If it `is_careful`, an administrator has to allow it before a disk is erased.
+pub fn serve_with(manager: Arc<Manager>, name: &str, is_careful: bool) {
     static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
     let mut first = true;
     loop {
@@ -75,7 +87,7 @@ pub fn serve(manager: Arc<Manager>, name: &str) {
         let manager = manager.clone();
         let thread = std::thread::Builder::new().name("connection".into()).spawn(move || {
             // An error only means that the other side is gone.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&pipe, &manager)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&pipe, &manager, is_careful)));
             CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
         });
         if thread.is_err() {
@@ -84,7 +96,7 @@ pub fn serve(manager: Arc<Manager>, name: &str) {
     }
 }
 
-fn answer(pipe: &Owned, m: &Manager) -> io::Result<()> {
+fn answer(pipe: &Owned, m: &Manager, is_careful: bool) -> io::Result<()> {
     let mut lines = Lines::default();
     let Some(request) = Request::decode(&lines.next(pipe, LONGEST_REQUEST)?) else { return Ok(()) };
     let reply = match request {
@@ -110,6 +122,25 @@ fn answer(pipe: &Owned, m: &Manager) -> io::Result<()> {
             send(pipe, &CheckNews::End(end).encode())?;
             return finish(pipe);
         }
+        Request::Disks => {
+            let (all, silent) = m.disks(PATIENCE);
+            send(pipe, &DiskEntry::encode_all(&all, silent))?;
+            return finish(pipe);
+        }
+        Request::Setup(setup) => {
+            // If it says anything, that means it does not want to go on, but it still wants to know how that ends.
+            let mut tell = |done, all| send(pipe, &SetupNews::Progress(done, all).encode()).is_ok() && !wants_something(pipe);
+            let is_allowed = !is_careful || is_admin(pipe) || wait_for_permission(pipe, &mut tell)?;
+            let end = if is_allowed { m.set_up(setup, tell) } else { SetupEnd::Denied };
+            send(pipe, &SetupNews::End(end).encode())?;
+            return finish(pipe);
+        }
+        // Only an administrator who has seen the code can know it.
+        Request::Allow { code } => match is_admin(pipe).then(|| waiting().remove(&code)) {
+            None => Reply::NeedsAdmin,
+            Some(Some(waits)) if waits.send(()).is_ok() => Reply::Done,
+            Some(_) => Reply::Unknown,
+        },
         Request::Eject { key, force } => m.eject(&key, force),
         Request::Open { key } => m.open(&key),
         Request::Write { key, on, force } => m.set_write(&key, on, force, is_admin(pipe)),
@@ -117,6 +148,43 @@ fn answer(pipe: &Owned, m: &Manager) -> io::Result<()> {
     };
     send(pipe, &(reply.encode() + "\n"))?;
     finish(pipe)
+}
+
+/// Requests that an administrator has to allow, by their codes.
+fn waiting() -> MutexGuard<'static, BTreeMap<String, Sender<()>>> {
+    static WAITING: Mutex<BTreeMap<String, Sender<()>>> = Mutex::new(BTreeMap::new());
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the other side has sent something else after its request.
+fn wants_something(pipe: &Owned) -> bool {
+    let mut n = 0;
+    let known = unsafe { PeekNamedPipe(pipe.0, null_mut(), 0, null_mut(), &mut n, null_mut()) } != 0;
+    !known || n > 0
+}
+
+/// Asks for an administrator. Returns whether there was one in time, and ends as soon as nobody waits for the result any more.
+fn wait_for_permission(pipe: &Owned, tell: &mut impl FnMut(u64, u64) -> bool) -> io::Result<bool> {
+    let code: String = hfsplus::create::new_id().iter().map(|b| format!("{b:02x}")).collect();
+    let (allow, allowed) = mpsc::channel();
+    waiting().insert(code.clone(), allow);
+    struct Forget<'a>(&'a str);
+    impl Drop for Forget<'_> {
+        fn drop(&mut self) {
+            waiting().remove(self.0);
+        }
+    }
+    let _forget = Forget(&code);
+    send(pipe, &SetupNews::Permission(code.clone()).encode())?;
+    let end = Instant::now() + TIME_TO_ALLOW;
+    while Instant::now() < end {
+        match allowed.recv_timeout(Duration::from_millis(500)) {
+            Ok(()) => return Ok(true),
+            Err(RecvTimeoutError::Timeout) if tell(0, 0) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(false)
 }
 
 /// Waits until the other side has read everything.
@@ -279,6 +347,44 @@ pub fn check(name: &str, key: &str, mut tell: impl FnMut(u64, u64) -> bool) -> i
             Some(CheckNews::Progress(done, all)) if !tell(done, all) => return Ok(CheckEnd::Stopped),
             Some(CheckNews::End(end)) => return Ok(end),
             _ => {}
+        }
+    }
+}
+
+/// All disks that can be erased, and how many others do not answer.
+pub fn disks(name: &str) -> io::Result<(Vec<DiskEntry>, usize)> {
+    let mut c = Client::connect(name, &Request::Disks)?;
+    let mut out = Default::default();
+    loop {
+        let line = c.lines.next(&c.pipe, 1 << 16)?;
+        if line.is_empty() {
+            return Ok(out);
+        }
+        DiskEntry::add_line(&mut out, &line);
+    }
+}
+
+/// Erases a disk and sets it up for a Mac. If an administrator is needed, `allow` gets the code for [`Request::Allow`] and returns
+/// whether it was allowed. `tell` is the same as for [`check`].
+pub fn set_up(name: &str, setup: Setup, allow: impl FnOnce(&str) -> bool, mut tell: impl FnMut(u64, u64) -> bool) -> io::Result<SetupEnd> {
+    let mut c = Client::connect(name, &Request::Setup(setup))?;
+    let (mut allow, mut is_wanted) = (Some(allow), true);
+    loop {
+        match SetupNews::decode(&c.lines.next(&c.pipe, 1 << 16)?) {
+            Some(SetupNews::Permission(code)) => {
+                if !allow.take().is_some_and(|f| f(&code)) {
+                    return Ok(SetupEnd::Denied);
+                }
+            }
+            Some(SetupNews::Progress(done, all)) => {
+                if is_wanted && !tell(done, all) {
+                    // The service stops and says how far it was.
+                    is_wanted = false;
+                    send(&c.pipe, "stop\n")?;
+                }
+            }
+            Some(SetupNews::End(end)) => return Ok(end),
+            None => {}
         }
     }
 }

@@ -3,15 +3,18 @@
 //! Every disk has its own thread. Old disks can take minutes to answer when they have bad
 //! spots, and the others must not have to wait for them.
 
+use crate::copy::Awake;
 use crate::disk::{self, Change, DiskInfo, Watch};
 use crate::drive::Drive;
 use crate::mountmgr;
-use crate::protocol::{CheckEnd, Entry, Notice, Password, Problem, Reply, Snapshot, State};
+use crate::protocol::{CheckEnd, DiskEntry, Entry, Fitness, Notice, Password, Problem, Reply, Setup, SetupEnd, Snapshot, State};
 use crate::settings::Settings;
+use crate::win;
 use crate::winfsp::Api;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::check::{Check, Ended, Progress};
+use hfsplus::create::{self, Wanted};
 use hfsplus::crypt::Key;
 use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
@@ -19,13 +22,14 @@ use hfsplus::image::Image;
 use hfsplus::partition::{self, Content, Partition, Scheme};
 use hfsplus::rescue::Searching;
 use hfsplus::volume::ReadOnly;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
@@ -93,6 +97,45 @@ pub trait Source: Send + 'static {
     fn remove_useless_letters(&self, _volumes: &[(u64, u64)]) -> bool {
         false
     }
+    /// Letters and names of what Windows can read on it.
+    fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
+        Ok(Vec::new())
+    }
+    /// See [`disk::media_changes`].
+    fn media_changes(&self) -> u32 {
+        0
+    }
+    /// Whether the computer cannot do without it, see [`disk::is_needed`].
+    fn is_needed(&self) -> bool {
+        false
+    }
+    /// Takes the disk away from everybody else, so that all of it can be written.
+    fn begin_erase(&self) -> io::Result<Box<dyn Erase>> {
+        Ok(Box::new(self.open(true)?))
+    }
+}
+
+/// A disk that nobody else can use at the moment.
+pub trait Erase {
+    fn device(&self) -> &dyn BlockDevice;
+    /// Everybody can use it again, and hears that there is something else on it.
+    fn finish(self: Box<Self>);
+}
+
+impl Erase for Arc<dyn BlockDevice> {
+    fn device(&self) -> &dyn BlockDevice {
+        &**self
+    }
+    fn finish(self: Box<Self>) {}
+}
+
+impl Erase for disk::Erasing {
+    fn device(&self) -> &dyn BlockDevice {
+        disk::Erasing::device(self)
+    }
+    fn finish(self: Box<Self>) {
+        disk::Erasing::finish(*self)
+    }
 }
 
 struct Physical(String);
@@ -118,6 +161,19 @@ impl Source for Physical {
     }
     fn remove_useless_letters(&self, volumes: &[(u64, u64)]) -> bool {
         disk::remove_useless_letters(&self.0, volumes)
+    }
+    fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
+        let all = disk::volumes(&self.0)?.into_iter();
+        Ok(all.filter(|v| v.is_known || v.letter.is_some()).map(|v| (v.letter, v.label)).collect())
+    }
+    fn media_changes(&self) -> u32 {
+        disk::media_changes(&self.0)
+    }
+    fn is_needed(&self) -> bool {
+        disk::is_needed(&self.0)
+    }
+    fn begin_erase(&self) -> io::Result<Box<dyn Erase>> {
+        Ok(Box::new(disk::begin_erase(&self.0)?))
     }
 }
 
@@ -174,7 +230,7 @@ pub struct FakeDisk(pub PathBuf);
 
 impl Source for FakeDisk {
     fn info(&self) -> DiskInfo {
-        DiskInfo { name: "Image".into(), external: true, ..DiskInfo::default() }
+        DiskInfo { name: "Image".into(), external: true, erasable: true, ..DiskInfo::default() }
     }
     fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         Ok(Arc::new(FileDevice::open(&self.0, write)?))
@@ -298,6 +354,9 @@ enum Message {
     Check { key: String, reply: Sender<Result<Begun, CheckEnd>> },
     /// A check is done. The answer is whether the result means anything.
     Checked { key: String, about: Checked, has_damage: bool, reply: Sender<bool> },
+    /// Asks what is on the disk, if it can be erased. An error means that it could, but nobody knows what is on it.
+    Look(Sender<io::Result<Option<DiskEntry>>>),
+    Setup { setup: Setup, progress: Arc<Progress>, reply: Sender<SetupEnd> },
 }
 
 /// A check that can begin.
@@ -497,6 +556,15 @@ impl Worker {
                     let is_valid = self.on_result(&key, &about, has_damage);
                     self.publish();
                     let _ = reply.send(is_valid);
+                }
+                Ok(Message::Look(reply)) => {
+                    let _ = reply.send(self.look());
+                }
+                Ok(Message::Setup { setup, progress, reply }) => {
+                    let end = self.set_up(&setup, &progress);
+                    crate::log!("disk {} was going to be set up as {:?}: {end:?}", self.number, setup.kind);
+                    self.publish();
+                    let _ = reply.send(end);
                 }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     for i in 0..self.slots.len() {
@@ -1113,6 +1181,117 @@ impl Worker {
         }
     }
 
+    /// What the user has to know before the disk is erased. Nothing if that is out of the question.
+    fn look(&self) -> io::Result<Option<DiskEntry>> {
+        let i = &self.info;
+        if !i.erasable || i.image.is_some() || i.removable_media && !self.source.has_media() || self.source.is_needed() {
+            return Ok(None);
+        }
+        let dev = self.source.open(false)?;
+        // Several disks that Windows uses as one. It would not even show that there is something on them.
+        const STORAGE_SPACES: [u8; 16] = 0xE75CAF8F_F680_4CEE_AFA3_B001E56EFC2D_u128.to_be_bytes();
+        let kind = |p: &Partition| win::guid_bytes(p.mark.get(..16)?.try_into().ok()?).eq(&STORAGE_SPACES).then_some(());
+        if partition::scan(&*dev)?.iter().any(|p| kind(p).is_some()) {
+            return Ok(None);
+        }
+        let fitness = match (self.source.is_write_protected(), create::is_possible(dev.size(), dev.sector_size())) {
+            (true, _) => Fitness::Locked,
+            (_, false) => Fitness::Unsuitable,
+            _ => Fitness::Good,
+        };
+        let mut volumes: Vec<(Option<char>, String)> = self.slots.iter().map(|s| (s.entry.letter, s.entry.label.clone())).collect();
+        // Nobody would miss the small partition for starting a computer.
+        volumes.extend(self.source.volumes()?.into_iter().filter(|v| v.0.is_some() || v.1.trim() != "EFI"));
+        Ok(Some(DiskEntry { number: self.number, name: i.name.clone(), size: dev.size(), seen: self.seen(&*dev)?, fitness, volumes }))
+    }
+
+    /// See [`DiskEntry::seen`].
+    fn seen(&self, dev: &dyn BlockDevice) -> io::Result<String> {
+        Ok(format!("{}-{:x}", traits_of(dev)?, self.source.media_changes()))
+    }
+
+    /// Erases the whole disk and sets it up for a Mac. Until the disk is locked, nothing happens to it.
+    fn set_up(&mut self, setup: &Setup, progress: &Progress) -> SetupEnd {
+        let failed = |message: String, empty: bool| SetupEnd::Failed { message, empty };
+        let _awake = Awake::new();
+        let now = match self.look() {
+            Ok(Some(now)) => now,
+            Ok(None) => return SetupEnd::Refused,
+            Err(e) => return failed(e.to_string(), false),
+        };
+        if now.seen != setup.seen {
+            return SetupEnd::Changed;
+        }
+        if now.fitness != Fitness::Good {
+            return SetupEnd::Refused;
+        }
+        let wanted = Wanted { kind: setup.kind, label: setup.label.encode_utf16().collect(), time_zone: win::time_zone() };
+        let sector = match self.source.open(false) {
+            Ok(dev) => dev.sector_size(),
+            Err(e) => return failed(e.to_string(), false),
+        };
+        let plan = match guarded(|| create::plan(now.size, sector, &wanted)) {
+            Ok(plan) => plan,
+            Err(e) => return failed(e.to_string(), false),
+        };
+        let all: Vec<usize> = (0..self.slots.len()).collect();
+        let n = if setup.force { 0 } else { self.files_in_use_for_long(&all) };
+        if n > 0 {
+            return SetupEnd::InUse(n);
+        }
+        // Whatever could not be saved is going to be erased anyway, unless that does not happen.
+        let unsaved: Vec<String> = all.into_iter().filter_map(|i| self.unmount(i).is_err().then(|| self.slots[i].entry.label.clone())).collect();
+        self.publish();
+        let begun = self.source.begin_erase().and_then(|e| match self.seen(e.device())? {
+            seen if seen == setup.seen => Ok(e),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        });
+        let erasing = match begun {
+            Ok(e) => e,
+            Err(e) => {
+                unsaved.iter().for_each(|label| self.shared.board.notice(Notice::LostData, label));
+                self.search();
+                return match e.kind() {
+                    io::ErrorKind::ResourceBusy => SetupEnd::Busy,
+                    io::ErrorKind::InvalidData => SetupEnd::Changed,
+                    io::ErrorKind::PermissionDenied => SetupEnd::Refused,
+                    _ => failed(e.to_string(), false),
+                };
+            }
+        };
+        crate::log!("disk {} is being erased", self.number);
+        self.slots.clear();
+        self.publish();
+        let result = catch_unwind(AssertUnwindSafe(|| plan.write(erasing.device(), progress)));
+        // If not even the first change was possible, everything is still there.
+        let is_empty = progress.now().0 > 0 || self.seen(erasing.device()).is_ok_and(|s| s != setup.seen);
+        erasing.finish();
+        // A new drive that can only be read would be of no use to anybody.
+        if let (Ok(Ok(())), Some(settings), Ok(id)) = (&result, &self.shared.settings, self.id_of_only_volume()) {
+            settings.set_write(&id, true);
+        }
+        self.search();
+        match result {
+            Ok(Ok(())) => SetupEnd::Done(self.slots.iter().find(|s| s.drive.is_some()).map(|s| s.entry.key.clone())),
+            Ok(Err(create::Ended::Stopped)) => SetupEnd::Stopped(progress.now().0 > 0),
+            Ok(Err(create::Ended::Forgetful)) => SetupEnd::Forgetful,
+            Ok(Err(create::Ended::Failed(e))) => failed(e.to_string(), is_empty),
+            Err(_) => failed("unexpected error".into(), is_empty),
+        }
+    }
+
+    /// The name for the settings of the volume on a disk that was just set up.
+    fn id_of_only_volume(&self) -> Result<String, Error> {
+        let part = self.partitions()?.into_iter().find(|p| p.content.is_readable()).ok_or(Error::NotFound)?;
+        guarded(|| {
+            if Container::is_in(&part) {
+                return Ok(self.container(&part)?.open_volume(0, None, false)?.id());
+            }
+            let dev = Arc::new(SubDevice::new(self.source.open(false)?, part.offset, part.len));
+            Ok(FileSystem::open_volume(dev, false)?.id())
+        })
+    }
+
     fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {
         let Some(i) = self.slot(key) else { return Reply::Unknown };
         let Some(id) = self.slots[i].id.clone() else { return Reply::Unknown };
@@ -1329,6 +1508,41 @@ impl Worker {
     }
 }
 
+/// Short text that is different for every disk and for everything that can be on it, but stays the same while it is only used.
+fn traits_of(dev: &dyn BlockDevice) -> io::Result<String> {
+    let mut b = [0u8; 8192];
+    dev.read_at(0, &mut b)?;
+    let mut sum = Sha256::new().chain_update(dev.size().to_le_bytes());
+    // The new kind of partition table has its own number behind the first sector. Anything else there can change all the time.
+    if let Some(at) = [512, 4096].into_iter().find(|&at| b[at..].starts_with(b"EFI PART")) {
+        sum.update(&b[at..at + 512]);
+    }
+    // Every card from the same factory can have the same table, but every volume has a number or a date of its own.
+    let starts = std::iter::once(0).chain(partition::scan(dev)?.into_iter().map(|p| p.offset));
+    for start in starts.filter(|s| s + 2048 <= dev.size()) {
+        let mut b = [0u8; 2048];
+        dev.read_at(start, &mut b)?;
+        sum.update(start.to_le_bytes());
+        if b[32..36] == *b"NXSB" {
+            sum.update(&b[72..88]);
+        } else {
+            // Windows notes here whether a volume was ejected properly.
+            let changing: &[usize] = if b[3..11] == *b"EXFAT   " { &[106, 107, 112] } else { &[37, 65] };
+            changing.iter().for_each(|&at| b[at] = 0);
+            sum.update(&b[..512]);
+        }
+        if b[1080..1082] == [0x53, 0xEF] {
+            // The number of a volume from Linux. There is nothing at all in front of it.
+            sum.update(&b[1128..1144]);
+        }
+        if [*b"H+", *b"HX", *b"BD"].contains(&[b[1024], b[1025]]) {
+            // In both formats, one of these is the date of formatting, and in the new one, the other is its number.
+            [2..6, 16..20, 104..112].into_iter().for_each(|r| sum.update(&b[1024..][r]));
+        }
+    }
+    Ok(sum.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The number of the disk to which a volume belongs.
 pub fn number_of(key: &str) -> u32 {
     key.split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0)
@@ -1340,6 +1554,8 @@ struct Disk {
     thread: JoinHandle<()>,
     gone: Arc<AtomicBool>,
     opening: Opening,
+    /// See [`DiskInfo::erasable`]. Known after a moment.
+    erasable: Arc<OnceLock<bool>>,
 }
 
 impl Disk {
@@ -1426,11 +1642,14 @@ impl Manager {
         let (gone, opening) = (Arc::new(AtomicBool::new(false)), Opening::default());
         let before = lock(&self.leaving).remove(&name);
         let (shared, own_sender, own_gone, own_opening) = (self.shared.clone(), sender.clone(), gone.clone(), opening.clone());
+        let erasable = Arc::new(OnceLock::new());
+        let own_erasable = erasable.clone();
         let thread = std::thread::Builder::new().name(format!("disk {number}")).spawn(move || {
             if let Some(b) = before {
                 let _ = b.join();
             }
             let info = source.info();
+            let _ = own_erasable.set(info.erasable);
             let worker = Worker {
                 number,
                 source,
@@ -1449,7 +1668,7 @@ impl Manager {
         });
         match thread {
             Ok(thread) => {
-                disks.insert(name, Disk { number, sender, thread, gone, opening });
+                disks.insert(name, Disk { number, sender, thread, gone, opening, erasable });
             }
             Err(e) => crate::log!("no thread for a new disk: {e}"),
         }
@@ -1583,6 +1802,64 @@ impl Manager {
             Err(Ended::Failed(e)) => {
                 crate::log!("{key} could not be checked: {e}");
                 CheckEnd::Failed(e.to_string())
+            }
+        }
+    }
+
+    /// All users of the computer have the drives, so an administrator has to agree before one of them is erased.
+    pub fn is_for_everyone(&self) -> bool {
+        self.shared.for_everyone
+    }
+
+    /// All disks that can be erased, and how many others there are that do not answer, or not in time.
+    pub fn disks(&self, at_most: Duration) -> (Vec<DiskEntry>, usize) {
+        // Those inside of the computer are not even asked. One of them can be busy for minutes.
+        let answers: Vec<Receiver<io::Result<Option<DiskEntry>>>> = lock(&self.disks)
+            .values()
+            .filter(|d| d.erasable.get() != Some(&false))
+            .map(|d| {
+                let (tx, rx) = mpsc::channel();
+                let _ = d.sender.send(Message::Look(tx));
+                rx
+            })
+            .collect();
+        let end = Instant::now() + at_most;
+        let (mut all, mut silent) = (Vec::new(), 0);
+        for rx in answers {
+            match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(Ok(found)) => all.extend(found),
+                // It was just unplugged.
+                Err(RecvTimeoutError::Disconnected) => {}
+                Ok(Err(_)) | Err(RecvTimeoutError::Timeout) => silent += 1,
+            }
+        }
+        all.sort_by_key(|d| d.number);
+        (all, silent)
+    }
+
+    /// Erases a disk and sets it up for a Mac. `tell` is the same as for [`Self::check`].
+    pub fn set_up(&self, setup: Setup, mut tell: impl FnMut(u64, u64) -> bool) -> SetupEnd {
+        let sender = {
+            let disks = lock(&self.disks);
+            let Some(d) = disks.values().find(|d| d.number == setup.disk) else { return SetupEnd::Unknown };
+            stop_opening(&d.opening);
+            d.sender.clone()
+        };
+        let (progress, (reply, answer)) = (Arc::new(Progress::default()), mpsc::channel());
+        if sender.send(Message::Setup { setup, progress: progress.clone(), reply }).is_err() {
+            return SetupEnd::Unknown;
+        }
+        loop {
+            match answer.recv_timeout(NEWS) {
+                Ok(end) => return end,
+                Err(RecvTimeoutError::Disconnected) if progress.now().0 > 0 => return SetupEnd::Failed { message: "unexpected error".into(), empty: true },
+                Err(RecvTimeoutError::Disconnected) => return SetupEnd::Unknown,
+                Err(RecvTimeoutError::Timeout) => {
+                    let (done, all) = progress.now();
+                    if !tell(done, all) {
+                        progress.stop();
+                    }
+                }
             }
         }
     }

@@ -15,6 +15,7 @@
 //! * [`volume`]: folders, files, free space
 //! * [`rescue`]: takes over if the list of files is damaged
 //! * [`check`]: looks for errors on a whole volume
+//! * [`create`]: erases a disk and sets it up for a Mac
 //! * [`fs`]: paths, open files and Windows names on top of a volume
 //! * [`apple_double`]: the second part that some files on a Mac have, in the form of a file
 //! * [`apfs`]: the same for APFS, with layers of its own
@@ -33,6 +34,7 @@ pub mod check;
 pub mod corestorage;
 #[cfg(test)]
 mod crafted;
+pub mod create;
 pub mod crypt;
 pub mod decmpfs;
 pub mod describe;

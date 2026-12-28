@@ -274,6 +274,9 @@ fn images_for_a_mac() {
     let out = &*out;
     let disk = blank(3000, &[volume("Leer")]);
     save_for_mac(out, "empty", disk.count(), &disk.contents());
+    // What somebody gets who formats a drive in Windows.
+    let (count, contents) = formatted(300 << 20, hfsplus::create::Kind::Apfs);
+    save_for_mac(out, "formatted", count, &contents);
     all_at_once(vec![random_images, many_files, names], |f| f(out));
 
     let disk = blank(140_000, &[volume("Eins"), volume("Zwei")]);
