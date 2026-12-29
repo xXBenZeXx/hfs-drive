@@ -202,6 +202,8 @@ fn ask(request: Request) -> Result<(), Failure> {
 
 /// Shows what a check has found.
 fn look_for_errors(key: &str) -> Result<(), Failure> {
+    let health = pipe::health(PIPE, key).map_err(|_| text::no_service())?;
+    println!("{}", check::about_hardware(health));
     let report = match pipe::check(PIPE, key, |_, _| true).map_err(|_| text::no_service())? {
         CheckEnd::Done(report) => report,
         CheckEnd::Disturbed => return Err(t!("Too much on the drive has changed meanwhile. Try again when nothing is being copied to it.", "Auf dem Laufwerk hat sich inzwischen zu viel geändert. Bitte noch einmal versuchen, wenn nichts mehr darauf kopiert wird.").into()),
@@ -218,7 +220,7 @@ fn look_for_errors(key: &str) -> Result<(), Failure> {
         println!("{}", check::describe(*problem, found.count));
         found.names.iter().for_each(|n| println!("    {n}"));
     }
-    if report.has_damage() { Err(t!("The drive is damaged.", "Das Laufwerk ist beschädigt.").into()) } else { Ok(()) }
+    if report.has_damage() || health.is_some_and(|h| h.is_bad()) { Err(t!("The drive is damaged.", "Das Laufwerk ist beschädigt.").into()) } else { Ok(()) }
 }
 
 fn all_disks() -> Result<Vec<DiskEntry>, Failure> {

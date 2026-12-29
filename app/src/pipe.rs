@@ -1,5 +1,6 @@
 //! The connection between the background service and the programs of the users.
 
+use crate::health::Health;
 use crate::manager::Manager;
 use crate::protocol::{
     CheckEnd, CheckLines, CheckNews, DiskEntry, LONGEST_REQUEST, Reply, Request, Setup, SetupEnd, SetupNews, Snapshot, encode_lines,
@@ -120,6 +121,10 @@ fn answer(pipe: &Owned, m: &Manager, is_careful: bool) -> io::Result<()> {
         Request::Check { key } => {
             let end = m.check(&key, |done, all| send(pipe, &CheckNews::Progress(done, all).encode()).is_ok());
             send(pipe, &CheckNews::End(end).encode())?;
+            return finish(pipe);
+        }
+        Request::Health { key } => {
+            send(pipe, &Health::encode(m.health(&key)))?;
             return finish(pipe);
         }
         Request::Disks => {
@@ -349,6 +354,12 @@ pub fn check(name: &str, key: &str, mut tell: impl FnMut(u64, u64) -> bool) -> i
             _ => {}
         }
     }
+}
+
+/// What the disk with this volume says about its hardware. Nothing if it does not know that.
+pub fn health(name: &str, key: &str) -> io::Result<Option<Health>> {
+    let mut c = Client::connect(name, &Request::Health { key: key.into() })?;
+    Health::decode(&c.lines.next(&c.pipe, 1 << 16)?).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// All disks that can be erased, and how many others do not answer.

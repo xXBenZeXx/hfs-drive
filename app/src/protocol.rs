@@ -1,5 +1,6 @@
 //! What the background service tells the tray program and the command line, as lines of text.
 
+use crate::health::Health;
 use hfsplus::check::{self, Found, Report};
 use hfsplus::create::Kind;
 use hfsplus::partition::Content;
@@ -402,6 +403,36 @@ pub enum CheckEnd {
     Unknown,
 }
 
+impl Health {
+    /// One line. Without anything in it, the drive knows nothing about itself.
+    pub fn encode(health: Option<Health>) -> String {
+        let number = |n: Option<i64>| n.map_or("-".into(), |n| n.to_string());
+        health.map_or("health\n".into(), |h| {
+            let (used, temperature, hours) = (number(h.used.map(i64::from)), number(h.temperature.map(i64::from)), number(h.hours.map(|n| n as i64)));
+            let (is_failing, is_too_hot) = (u8::from(h.is_failing), u8::from(h.is_too_hot));
+            format!("health\t{is_failing}\t{}\t{}\t{}\t{is_too_hot}\t{used}\t{temperature}\t{hours}\n", h.unreadable, h.replaced, h.errors)
+        })
+    }
+    /// The first `Option` is about whether the line means anything.
+    pub fn decode(line: &str) -> Option<Option<Health>> {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f[..] {
+            ["health"] => Some(None),
+            ["health", is_failing, unreadable, replaced, errors, is_too_hot, used, temperature, hours] => Some(Some(Health {
+                is_failing: is_failing == "1",
+                unreadable: unreadable.parse().ok()?,
+                replaced: replaced.parse().ok()?,
+                errors: errors.parse().ok()?,
+                is_too_hot: is_too_hot == "1",
+                used: used.parse().ok(),
+                temperature: temperature.parse().ok(),
+                hours: hours.parse().ok(),
+            })),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a disk can be erased and set up for a Mac.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fitness {
@@ -654,6 +685,8 @@ pub enum Request {
     /// Looks for errors on a volume. The answer has a line several times per second until it is done. If nobody reads it any more,
     /// the check ends.
     Check { key: String },
+    /// Asks what the disk with this volume says about its hardware.
+    Health { key: String },
     /// Asks for all disks that can be erased.
     Disks,
     /// Erases a disk and sets it up for a Mac. The answer is like that for a check. Unless an administrator asks, one has to allow it
@@ -675,6 +708,7 @@ impl Request {
             Request::Eject { key, force } => format!("eject\t{key}\t{}", flag(force)),
             Request::Open { key } => format!("open\t{key}"),
             Request::Check { key } => format!("check\t{key}"),
+            Request::Health { key } => format!("health\t{key}"),
             Request::Disks => "disks".into(),
             Request::Setup(s) => format!("setup\t{}\t{}\t{}\t{}\t{}", s.disk, s.seen, kind::word(s.kind), flag(&s.force), plain(&s.label)),
             Request::Allow { code } => format!("allow\t{code}"),
@@ -699,6 +733,7 @@ impl Request {
             ["eject", key, force] => Request::Eject { key: key.into(), force: force == "1" },
             ["open", key] => Request::Open { key: key.into() },
             ["check", key] => Request::Check { key: key.into() },
+            ["health", key] => Request::Health { key: key.into() },
             ["disks"] => Request::Disks,
             ["setup", disk, seen, kind, force, label] => Request::Setup(Setup {
                 disk: disk.parse().ok()?,
@@ -762,6 +797,7 @@ mod tests {
             Request::Eject { key: "1.2".into(), force: true },
             Request::Open { key: "1.2".into() },
             Request::Check { key: "1.2".into() },
+            Request::Health { key: "1.2".into() },
             Request::Disks,
             Request::Setup(Setup { disk: 7, seen: "0af3".into(), kind: Kind::Apfs, label: "Größe 1".into(), force: true }),
             Request::Setup(Setup { disk: 8, seen: "1".into(), kind: Kind::HfsPlus, label: "日本".into(), force: false }),
@@ -839,6 +875,18 @@ mod tests {
         let names = &r.problems[&check::Problem::Lost].names;
         assert_eq!((r.files, &names[..2]), (12_345, &["\\a done 1 1".into(), "\\b c".into()][..]));
         assert!(names[2].len() < 1 << 15 && deep.ends_with(names[2].strip_prefix('…').unwrap()));
+    }
+
+    #[test]
+    fn the_state_of_the_hardware_survives_as_well() {
+        let some = Health { is_failing: true, unreadable: 3, replaced: 8, errors: 1 << 40, is_too_hot: false, used: Some(103), temperature: Some(-5), hours: Some(29_876) };
+        let other = Health { is_too_hot: true, hours: Some(1), ..Health::default() };
+        for h in [Some(some), Some(other), Some(Health::default()), None] {
+            let line = Health::encode(h);
+            assert_eq!(line.find('\n'), Some(line.len() - 1));
+            assert_eq!(Health::decode(line.trim_end_matches('\n')), Some(h));
+        }
+        assert!(Health::decode("done").is_none() && Health::decode("health\t1").is_none());
     }
 
     #[test]

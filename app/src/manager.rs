@@ -6,6 +6,7 @@
 use crate::copy::Awake;
 use crate::disk::{self, Change, DiskInfo, Watch};
 use crate::drive::Drive;
+use crate::health::Health;
 use crate::mountmgr;
 use crate::protocol::{CheckEnd, DiskEntry, Entry, Fitness, Notice, Password, Problem, Reply, Setup, SetupEnd, Snapshot, State};
 use crate::settings::Settings;
@@ -105,6 +106,10 @@ pub trait Source: Send + 'static {
     fn media_changes(&self) -> u32 {
         0
     }
+    /// What it says about its hardware, if it knows that.
+    fn health(&self) -> Option<Health> {
+        None
+    }
     /// Whether the computer cannot do without it, see [`disk::is_needed`].
     fn is_needed(&self) -> bool {
         false
@@ -169,6 +174,9 @@ impl Source for Physical {
     fn media_changes(&self) -> u32 {
         disk::media_changes(&self.0)
     }
+    fn health(&self) -> Option<Health> {
+        disk::health(&self.0)
+    }
     fn is_needed(&self) -> bool {
         disk::is_needed(&self.0)
     }
@@ -225,12 +233,16 @@ impl Source for Opened {
     }
 }
 
-/// A file with the contents of a disk that behaves like a real one. For trying things out.
+/// A file with the contents of a disk that behaves like a real one. For trying things out. What it says about its hardware can
+/// be in another file with the same name and the ending "health", see [`Health::encode`].
 pub struct FakeDisk(pub PathBuf);
 
 impl Source for FakeDisk {
     fn info(&self) -> DiskInfo {
         DiskInfo { name: "Image".into(), external: true, erasable: true, ..DiskInfo::default() }
+    }
+    fn health(&self) -> Option<Health> {
+        Health::decode(std::fs::read_to_string(self.0.with_extension("health")).ok()?.trim_end())?
     }
     fn open(&self, write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         Ok(Arc::new(FileDevice::open(&self.0, write)?))
@@ -351,6 +363,7 @@ enum Message {
     WakeUp,
     Stop,
     Describe(Sender<Vec<String>>),
+    Health(Sender<Option<Health>>),
     Check { key: String, reply: Sender<Result<Begun, CheckEnd>> },
     /// A check is done. The answer is whether the result means anything.
     Checked { key: String, about: Checked, has_damage: bool, reply: Sender<bool> },
@@ -548,6 +561,9 @@ impl Worker {
                 Ok(Message::WakeUp | Message::Gone) => {}
                 Ok(Message::Describe(reply)) => {
                     let _ = reply.send(self.describe());
+                }
+                Ok(Message::Health(reply)) => {
+                    let _ = reply.send(self.source.health());
                 }
                 Ok(Message::Check { key, reply }) => {
                     let _ = reply.send(self.begin_check(&key));
@@ -1738,6 +1754,15 @@ impl Manager {
 
     pub fn unlock(&self, key: &str, password: Password) -> Reply {
         self.ask(key, |reply| Message::Unlock { key: key.into(), password, reply })
+    }
+
+    /// What the disk with this volume says about its hardware. Nothing if it does not know that, or does not answer.
+    pub fn health(&self, key: &str) -> Option<Health> {
+        let number = number_of(key);
+        let sender = lock(&self.disks).values().find(|d| d.number == number).map(|d| d.sender.clone())?;
+        let (reply, answer) = mpsc::channel();
+        sender.send(Message::Health(reply)).ok()?;
+        answer.recv_timeout(PATIENCE).ok()?
     }
 
     /// Looks for errors on a volume and returns when that is done. Everybody can go on using it meanwhile. `tell` hears several times

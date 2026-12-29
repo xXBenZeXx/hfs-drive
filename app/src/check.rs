@@ -1,7 +1,11 @@
 //! The windows around looking for errors on a volume: how far it is, and what was found. They run in a thread of their own,
 //! so that the symbol next to the clock can still be used. The work is done where the volume is open.
+//!
+//! The drive is asked about its hardware first. If it is about to fail, reading everything could be the end of it, so then the
+//! user has to decide whether to go on.
 
 use crate::dialog::{self, CHOICE, Counted, Dialog};
+use crate::health::Health;
 use crate::manager::Manager;
 use crate::protocol::{CheckEnd, Entry, PIPE, State};
 use crate::{log, pipe, save, t, text};
@@ -28,7 +32,14 @@ pub fn is_about(key: &str) -> bool {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(key)
 }
 
-/// Looks for errors on an open volume, or puts the window about it in front.
+/// What a drive says about its hardware, which can also be nothing. `None` stands for an image, or if nobody could be asked.
+type Hardware = Option<Option<Health>>;
+
+fn is_bad(hardware: Hardware) -> bool {
+    hardware.flatten().is_some_and(|h| h.is_bad())
+}
+
+/// Looks for errors on a volume, or puts the window about it in front. If it is not open, only the hardware can be checked.
 pub fn start(e: &Entry, images: Arc<Manager>) {
     if RUNNING.swap(true, Ordering::Relaxed) {
         return dialog::show_again(&WINDOW);
@@ -45,10 +56,14 @@ pub fn start(e: &Entry, images: Arc<Manager>) {
     std::thread::spawn(move || {
         let next = {
             let _done = Done;
-            let mut next = Next::Again;
+            let (mut next, mut is_warned) = (Next::Again, false);
             while next == Next::Again {
-                next = match work(&e, images.clone()) {
-                    Some(Ok(end)) => show_end(&e, &end),
+                next = match work(&e, images.clone(), is_warned) {
+                    Some(Ok((hardware, Some(end)))) => show_end(&e, &end, hardware),
+                    Some(Ok((hardware, None))) => {
+                        is_warned = true;
+                        show_hardware(&e, hardware)
+                    }
                     Some(Err(_)) => {
                         let headline = t!("That did not work", "Das hat nicht geklappt");
                         Dialog { headline, text: text::no_service(), warning: true, is_over: true, ..Dialog::default() }.show_in(&WINDOW);
@@ -75,20 +90,33 @@ enum Next {
 }
 
 /// Runs the check and shows how far it is if that takes longer. Nothing if the user has stopped it, and an error if the service
-/// does not answer.
-fn work(e: &Entry, images: Arc<Manager>) -> Option<io::Result<CheckEnd>> {
-    let status = Arc::new(Counted::new(t!(
-        "The list of all files and the used space are being compared.",
-        "Die Liste aller Dateien und der belegte Platz werden verglichen.",
-    )));
+/// does not answer. Without an end, only the hardware was checked: because of what it says, unless the user knows that already,
+/// or because the volume is not open.
+fn work(e: &Entry, images: Arc<Manager>, is_warned: bool) -> Option<io::Result<(Hardware, Option<CheckEnd>)>> {
+    let status = Arc::new(Counted::new(if e.image {
+        String::new()
+    } else {
+        t!("The drive is being asked about the state of its hardware.", "Das Laufwerk wird nach dem Zustand seiner Hardware gefragt.")
+    }));
     let (finished, wait) = mpsc::channel();
-    let (key, is_image, s) = (e.key.clone(), e.image, status.clone());
+    let (key, is_image, is_open, s) = (e.key.clone(), e.image, matches!(e.state, State::Ready(_)), status.clone());
     std::thread::spawn(move || {
-        let tell = |done, all| {
-            s.set(done, all);
-            !s.is_unwanted()
+        let ask = || -> io::Result<(Hardware, Option<CheckEnd>)> {
+            let hardware = if is_image { None } else { pipe::health(PIPE, &key).map(Some).or_else(|e| if is_open { Ok(None) } else { Err(e) })? };
+            if !is_open || !is_warned && is_bad(hardware) {
+                return Ok((hardware, if s.is_unwanted() { Some(CheckEnd::Stopped) } else { None }));
+            }
+            s.say(t!(
+                "The list of all files and the used space are being compared.",
+                "Die Liste aller Dateien und der belegte Platz werden verglichen.",
+            ));
+            let tell = |done, all| {
+                s.set(done, all);
+                !s.is_unwanted()
+            };
+            Ok((hardware, Some(if is_image { images.check(&key, tell) } else { pipe::check(PIPE, &key, tell)? })))
         };
-        let end = if is_image { Ok(images.check(&key, tell)) } else { pipe::check(PIPE, &key, tell) };
+        let end = ask();
         if let Err(e) = &end {
             log!("the service did not finish a check: {e}");
         }
@@ -105,7 +133,98 @@ fn work(e: &Entry, images: Arc<Manager>) -> Option<io::Result<CheckEnd>> {
         }
         end => end.ok()?,
     };
-    Some(end).filter(|end| !matches!(end, Ok(CheckEnd::Stopped)))
+    Some(end).filter(|end| !matches!(end, Ok((_, Some(CheckEnd::Stopped)))))
+}
+
+// ---- the hardware ----
+
+/// What a drive says about its hardware, in whole sentences.
+pub fn about_hardware(health: Option<Health>) -> String {
+    let Some(h) = health else {
+        return t!(
+            "The drive does not report the state of its hardware. That is normal for USB sticks and memory cards.",
+            "Das Laufwerk meldet nicht, in welchem Zustand seine Hardware ist. Bei USB-Sticks und Speicherkarten ist das normal.",
+        );
+    };
+    let mut out = String::new();
+    let mut say = |is_true: bool, text: &dyn Fn(String) -> String| {
+        if is_true {
+            let who = if out.is_empty() { t!("The drive", "Das Laufwerk") } else { t!(" It", " Es") };
+            out += &text(who);
+        }
+    };
+    let [unreadable, replaced, errors] = [h.unreadable, h.replaced, h.errors].map(text::number);
+    say(h.is_failing, &|who| t!("{who} reports that it is going to fail soon.", "{who} meldet, dass es bald ausfällt."));
+    say(h.unreadable == 1, &|who| t!("{who} cannot read one place any more.", "{who} kann eine Stelle nicht mehr lesen."));
+    say(h.unreadable > 1, &|who| t!("{who} cannot read {unreadable} places any more.", "{who} kann {unreadable} Stellen nicht mehr lesen."));
+    say(h.replaced == 1, &|who| t!("{who} has replaced one bad place with a spare one.", "{who} hat eine defekte Stelle durch eine Reserve ersetzt."));
+    say(h.replaced > 1, &|who| t!("{who} has replaced {replaced} bad places with spare ones.", "{who} hat {replaced} defekte Stellen durch Reserven ersetzt."));
+    say(h.errors == 1, &|who| t!("{who} has failed once to read or write something.", "{who} konnte bisher einmal etwas nicht lesen oder schreiben."));
+    say(h.errors > 1, &|who| t!("{who} has failed {errors} times to read or write something.", "{who} konnte bisher {errors}-mal etwas nicht lesen oder schreiben."));
+    say(h.used.is_some_and(|u| u >= 100), &|who| t!("{who} has reached the life span that the manufacturer expects.", "{who} hat die Lebensdauer erreicht, die der Hersteller erwartet."));
+    say(h.is_too_hot, &|who| t!("{who} is too hot at the moment.", "{who} ist gerade zu heiß."));
+    if out.is_empty() {
+        out = t!("The drive reports no problems with its hardware.", "Das Laufwerk meldet keine Probleme mit seiner Hardware.");
+    } else if !h.is_bad() && (h.replaced > 0 || h.errors > 0) {
+        // Many drives go on for years with a few of them.
+        out += &t!(" If this number keeps growing, the drive is probably going to fail.", " Wird diese Zahl immer größer, geht das Laufwerk wahrscheinlich bald kaputt.");
+    }
+    let hours = h.hours.map(|h| (h, text::number(h)));
+    let figures = [
+        h.temperature.map(|t| format!("{t} °C")),
+        hours.map(|(h, n)| if h == 1 { t!("1 hour in use", "1 Betriebsstunde") } else { t!("{n} hours in use", "{n} Betriebsstunden") }),
+        h.used.map(|u| t!("{u} % of its life span used", "{u} % der Lebensdauer verbraucht")),
+    ];
+    let figures: Vec<String> = figures.into_iter().flatten().collect();
+    if figures.is_empty() { out } else { format!("{out}\n{}", figures.join(", ")) }
+}
+
+/// The headline if the hardware is bad.
+fn bad_hardware(e: &Entry, h: Health) -> String {
+    let name = text::name(e);
+    if h.is_failing {
+        t!("{name} is going to fail soon", "{name} geht wahrscheinlich bald kaputt")
+    } else {
+        t!("The hardware of {name} has errors", "Die Hardware von {name} hat Fehler")
+    }
+}
+
+fn copy_everything() -> (i32, String, String) {
+    (COPY, t!("Copy everything", "Alles sichern"), t!("Saves all files that can still be read on the PC.", "Sichert alle Dateien auf dem PC, die noch lesbar sind."))
+}
+
+/// What there is to say before the check, or without one.
+fn hardware_alone(e: &Entry, hardware: Hardware) -> Dialog {
+    let health = hardware.flatten();
+    let is_open = matches!(e.state, State::Ready(_));
+    let mut d = Dialog { text: about_hardware(health), is_over: true, warning: is_bad(hardware), ..Dialog::default() };
+    d.headline = match health {
+        Some(h) if h.is_bad() => bad_hardware(e, h),
+        Some(_) => t!("The hardware seems to be all right", "Die Hardware scheint in Ordnung zu sein"),
+        None => t!("Nothing is known about the hardware", "Über die Hardware ist nichts bekannt"),
+    };
+    d.text += "\n\n";
+    if is_open {
+        d.text += &t!(
+            "Checking everything is one more strain for the drive. It is best to choose “Copy everything” first.",
+            "Eine vollständige Prüfung belastet das Laufwerk zusätzlich. Am besten zuerst „Alles sichern“ wählen.",
+        );
+        d.choices = vec![copy_everything(), (AGAIN, t!("Check anyway", "Trotzdem prüfen"), t!("Looks for errors in the list of files.", "Sucht Fehler in der Liste der Dateien."))];
+    } else {
+        d.text += &t!(
+            "The list of files was not checked, because HFS Drive cannot open the drive.",
+            "Die Liste der Dateien wurde nicht geprüft, weil HFS Drive das Laufwerk nicht öffnen kann.",
+        );
+    }
+    d
+}
+
+fn show_hardware(e: &Entry, hardware: Hardware) -> Next {
+    match hardware_alone(e, hardware).show_in(&WINDOW) {
+        COPY => Next::Copy,
+        AGAIN => Next::Again,
+        _ => Next::Nothing,
+    }
 }
 
 // ---- what was found ----
@@ -205,7 +324,27 @@ fn advice(e: &Entry, r: &Report) -> String {
     }
 }
 
-fn result(e: &Entry, r: &Report) -> Dialog {
+fn result(e: &Entry, r: &Report, hardware: Hardware) -> Dialog {
+    let mut d = about_files(e, r);
+    let Some(health) = hardware else { return d };
+    let about = about_hardware(health);
+    match health {
+        Some(h) if h.is_bad() => {
+            // Nothing else is as urgent.
+            d.warning = true;
+            d.text = format!("{about}\n\n{}", d.text);
+            if !r.has_damage() {
+                d.headline = bad_hardware(e, h);
+                d.choices.insert(0, copy_everything());
+            }
+        }
+        _ => d.text += &format!("\n\n{about}"),
+    }
+    d
+}
+
+/// The result without what the hardware says.
+fn about_files(e: &Entry, r: &Report) -> Dialog {
     let (name, amount) = (text::name(e), amount(r));
     let mut d = Dialog { is_over: true, ..Dialog::default() };
     if r.is_fine() {
@@ -230,7 +369,7 @@ fn result(e: &Entry, r: &Report) -> Dialog {
     let lines: Vec<String> = r.problems.iter().map(|(p, f)| describe(*p, f.count)).collect();
     d.text = format!("{}\n\n{}", lines.join("\n"), advice(e, r).trim_end());
     if r.has_damage() {
-        d.choices.push((COPY, t!("Copy everything", "Alles sichern"), t!("Saves all files that can still be read on the PC.", "Sichert alle Dateien auf dem PC, die noch lesbar sind.")));
+        d.choices.push(copy_everything());
     }
     if r.problems.values().any(|f| !f.names.is_empty()) {
         d.choices.push((DETAILS, t!("Show the affected files", "Betroffene Dateien anzeigen"), t!("Opens a text file with their names.", "Öffnet eine Textdatei mit den Namen.")));
@@ -242,11 +381,11 @@ const COPY: i32 = CHOICE;
 const DETAILS: i32 = CHOICE + 1;
 const AGAIN: i32 = CHOICE + 2;
 
-fn show_end(e: &Entry, end: &CheckEnd) -> Next {
+fn show_end(e: &Entry, end: &CheckEnd, hardware: Hardware) -> Next {
     let name = text::name(e);
     let again = || vec![(AGAIN, t!("Try again", "Noch einmal versuchen"), String::new())];
     let (d, report) = match end {
-        CheckEnd::Done(r) => (result(e, r), Some(r)),
+        CheckEnd::Done(r) => (result(e, r, hardware), Some(r)),
         CheckEnd::Stopped => return Next::Nothing,
         CheckEnd::Closed | CheckEnd::Unknown => (
             Dialog {
@@ -361,21 +500,67 @@ mod tests {
     #[test]
     fn small_errors_are_no_reason_to_worry() {
         let e = entry(READ);
-        let d = result(&e, &report(&[]));
+        let d = about_files(&e, &report(&[]));
         assert!(!d.warning && d.choices.is_empty() && d.text.contains("Fotos (E:)"));
-        assert_ne!(result(&entry(State::Ready(Some(ReadOnly::OldFormat))), &report(&[])).text, d.text);
-        let d = result(&e, &report(&[(Problem::Numbers, 3, &[]), (Problem::Wasted, 8192, &[])]));
+        assert_ne!(about_files(&entry(State::Ready(Some(ReadOnly::OldFormat))), &report(&[])).text, d.text);
+        let d = about_files(&e, &report(&[(Problem::Numbers, 3, &[]), (Problem::Wasted, 8192, &[])]));
         assert!(!d.warning && d.choices.is_empty());
         // Nobody knows whether these files were empty before.
-        let empty = result(&e, &report(&[(Problem::Wasted, 8192, &["\\leer.txt"])]));
+        let empty = about_files(&e, &report(&[(Problem::Wasted, 8192, &["\\leer.txt"])]));
         assert!(!empty.warning && empty.choices.iter().map(|c| c.0).eq([DETAILS]) && empty.text != d.text);
-        let d = result(&e, &report(&[(Problem::Broken, 1, &[]), (Problem::Numbers, 3, &[])]));
+        let d = about_files(&e, &report(&[(Problem::Broken, 1, &[]), (Problem::Numbers, 3, &[])]));
         assert!(d.warning && d.choices.len() == 1 && d.choices[0].0 == COPY);
-        let d = result(&e, &report(&[(Problem::Lost, 2, &["\\a", "\\b"])]));
+        let d = about_files(&e, &report(&[(Problem::Lost, 2, &["\\a", "\\b"])]));
         assert_eq!(d.choices.iter().map(|c| c.0).collect::<Vec<_>>(), [COPY, DETAILS]);
         // Nothing is wrong with the volume itself.
-        let next = result(&e, &report(&[(Problem::Neighbour, 1, &[]), (Problem::Numbers, 1, &[])]));
+        let next = about_files(&e, &report(&[(Problem::Neighbour, 1, &[]), (Problem::Numbers, 1, &[])]));
         assert!(next.warning && next.headline != d.headline);
+    }
+
+    const GOOD: Health =
+        Health { is_failing: false, unreadable: 0, replaced: 0, errors: 0, is_too_hot: false, used: Some(3), temperature: Some(41), hours: Some(29_876) };
+
+    #[test]
+    fn everything_about_the_hardware_has_words() {
+        let all = [
+            None, Some(Health::default()), Some(GOOD), Some(Health { is_failing: true, ..GOOD }), Some(Health { unreadable: 1, ..GOOD }),
+            Some(Health { unreadable: 5, ..GOOD }), Some(Health { replaced: 1, ..GOOD }), Some(Health { replaced: 5, ..GOOD }), Some(Health { errors: 1, ..GOOD }),
+            Some(Health { errors: 5, ..GOOD }), Some(Health { used: Some(100), ..GOOD }), Some(Health { is_too_hot: true, ..GOOD }),
+            Some(Health { is_failing: true, unreadable: 5, replaced: 5, errors: 5, is_too_hot: true, used: Some(120), ..GOOD }),
+        ]
+        .map(about_hardware);
+        assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len());
+        assert!(all.iter().all(|t| t.lines().next().unwrap().ends_with('.') && !t.contains('{') && !t.contains("  ")), "{all:#?}");
+        assert!(all[1].lines().count() == 1 && all[2].contains("41 °C, 29") && all[2].contains("3 %"));
+    }
+
+    #[test]
+    fn a_failing_drive_comes_first() {
+        let (e, fine, small, damaged) = (entry(READ), report(&[]), report(&[(Problem::Numbers, 1, &[])]), report(&[(Problem::Lost, 1, &["\\a"])]));
+        let bad = Some(Some(Health { unreadable: 5, ..GOOD }));
+        let is_first = |d: &Dialog| d.text.starts_with(about_hardware(bad.unwrap()).as_str());
+        let numbers = |d: &Dialog| d.choices.iter().map(|c| c.0).collect::<Vec<_>>();
+        for r in [&fine, &small] {
+            let d = result(&e, r, bad);
+            assert!(d.warning && is_first(&d) && numbers(&d) == [COPY] && d.headline.contains("Fotos (E:)"));
+        }
+        let d = result(&e, &damaged, bad);
+        assert!(d.warning && is_first(&d) && numbers(&d) == [COPY, DETAILS] && d.headline == about_files(&e, &damaged).headline);
+        // Everything else is only worth a sentence at the end.
+        for other in [None, Some(GOOD), Some(Health { replaced: 5, ..GOOD })] {
+            let d = result(&e, &fine, Some(other));
+            assert!(!d.warning && d.choices.is_empty() && d.text.ends_with(about_hardware(other).as_str()));
+        }
+        assert_eq!(result(&e, &fine, None).text, about_files(&e, &fine).text);
+
+        // Before the check, the user can still decide against it.
+        let d = hardware_alone(&e, bad);
+        assert!(d.warning && is_first(&d) && numbers(&d) == [COPY, AGAIN]);
+        // A volume that cannot be opened cannot be copied either.
+        let closed = entry(State::Failed(crate::protocol::Problem::Unreadable));
+        let all = [bad, Some(Some(GOOD)), Some(None)].map(|h| hardware_alone(&closed, h));
+        assert!(all.iter().all(|d| d.choices.is_empty()) && all[0].warning && !all[1].warning && !all[2].warning);
+        assert!(all[0].headline != all[1].headline && all[1].headline != all[2].headline);
     }
 
     #[test]

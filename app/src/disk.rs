@@ -1,16 +1,19 @@
 //! Real disks: finding them, reading and writing their sectors, and hearing from Windows when
 //! one is added or is about to be removed.
 
+use crate::health::{self, BLOCK, Health};
 use crate::win::{self, Owned, ok, wide};
 use hfsplus::device::{AlignedDevice, BlockDevice, SectorIo};
 use std::ffi::c_void;
 use std::io;
+use std::mem::{offset_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::Storage::IscsiDisc::*;
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
@@ -28,6 +31,8 @@ pub struct DiskInfo {
     /// It is connected in a way that only external drives and cards are. Windows also takes some disks inside of a computer for
     /// external ones, so this is stricter. Nothing else may ever be erased.
     pub erasable: bool,
+    /// How it is connected.
+    pub bus: STORAGE_BUS_TYPE,
     /// Name of the file, if it is only an image of a disk. It is private, so the log must not have it.
     pub image: Option<String>,
 }
@@ -137,6 +142,7 @@ pub fn info(path: &str) -> DiskInfo {
             };
             info.name = format!("{} {}", text(d.VendorIdOffset), text(d.ProductIdOffset)).trim().to_string();
             info.removable_media = d.RemovableMedia != 0;
+            info.bus = d.BusType;
             info.external = [BusTypeUsb, BusType1394, BusTypeSd, BusTypeMmc].contains(&d.BusType);
             // Small computers have memory inside that Windows takes for a card, but nobody can take it out.
             let is_card = [BusTypeSd, BusTypeMmc].contains(&d.BusType);
@@ -146,6 +152,124 @@ pub fn info(path: &str) -> DiskInfo {
     let policy = device_node(path).and_then(|node| device_number(node, REMOVAL_POLICY));
     info.external |= policy.is_some_and(|p| p >= CM_REMOVAL_POLICY_EXPECT_ORDERLY_REMOVAL);
     info
+}
+
+/// Asks a disk about the state of its hardware. Nothing if it does not know that.
+///
+/// Sticks and cards never do, and some of them stop for a moment when they hear a command that is new to them, so they are
+/// left alone. All of these commands only read, and none of them switches anything on.
+#[allow(non_upper_case_globals)]
+pub fn health(path: &str) -> Option<Health> {
+    let info = info(path);
+    let answer = match info.bus {
+        _ if info.removable_media => Ok(None),
+        BusTypeNvme => nvme_health(path),
+        BusTypeUsb | BusTypeScsi => ata_health(path, ask_through_scsi),
+        BusTypeAta | BusTypeSata => ata_health(path, ask_ata),
+        // A controller that can combine several disks also passes on questions to a single one.
+        BusTypeRAID => nvme_health(path).or_else(|_| ata_health(path, ask_ata)),
+        _ => Ok(None),
+    };
+    answer.unwrap_or_else(|e| {
+        crate::log!("a disk says nothing about its hardware: {e}");
+        None
+    })
+}
+
+/// A command for a hard disk or an SSD that is answered with one block. The last three numbers are a place, or a password.
+type Question = (u8, u8, [u8; 3]);
+
+fn ata_health(path: &str, ask: impl Fn(&Owned, Question) -> io::Result<[u8; BLOCK]>) -> io::Result<Option<Health>> {
+    const ABOUT: Question = (0xEC, 0, [0; 3]);
+    const COUNTED: Question = (0xB0, 0xD0, [0, 0x4F, 0xC2]);
+    const LIMITS: Question = (0xB0, 0xD1, [0, 0x4F, 0xC2]);
+    // Windows only passes on commands from somebody who may also write, whatever they are.
+    let h = open_device(path, GENERIC_READ | GENERIC_WRITE, 0)?;
+    if !health::is_counting(&ask(&h, ABOUT)?) {
+        return Ok(None);
+    }
+    Ok(health::of_ata(&ask(&h, COUNTED)?, &ask(&h, LIMITS).unwrap_or([0; BLOCK])))
+}
+
+/// How long a disk may need for an answer. It may have to start first.
+const TIME_TO_ANSWER: u32 = 10;
+
+/// Hard disks in a case for USB understand commands for ATA inside of one for SCSI.
+fn ask_through_scsi(h: &Owned, (command, feature, [low, middle, high]): Question) -> io::Result<[u8; BLOCK]> {
+    #[repr(C)]
+    struct Packet {
+        head: SCSI_PASS_THROUGH,
+        sense: [u8; 32],
+        answer: [u8; BLOCK],
+    }
+    let mut p: Packet = unsafe { zeroed() };
+    p.head = SCSI_PASS_THROUGH {
+        Length: size_of::<SCSI_PASS_THROUGH>() as u16,
+        CdbLength: 16,
+        SenseInfoLength: 32,
+        DataIn: SCSI_IOCTL_DATA_IN as u8,
+        DataTransferLength: BLOCK as u32,
+        TimeOutValue: TIME_TO_ANSWER,
+        DataBufferOffset: offset_of!(Packet, answer),
+        SenseInfoOffset: offset_of!(Packet, sense) as u32,
+        // One block from the disk, in the oldest way there is.
+        Cdb: [0x85, 4 << 1, 0b1110, 0, feature, 0, 1, 0, low, 0, middle, 0, high, 0, command, 0],
+        ..p.head
+    };
+    let all = &raw mut p;
+    let n = unsafe { control(h, IOCTL_SCSI_PASS_THROUGH, Some(&*all), all, size_of::<Packet>()) }?;
+    if p.head.ScsiStatus != 0 || n as usize != size_of::<Packet>() {
+        return Err(io::Error::other(format!("it does not know the question {command:x} (answer {})", p.head.ScsiStatus)));
+    }
+    Ok(p.answer)
+}
+
+fn ask_ata(h: &Owned, (command, feature, [low, middle, high]): Question) -> io::Result<[u8; BLOCK]> {
+    #[repr(C)]
+    struct Packet {
+        head: ATA_PASS_THROUGH_EX,
+        answer: [u8; BLOCK],
+    }
+    let mut p: Packet = unsafe { zeroed() };
+    p.head = ATA_PASS_THROUGH_EX {
+        Length: size_of::<ATA_PASS_THROUGH_EX>() as u16,
+        AtaFlags: (ATA_FLAGS_DRDY_REQUIRED | ATA_FLAGS_DATA_IN) as u16,
+        DataTransferLength: BLOCK as u32,
+        TimeOutValue: TIME_TO_ANSWER,
+        DataBufferOffset: offset_of!(Packet, answer),
+        CurrentTaskFile: [feature, 1, low, middle, high, 0xA0, command, 0],
+        ..p.head
+    };
+    let all = &raw mut p;
+    unsafe { control(h, IOCTL_ATA_PASS_THROUGH, Some(&*all), all, size_of::<Packet>()) }?;
+    // The answer to the command itself.
+    let status = p.head.CurrentTaskFile[6];
+    if status & 1 != 0 {
+        return Err(io::Error::other(format!("it does not know the question {command:x} (answer {status:x})")));
+    }
+    Ok(p.answer)
+}
+
+fn nvme_health(path: &str) -> io::Result<Option<Health>> {
+    const HEALTH: u32 = 2;
+    /// Windows uses the same place for the question and the answer, and both begin with two numbers.
+    #[repr(C)]
+    struct Packet {
+        property: [u32; 2],
+        about: STORAGE_PROTOCOL_SPECIFIC_DATA,
+        log: [u8; BLOCK],
+    }
+    let mut p: Packet = unsafe { zeroed() };
+    p.property = [StorageDeviceProtocolSpecificProperty as u32, PropertyStandardQuery as u32];
+    p.about.ProtocolType = ProtocolTypeNvme;
+    p.about.DataType = NVMeDataTypeLogPage as u32;
+    p.about.ProtocolDataRequestValue = HEALTH;
+    p.about.ProtocolDataOffset = size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() as u32;
+    p.about.ProtocolDataLength = BLOCK as u32;
+    let all = &raw mut p;
+    unsafe { control(&open_device(path, 0, 0)?, IOCTL_STORAGE_QUERY_PROPERTY, Some(&*all), all, size_of::<Packet>()) }?;
+    let is_complete = p.about.ProtocolDataOffset as usize == size_of::<STORAGE_PROTOCOL_SPECIFIC_DATA>() && p.about.ProtocolDataLength as usize == BLOCK;
+    Ok(if is_complete { health::of_nvme(&p.log) } else { None })
 }
 
 /// Whether there is something in the device, for example a card in the reader.
@@ -573,7 +697,7 @@ impl Drop for Watch {
 
 #[cfg(test)]
 mod tests {
-    use super::{info, is_needed, list, volumes, who};
+    use super::{health, info, is_needed, list, volumes, who};
 
     /// Only looks at the disks of this computer.
     #[test]
@@ -589,6 +713,19 @@ mod tests {
         assert!(disks.iter().any(|d| volumes(d).unwrap().iter().any(|v| v.letter == system) && is_needed(d)));
         // Nobody knows anything about a disk that does not exist, so it must not be erased.
         assert!(is_needed("\\\\?\\nothing") && volumes("\\\\?\\nothing").is_err());
+    }
+
+    /// Every computer has other disks, and some of them say nothing. But whatever they say has to make sense.
+    #[test]
+    fn disks_tell_how_they_are() {
+        for path in list() {
+            let (info, health) = (info(&path), health(&path));
+            println!("{}: bus {}, removable media {}, {health:?}", info.name, info.bus, info.removable_media);
+            if let Some(h) = health {
+                assert!(h.temperature.is_none_or(|t| t < 100) && h.hours.is_none_or(|h| h < 300_000), "{h:?}");
+            }
+        }
+        assert_eq!(health("\\\\?\\nothing"), None);
     }
 
     #[test]

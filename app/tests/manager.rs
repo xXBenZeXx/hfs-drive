@@ -5,6 +5,7 @@
 mod support;
 
 use hfsdrive::disk::{Change, DiskInfo, Watch};
+use hfsdrive::health::Health;
 use hfsdrive::manager::{Erase, Manager, Source};
 use hfsdrive::pipe;
 use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, Notice, Password, Problem, Reply, Request, Setup, SetupEnd, Snapshot, State};
@@ -47,6 +48,7 @@ struct Fake {
     slow: AtomicBool,
     /// How often somebody has put in another card.
     changes: AtomicU32,
+    health: Mutex<Option<Health>>,
     listener: Mutex<Option<Arc<Listener>>>,
     /// Volumes for which Windows was asked to take back useless letters, for every time.
     useless_letters: Mutex<Vec<Vec<(u64, u64)>>>,
@@ -67,6 +69,7 @@ impl Fake {
             in_use: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             changes: AtomicU32::new(1),
+            health: Mutex::default(),
             listener: Mutex::new(None),
             useless_letters: Mutex::default(),
         })
@@ -107,7 +110,8 @@ struct Connection(Arc<Fake>);
 
 impl Source for Connection {
     fn info(&self) -> DiskInfo {
-        DiskInfo { name: "Fake Disk".into(), external: self.0.external, removable_media: self.0.removable_media, erasable: self.0.external, image: None }
+        let (external, removable_media) = (self.0.external, self.0.removable_media);
+        DiskInfo { name: "Fake Disk".into(), external, removable_media, erasable: external, ..DiskInfo::default() }
     }
     fn open(&self, _write: bool) -> io::Result<Arc<dyn BlockDevice>> {
         match &*self.0.media.lock().unwrap() {
@@ -141,6 +145,9 @@ impl Source for Connection {
     }
     fn media_changes(&self) -> u32 {
         self.0.changes.load(Ordering::Relaxed)
+    }
+    fn health(&self) -> Option<Health> {
+        *self.0.health.lock().unwrap()
     }
     fn begin_erase(&self) -> io::Result<Box<dyn Erase>> {
         if self.0.in_use.load(Ordering::Relaxed) {
@@ -1973,6 +1980,10 @@ fn a_check_through_the_pipe() {
     let other = c.drives(2).into_iter().find(|e| e.key != all[0].key).unwrap();
     assert!(matches!(pipe::check(&name, &other.key, |_, _| true).unwrap(), CheckEnd::Done(r) if r.is_fine()));
     assert_eq!(pipe::check(&name, "77.1", |_, _| true).unwrap(), CheckEnd::Unknown);
+    // What the drive says about its hardware comes the same way.
+    let health = Some(Health { unreadable: 7, temperature: Some(-3), ..Health::default() });
+    *healthy.health.lock().unwrap() = health;
+    assert_eq!([&other.key, &all[0].key, "77.1"].map(|key| pipe::health(&name, key).unwrap()), [health, None, None]);
 
     // Somebody stops it, and that also ends it over there.
     let mut told = 0;

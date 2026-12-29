@@ -4,7 +4,7 @@
 
 use crate::dialog::{self, ABOUT, CHOICE, Dialog, OPEN_IMAGE, REPORT, SETUP};
 use crate::manager::{Manager, number_of};
-use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
+use crate::protocol::{Entry, Notice, PIPE, Problem, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
 use crate::update::{self, Memory, Version};
 use crate::{check, choose, explorer, password, pipe, report, save, setup, t, text, toast};
@@ -982,6 +982,8 @@ fn actions(e: &Entry) -> Vec<Action> {
         State::Ejected => vec![Action::OpenAgain],
         State::Opening => vec![],
         State::Encrypted => vec![Action::Unlock],
+        // The hardware can be the reason, and it still answers.
+        State::Failed(Problem::Damaged | Problem::Unreadable | Problem::Other) if !e.image => vec![Action::Explain, Action::Check],
         State::Unsupported(_) | State::Failed(_) => vec![Action::Explain],
     }
 }
@@ -1222,7 +1224,13 @@ fn show_entry(e: &Entry) {
             ),
             Action::Check => (
                 t!("Check drive", "Laufwerk prüfen"),
-                t!("Looks for errors in the list of files. Nothing is changed.", "Sucht Fehler in der Liste der Dateien. Geändert wird nichts."),
+                if e.image {
+                    t!("Looks for errors in the list of files. Nothing is changed.", "Sucht Fehler in der Liste der Dateien. Geändert wird nichts.")
+                } else if e.letter.is_none() {
+                    t!("Asks the drive whether its hardware has problems.", "Fragt das Laufwerk, ob seine Hardware Probleme hat.")
+                } else {
+                    t!("Looks for errors in the list of files and in the hardware. Nothing is changed.", "Sucht Fehler in der Liste der Dateien und in der Hardware. Geändert wird nichts.")
+                },
             ),
             Action::Write if e.write => {
                 (t!("Stop writing", "Schreiben ausschalten"), t!("Protects the drive against changes.", "Schützt das Laufwerk vor Änderungen."))

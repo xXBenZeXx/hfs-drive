@@ -10,6 +10,7 @@ pub mod disk;
 pub mod drive;
 pub mod explorer;
 pub mod forks;
+pub mod health;
 pub mod log;
 pub mod manager;
 pub mod mountmgr;
