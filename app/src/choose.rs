@@ -91,7 +91,7 @@ fn alone(f: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
 
 pub fn image() -> Option<PathBuf> {
     let types = [
-        (t!("Disk images", "Abbilder"), "*.dmg;*.sparseimage;*.cdr;*.img;*.iso;*.dsk;*.hda"),
+        (t!("Disk images", "Abbilder"), "*.dmg;*.sparseimage;*.cdr;*.img;*.iso;*.dsk;*.hda;*.image;*.dc42"),
         (t!("All files", "Alle Dateien"), "*.*"),
     ];
     let title = t!("Choose a disk image", "Abbild auswählen");

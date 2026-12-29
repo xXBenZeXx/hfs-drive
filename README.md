@@ -32,7 +32,7 @@ Free, open source, and no Mac needed.
 |---|:---:|:---:|
 | **HFS+** (Mac OS Extended), also encrypted | ✅ | ✅ |
 | **APFS**, also encrypted | ✅ | 🧪 |
-| **Disk images** (`.dmg`, `.sparseimage`), also encrypted | ✅ | ❌ |
+| **Disk images** (`.dmg`, `.sparseimage`, DiskCopy 4.2), also encrypted | ✅ | ❌ |
 | **Time Machine** backups, on a drive or a NAS, also encrypted | ✅ | ❌ |
 | **Old HFS**, from Macs before 1998 | ✅ | ❌ |
 | **Fusion Drive** and RAID | ❌ | ❌ |

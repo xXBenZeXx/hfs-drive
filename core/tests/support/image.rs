@@ -9,6 +9,22 @@ use sha1::Sha1;
 use std::io::Write;
 use std::path::Path;
 
+// ---- floppy disks (DiskCopy 4.2) ----
+
+/// Copies a floppy disk like Apple's program from before .dmg. The Lisa has 12 more bytes for each sector, others have none.
+pub fn diskcopy(disk: &[u8], tags: &[u8]) -> Vec<u8> {
+    let sum = |b: &[u8]| b.chunks(2).fold(0u32, |sum, w| (sum.wrapping_add(u32::from(w[0]) << 8 | u32::from(w[1]))).rotate_right(1));
+    let mut out = vec![0; 64];
+    out[..9].copy_from_slice(b"\x08Diskette");
+    // The first tag is not part of the checksum, because an earlier version of the program had forgotten it.
+    for n in [disk.len() as u32, tags.len() as u32, sum(disk), sum(tags.get(12..).unwrap_or_default())] {
+        out.extend(n.to_be_bytes());
+    }
+    // Both sides, for a Mac.
+    out.extend([1, 0x22, 1, 0]);
+    [&out, disk, tags].concat()
+}
+
 // ---- compressed images (.dmg) ----
 
 /// How a piece of the disk is stored.

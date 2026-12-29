@@ -127,6 +127,49 @@ fn images_with_nothing_around_them() {
     assert!(matches!(Image::open(&folder.0.join("y.dmg")), Err(Error::Io(_))));
 }
 
+/// Copies of floppy disks have a header, and sometimes something behind the disk that nobody needs any more.
+#[test]
+fn floppy_disks() {
+    let (disk, folder) = (disk(), Folder::new());
+    let tags = Rng(4).bytes(disk.len() / 512 * 12);
+    let about = |image: &Image| image.describe().join(" ");
+    for tags in [&tags[..], &[]] {
+        folder.put("x.image", &diskcopy(&disk, tags));
+        let image = Image::open(&folder.0.join("x.image")).unwrap();
+        check(&image, &disk);
+        assert!(about(&image).contains("DiskCopy 4.2") && about(&image).contains("right checksum"), "{}", about(&image));
+        assert!(image.disk().unwrap().write_at(0, &[1]).is_err());
+    }
+    let whole = diskcopy(&disk, &tags);
+    check(&open(whole[..84 + disk.len()].to_vec()).unwrap(), &disk);
+    check(&open([&whole[..], &[0; 100]].concat()).unwrap(), &disk);
+    assert!(matches!(open(whole[..83 + disk.len()].to_vec()), Err(Error::Corrupt(_))), "a part of the disk is missing");
+
+    // Apple's own program calculates the same for these bytes.
+    let counting: Vec<u8> = (0..1024).map(|i| i as u8).collect();
+    let mut small = diskcopy(&counting, &[]);
+    small[72..76].copy_from_slice(&0x0004_0400u32.to_be_bytes());
+    assert!(about(&open(small.clone()).unwrap()).contains("right checksum"));
+    // Somebody has changed the disk with an emulator.
+    small[500] ^= 1;
+    let image = open(small.clone()).unwrap();
+    assert!(about(&image).contains("wrong checksum"));
+    assert_eq!(image.disk().unwrap().size(), 1024);
+
+    // Others only look a bit like that.
+    for (at, new) in [(0, 64), (64, 1), (67, 1), (66, 0), (82, 0), (83, 1)] {
+        let mut other = small.clone();
+        other[at] = new;
+        let image = open(other.clone()).unwrap();
+        assert!(about(&image).contains("nothing but the disk"), "{at}: {}", about(&image));
+        assert_eq!(image.disk().unwrap().size(), other.len() as u64);
+    }
+    for len in [0, 1, 83, 84] {
+        let image = open(vec![0; len]).unwrap();
+        assert_eq!(image.disk().unwrap().size(), len as u64);
+    }
+}
+
 #[test]
 fn sparse_images() {
     let disk = disk();
@@ -289,7 +332,8 @@ fn damaged_images() {
     let lock = Lock { rounds: 1, ..Lock::with(PASSWORD) };
     let packed = udif(&disk, 1 << 16, &ALL, Lists::Modern);
     let sparse = sparse_image(&disk, 1 << 14);
-    let all = [packed.clone(), udif(&disk, 1 << 16, &ALL, Lists::Old), sparse.clone(), lock.file(&packed), lock.file(&sparse)];
+    let old = udif(&disk, 1 << 16, &ALL, Lists::Old);
+    let all = [packed.clone(), old, sparse.clone(), lock.file(&packed), lock.file(&sparse), diskcopy(&disk, &[7; 1200])];
     let next = AtomicU32::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {

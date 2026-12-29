@@ -91,7 +91,7 @@ fn disk() -> Vec<u8> {
     gpt(512, &[(HFS, &dev.snapshot())])
 }
 
-/// Floppy disks from the time before 1998 are mostly plain copies like this one.
+/// Floppy disks from the time before 1998 are mostly plain copies, or have the header of DiskCopy 4.2.
 #[test]
 fn an_old_floppy_disk() {
     let user = User::new("floppy");
@@ -100,7 +100,12 @@ fn an_old_floppy_disk() {
     let at = damaged.windows(name.len()).position(|x| x == name).unwrap();
     // The node with this file no longer looks like one.
     damaged[at / 512 * 512 + 8] = 0;
-    for (name, data, why) in [("Diskette.img", support::image("old"), ReadOnly::OldFormat), ("Defekt.dsk", damaged, ReadOnly::OldDamaged)] {
+    let copied = image::diskcopy(&support::image("old"), &[0; 38_400]);
+    for (name, data, why) in [
+        ("Diskette.img", support::image("old"), ReadOnly::OldFormat),
+        ("DiskCopy.image", copied, ReadOnly::OldFormat),
+        ("Defekt.dsk", damaged, ReadOnly::OldDamaged),
+    ] {
         let path = user.put(name, &data);
         let all = user.open(&path);
         let [e] = &all[..] else { panic!("{all:?}") };

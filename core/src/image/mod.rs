@@ -3,12 +3,14 @@
 //!
 //! * [`safe`]: the encryption that all of them can have
 //! * [`udif`]: files with the ending .dmg, mostly compressed
+//! * [`diskcopy`]: copies of floppy disks from the time before that
 //! * [`sparse`]: only what was written so far, in a file (.sparseimage) or in a folder
 //!   (.sparsebundle, .backupbundle)
 //! * [`files`]: reading files that can be far away
 //!
 //! Some images are nothing but the contents of the disk, without anything around them.
 
+mod diskcopy;
 mod files;
 mod safe;
 mod sparse;
@@ -56,7 +58,11 @@ impl Inside {
         if mark == *b"shdw" {
             return Err(Error::Unsupported("an image in the format ASIF".into()));
         }
-        let (disk, form) = udif::open(&file)?.unwrap_or_else(|| {
+        let packed = match udif::open(&file)? {
+            None => diskcopy::open(&file)?,
+            some => some,
+        };
+        let (disk, form) = packed.unwrap_or_else(|| {
             let form = format!("nothing but the disk, {} bytes", file.size());
             (file, form)
         });
