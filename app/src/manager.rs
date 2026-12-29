@@ -55,6 +55,8 @@ const END_OF_CHECK: Duration = Duration::from_secs(20);
 const MOST_CHECKS: usize = 3;
 /// Seconds between two looks at an image that a Mac may be changing.
 const LOOK_AGAIN: u32 = 10;
+/// If somebody has locked another part of a stick, but does not eject it, our volumes come back after this time.
+const TIME_TO_EJECT: Duration = Duration::from_secs(3);
 /// Number of the first image. Those of disks always stay below.
 const FIRST_IMAGE: u32 = 10_001;
 
@@ -93,6 +95,18 @@ pub trait Source: Send + 'static {
     /// Switches off the device, so that it can be unplugged.
     fn eject(&self) -> io::Result<()> {
         Ok(())
+    }
+    /// See [`disk::eject_medium`].
+    fn eject_medium(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Nobody else can eject the medium as long as the result exists.
+    fn keep_medium(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+    /// See [`Watch::locks`].
+    fn watch_locks(&self, _: Arc<dyn Fn(Change) -> bool + Send + Sync>) -> Vec<Watch> {
+        Vec::new()
     }
     /// See [`disk::remove_useless_letters`].
     fn remove_useless_letters(&self, _volumes: &[(u64, u64)]) -> bool {
@@ -167,6 +181,19 @@ impl Source for Physical {
     }
     fn eject(&self) -> io::Result<()> {
         disk::request_eject(&self.0)
+    }
+    fn eject_medium(&self) -> io::Result<()> {
+        disk::eject_medium(&self.0)
+    }
+    fn keep_medium(&self) -> Option<Box<dyn Send>> {
+        let kept = disk::keep_medium(&self.0).map_err(|e| crate::log!("the medium can be ejected although files are open: {e}"));
+        Some(Box::new(kept.ok()?))
+    }
+    fn watch_locks(&self, listener: Arc<dyn Fn(Change) -> bool + Send + Sync>) -> Vec<Watch> {
+        Watch::locks(&self.0, listener).unwrap_or_else(|e| {
+            crate::log!("ejecting another part of the disk is not reported: {e}");
+            Vec::new()
+        })
     }
     fn remove_useless_letters(&self, volumes: &[(u64, u64)]) -> bool {
         disk::remove_useless_letters(&self.0, volumes)
@@ -363,6 +390,8 @@ enum Message {
     Write { key: String, on: bool, force: bool, admin: bool, reply: Sender<Reply> },
     /// Windows wants to remove the disk, `true` lets it.
     MayLeave(Sender<bool>),
+    /// Somebody is about to eject the medium. The answer means that everything is safe.
+    MakeWay(Sender<()>),
     Stays,
     /// The disk is no longer there.
     Gone,
@@ -432,11 +461,33 @@ struct Worker {
     /// Drive letters of the whole computer at the last look.
     letters: u32,
     watch: Option<Watch>,
+    /// Reports when another part of a stick or card is going to be ejected.
+    locks: Option<Locks>,
+    /// Somebody may be ejecting the medium. After this moment, the volumes that were closed for that come back.
+    way_is_free: Option<(Instant, Option<Box<dyn Send>>)>,
     /// The disk is no longer there. Another one, or the same one again, can already have its name.
     gone: Arc<AtomicBool>,
     opening: Opening,
     sender: Sender<Message>,
     shared: Arc<Shared>,
+}
+
+/// See [`Source::watch_locks`].
+struct Locks {
+    watches: Vec<Watch>,
+    /// This program locks the other parts itself now, and must not wait for its own answer.
+    is_over: Arc<AtomicBool>,
+    /// The drive letters of others when this began. With other letters, there can be other parts.
+    letters: u32,
+}
+
+impl Drop for Locks {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::Relaxed);
+        // This waits until nobody is being told anything any more, and somebody can be waiting for this very thread.
+        let watches = std::mem::take(&mut self.watches);
+        std::thread::spawn(move || drop(watches));
+    }
 }
 
 /// Lets others end the search for what is left on a damaged volume while it is being opened, because until then, this disk
@@ -558,7 +609,17 @@ impl Worker {
                     self.answer(&reply, r);
                 }
                 Ok(Message::MayLeave(reply)) => {
-                    let _ = reply.send(self.lend());
+                    let may_leave = self.lend();
+                    if may_leave {
+                        // Windows says itself when it stays.
+                        self.way_is_free = None;
+                    }
+                    let _ = reply.send(may_leave);
+                }
+                Ok(Message::MakeWay(reply)) => {
+                    self.make_way();
+                    self.publish();
+                    let _ = reply.send(());
                 }
                 Ok(Message::Stays) => self.take_back(),
                 Ok(Message::Sleep(done)) => {
@@ -823,6 +884,29 @@ impl Worker {
         }));
     }
 
+    /// A stick or a card can also have parts for Windows. If somebody ejects one of them in the Explorer, the whole medium goes, and
+    /// Windows only tells those who have asked about that part.
+    fn watch_locks(&mut self, is_open: bool) {
+        // Our own ones have nothing to do with the parts of Windows.
+        let letters = unsafe { GetLogicalDrives() } & !lock(&self.shared.letters).ours();
+        if !is_open || !self.info.removable_media {
+            self.locks = None;
+        } else if self.locks.as_ref().is_none_or(|l| l.letters != letters) {
+            let is_over = Arc::new(AtomicBool::new(false));
+            let (quiet, sender, opening) = (is_over.clone(), Mutex::new(self.sender.clone()), self.opening.clone());
+            let watches = self.source.watch_locks(Arc::new(move |change| {
+                if change != Change::Locks || quiet.load(Ordering::Relaxed) {
+                    return true;
+                }
+                stop_opening(&opening);
+                let (tx, rx) = mpsc::channel();
+                let is_sent = lock(&sender).send(Message::MakeWay(tx)).is_ok();
+                is_sent && rx.recv_timeout(REMOVAL_PATIENCE).is_ok()
+            }));
+            self.locks = Some(Locks { watches, is_over, letters });
+        }
+    }
+
     fn partitions(&self) -> Result<Vec<Partition>, Error> {
         guarded(|| Ok(partition::scan(&*self.source.open(false)?)?))
     }
@@ -842,6 +926,7 @@ impl Worker {
             return;
         }
         self.watch_removal();
+        self.watch_locks(true);
         let opened = self.open_volume(i);
         *lock(&self.opening) = None;
         let state = match opened {
@@ -1179,9 +1264,11 @@ impl Worker {
         let mut result = Ok(());
         for i in 0..self.slots.len() {
             result = result.and(self.unmount(i));
-            // Next time, the password is needed again.
-            self.slots[i].unlocked = None;
+            let s = &mut self.slots[i];
+            // Next time, the password is needed again. Until then, nothing comes back by itself.
+            (s.unlocked, s.lent) = (None, false);
         }
+        self.way_is_free = None;
         self.publish();
         if let Err(e) = result {
             return Reply::Failed(e.to_string());
@@ -1190,16 +1277,13 @@ impl Worker {
             return Reply::Done;
         }
         // Windows asks all programs about the removal, but this one has already agreed.
-        self.watch = None;
-        if self.info.removable_media {
-            // Nothing more to do for sticks and cards. Switching off a card reader would make
-            // it unusable for the next card.
-            return Reply::Done;
-        }
-        match self.source.eject() {
+        (self.watch, self.locks) = (None, None);
+        // Sticks and cards only have to be closed. Switching off a card reader would make it unusable for the next card.
+        match if self.info.removable_media { self.source.eject_medium() } else { self.source.eject() } {
             Ok(()) => Reply::Done,
             Err(e) => {
                 crate::log!("disk {} stays connected: {e}", self.number);
+                self.slots.iter_mut().filter(|s| s.entry.state == State::Ejected).for_each(|s| s.entry.state = State::StillConnected);
                 Reply::DoneStillConnected
             }
         }
@@ -1264,6 +1348,7 @@ impl Worker {
         if n > 0 {
             return SetupEnd::InUse(n);
         }
+        self.locks = None;
         // Whatever could not be saved is going to be erased anyway, unless that does not happen.
         let unsaved: Vec<String> = all.into_iter().filter_map(|i| self.unmount(i).is_err().then(|| self.slots[i].entry.label.clone())).collect();
         self.publish();
@@ -1371,10 +1456,30 @@ impl Worker {
             return false;
         }
         for i in all {
-            self.slots[i].lent = self.slots[i].drive.is_some();
+            // It can already be lent, and still has to come back.
+            self.slots[i].lent |= self.slots[i].drive.is_some();
             let _ = self.unmount(i);
         }
         true
+    }
+
+    /// Somebody has locked another part of the stick or card, usually to eject all of it. That cannot be refused, but Windows waits
+    /// until this is over. If files are open here, they stay open, and for a moment nobody can eject the medium. Whoever wants to
+    /// do that hears from Windows that it is still in use.
+    fn make_way(&mut self) {
+        let is_closed = self.lend();
+        crate::log!("disk {}: another part was locked, {}", self.number, if is_closed { "so this one is closed" } else { "but files are open here" });
+        let kept = if is_closed {
+            None
+        } else {
+            for s in &self.slots {
+                if let Some(Err(e)) = s.drive.as_ref().map(|d| d.fs().flush(None)) {
+                    crate::log!("{}: saving before the medium is ejected failed: {e}", s.entry.key);
+                }
+            }
+            self.source.keep_medium()
+        };
+        self.way_is_free = Some((Instant::now() + TIME_TO_EJECT, kept));
     }
 
     fn take_back(&mut self) {
@@ -1416,7 +1521,7 @@ impl Worker {
             }
             self.give_up(i);
         }
-        self.watch = None;
+        (self.watch, self.locks, self.way_is_free) = (None, None, None);
     }
 
     fn fall_asleep(&mut self) {
@@ -1519,6 +1624,15 @@ impl Worker {
             }
         }
         self.check_letters();
+        // Somebody may need several attempts to lock the other part.
+        self.watch_locks(self.way_is_free.is_some() || self.slots.iter().any(|s| s.drive.is_some()));
+        if self.way_is_free.as_ref().is_some_and(|(end, _)| Instant::now() >= *end) {
+            self.way_is_free = None;
+            // Nobody has ejected it, for example because it was only being checked.
+            if self.source.has_media() {
+                self.take_back();
+            }
+        }
         for i in 0..self.slots.len() {
             let Some(d) = &self.slots[i].drive else { continue };
             if d.take_lost_data() {
@@ -1695,6 +1809,8 @@ impl Manager {
                 asleep: None,
                 letters: 0,
                 watch: None,
+                locks: None,
+                way_is_free: None,
                 gone: own_gone,
                 opening: own_opening,
                 sender: own_sender,

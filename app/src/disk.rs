@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::*;
@@ -19,6 +20,8 @@ use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::UI::WindowsAndMessaging::GUID_IO_VOLUME_LOCK;
+use windows_sys::core::GUID;
 
 /// What Windows knows about a disk without looking at its contents.
 #[derive(Clone, Debug, Default)]
@@ -314,6 +317,8 @@ fn disks_of(volume: &str) -> io::Result<Vec<(u32, u64)>> {
 /// Something on a disk that Windows can use.
 pub struct WindowsVolume {
     path: String,
+    /// Somebody can see it, with a letter or in a folder.
+    is_shown: bool,
     /// Where on the disk it starts.
     start: u64,
     pub letter: Option<char>,
@@ -345,7 +350,7 @@ pub fn volumes(path: &str) -> io::Result<Vec<WindowsVolume>> {
                     // It can also be in a folder of another volume.
                     let mut places = letters.split(|&c| c == 0).filter(|p| p.len() == 3 && p[1..] == [u16::from(b':'), u16::from(b'\\')]);
                     let letter = places.next().and_then(|p| char::from_u32(p[0].into())).filter(|c| c.is_ascii_uppercase());
-                    out.push(WindowsVolume { path: volume, start, letter, label: win::text(&label), is_known: read != 0 });
+                    out.push(WindowsVolume { path: volume, is_shown: letters[0] != 0, start, letter, label: win::text(&label), is_known: read != 0 });
                 }
                 Ok(None) => {}
                 Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA as i32) => {
@@ -411,38 +416,70 @@ pub struct Erasing {
     device: AlignedDevice<RawDisk>,
 }
 
+/// Some programs do not share what they use.
+fn busy(e: io::Error) -> io::Error {
+    match e.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => io::ErrorKind::ResourceBusy.into(),
+        _ => e,
+    }
+}
+
+/// Makes sure that nobody else can use a volume of Windows until the handle is gone. If a program has a file on it open, that fails.
+fn lock_volume(v: &WindowsVolume) -> io::Result<Owned> {
+    const ATTEMPTS: u32 = 20;
+    let h = open_device(&v.path, GENERIC_READ | GENERIC_WRITE, 0).map_err(busy)?;
+    let mut attempt = 0;
+    // Virus scanners and the Explorer let go of it after a moment.
+    while let Err(e) = unsafe { control::<(), ()>(&h, FSCTL_LOCK_VOLUME, None, null_mut(), 0) } {
+        attempt += 1;
+        if attempt == ATTEMPTS {
+            crate::log!("a volume on the disk could not be locked: {e}");
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(h)
+}
+
+/// Writes everything that is still waiting. What Windows knows about the volume is of no use after that.
+fn dismount(h: &Owned) -> io::Result<()> {
+    unsafe { control::<(), ()>(h, FSCTL_DISMOUNT_VOLUME, None, null_mut(), 0) }.map(|_| ())
+}
+
 /// Takes a disk away from Windows. If a program still uses something on it, that fails, and nothing has happened.
 pub fn begin_erase(path: &str) -> io::Result<Erasing> {
-    const ATTEMPTS: u32 = 20;
     if is_needed(path) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Windows needs this disk"));
     }
-    // Some programs do not share what they use.
-    let busy = |e: io::Error| match e.raw_os_error().map(|c| c as u32) {
-        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => io::ErrorKind::ResourceBusy.into(),
-        _ => e,
-    };
-    let mut locked = Vec::new();
-    for v in volumes(path)? {
-        let h = open_device(&v.path, GENERIC_READ | GENERIC_WRITE, 0).map_err(busy)?;
-        let mut attempt = 0;
-        // Virus scanners and the Explorer let go of it after a moment.
-        while let Err(e) = unsafe { control::<(), ()>(&h, FSCTL_LOCK_VOLUME, None, null_mut(), 0) } {
-            attempt += 1;
-            if attempt == ATTEMPTS {
-                crate::log!("a volume on the disk could not be locked: {e}");
-                return Err(io::ErrorKind::ResourceBusy.into());
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        locked.push(h);
-    }
+    let locked = volumes(path)?.iter().map(lock_volume).collect::<io::Result<Vec<_>>>()?;
     let device = open(path, true).map_err(busy)?;
-    // Only after all of them are locked. What Windows knows about them is of no use any more.
-    for h in &locked {
-        unsafe { control::<(), ()>(h, FSCTL_DISMOUNT_VOLUME, None, null_mut(), 0) }?;
-    }
+    // Only after all of them are locked.
+    locked.iter().try_for_each(dismount)?;
     Ok(Erasing { path: path.into(), volumes: locked, device })
+}
+
+/// Ejects a stick or a card like the Explorer does: Windows closes everything it has on it, and then the device behaves as if there
+/// was no medium in it, until somebody plugs it in again. If there is nothing on it that Windows can read and shows, that is not
+/// necessary. Fails if a program still uses something.
+pub fn eject_medium(path: &str) -> io::Result<()> {
+    let used: Vec<WindowsVolume> = volumes(path)?.into_iter().filter(|v| v.is_shown && v.is_known).collect();
+    let locked = used.iter().map(lock_volume).collect::<io::Result<Vec<_>>>()?;
+    locked.iter().try_for_each(dismount)?;
+    let Some(any) = locked.first() else { return Ok(()) };
+    // Something may have locked the drawer while the volume was in use. Most devices do not have one, so this can fail.
+    let allow = PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: false.into() };
+    let _ = unsafe { control::<_, ()>(any, IOCTL_STORAGE_MEDIA_REMOVAL, Some(&allow), null_mut(), 0) };
+    unsafe { control::<(), ()>(any, IOCTL_STORAGE_EJECT_MEDIA, None, null_mut(), 0) }.map(|_| ())
+}
+
+/// As long as this exists, nobody can eject the medium. Pulling out a stick is always possible.
+pub struct Kept(#[expect(dead_code)] Owned);
+
+pub fn keep_medium(path: &str) -> io::Result<Kept> {
+    let h = open_device(path, FILE_READ_ATTRIBUTES, 0)?;
+    let prevent = PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: true.into() };
+    unsafe { control::<_, ()>(&h, IOCTL_STORAGE_EJECTION_CONTROL, Some(&prevent), null_mut(), 0) }?;
+    Ok(Kept(h))
 }
 
 impl Erasing {
@@ -637,6 +674,9 @@ pub enum Change {
     WantsToLeave,
     /// It stays after all.
     Stays,
+    /// Somebody wants to have a volume of Windows on the disk alone, usually to eject all of it. Windows waits until there is an
+    /// answer, but the answer makes no difference.
+    Locks,
 }
 
 type Listener = Box<dyn Fn(Change) -> bool + Send + Sync>;
@@ -663,12 +703,18 @@ unsafe extern "system" fn on_change(
         CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL => Change::Gone(name()),
         CM_NOTIFY_ACTION_DEVICEQUERYREMOVE => Change::WantsToLeave,
         CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED => Change::Stays,
+        CM_NOTIFY_ACTION_DEVICECUSTOMEVENT if is_lock(unsafe { &(*data).u.DeviceHandle.EventGuid }) => Change::Locks,
         _ => return ERROR_SUCCESS,
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(change))) {
         Ok(true) => ERROR_SUCCESS,
         _ => ERROR_BUSY,
     }
+}
+
+fn is_lock(event: &GUID) -> bool {
+    let number = |g: &GUID| (g.data1, g.data2, g.data3, g.data4);
+    number(event) == number(&GUID_IO_VOLUME_LOCK)
 }
 
 impl Watch {
@@ -694,12 +740,27 @@ impl Watch {
 
     /// Reports when Windows wants to remove one disk.
     pub fn removal(path: &str, listener: impl Fn(Change) -> bool + Send + Sync + 'static) -> io::Result<Watch> {
+        Watch::device(path, Box::new(listener))
+    }
+
+    /// Reports when somebody wants to have one of Windows' own volumes on a disk alone, as far as Windows shows them.
+    pub fn locks(path: &str, listener: Arc<dyn Fn(Change) -> bool + Send + Sync>) -> io::Result<Vec<Watch>> {
+        let shown = volumes(path)?.into_iter().filter(|v| v.is_shown);
+        let watch = |v: WindowsVolume| {
+            let listener = listener.clone();
+            // The disk itself has another listener for everything else.
+            Watch::device(&v.path, Box::new(move |change| change != Change::Locks || listener(change)))
+        };
+        shown.map(watch).collect()
+    }
+
+    fn device(path: &str, listener: Listener) -> io::Result<Watch> {
         let h = open_device(path, FILE_READ_ATTRIBUTES, 0)?;
         let mut f: CM_NOTIFY_FILTER = unsafe { std::mem::zeroed() };
         f.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE;
         f.u.DeviceHandle.hTarget = h.0;
         // Windows only needs the handle to find the device.
-        Watch::new(f, Box::new(listener))
+        Watch::new(f, listener)
     }
 }
 

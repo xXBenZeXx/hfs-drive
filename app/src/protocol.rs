@@ -21,6 +21,8 @@ pub enum State {
     Ready(Option<ReadOnly>),
     /// The user ejected it, but it is still plugged in.
     Ejected,
+    /// The same, but Windows still uses another part of the disk, so it must not be unplugged yet.
+    StillConnected,
     /// Made by a Mac, but not something this program can open.
     Unsupported(Content),
     Failed(Problem),
@@ -257,6 +259,11 @@ fn find<T: Copy>(all: &[T], word: impl Fn(T) -> &'static str, text: &str) -> Opt
 }
 
 impl State {
+    /// The user has ejected the volume.
+    pub fn is_ejected(self) -> bool {
+        matches!(self, State::Ejected | State::StillConnected)
+    }
+
     /// The volume is open, but there is no way to change anything on it. The state says why.
     pub fn is_only_for_reading(self) -> bool {
         matches!(self, State::Ready(Some(ReadOnly::ApfsSpecial | ReadOnly::OldFormat))) || self.has_gaps()
@@ -274,6 +281,7 @@ impl State {
             State::Opening => "opening".into(),
             State::Encrypted => "encrypted".into(),
             State::Ejected => "ejected".into(),
+            State::StillConnected => "still-connected".into(),
             State::Unsupported(c) => format!("unsupported:{}", content::word(c)),
             State::Failed(p) => format!("failed:{}", problem::word(p)),
         }
@@ -286,6 +294,7 @@ impl State {
             "opening" => State::Opening,
             "encrypted" => State::Encrypted,
             "ejected" => State::Ejected,
+            "still-connected" => State::StillConnected,
             "unsupported" => State::Unsupported(find(&CONTENT, content::word, detail)?),
             "failed" => State::Failed(find(&PROBLEM, problem::word, detail)?),
             _ => return None,
@@ -774,7 +783,7 @@ mod tests {
 
     #[test]
     fn everything_survives_the_way_through_the_pipe() {
-        let mut states = vec![State::Opening, State::Encrypted, State::Ready(None), State::Ejected];
+        let mut states = vec![State::Opening, State::Encrypted, State::Ready(None), State::Ejected, State::StillConnected];
         states.extend(READ_ONLY.map(|r| State::Ready(Some(r))));
         states.extend(CONTENT.map(State::Unsupported));
         states.extend(PROBLEM.map(State::Failed));

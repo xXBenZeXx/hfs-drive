@@ -56,6 +56,12 @@ struct Fake {
     asked: Mutex<Vec<Vec<u64>>>,
     /// Letters that nobody may have at that moment.
     reserved: AtomicU32,
+    /// Windows shows another part of the disk.
+    is_shared: AtomicBool,
+    /// Everybody who ever wanted to know when somebody locks that part.
+    locks: Mutex<Vec<Arc<Listener>>>,
+    /// So many keep the medium from being ejected.
+    keepers: AtomicU32,
 }
 
 impl Fake {
@@ -78,6 +84,9 @@ impl Fake {
             useless_letters: Mutex::default(),
             asked: Mutex::default(),
             reserved: AtomicU32::new(0),
+            is_shared: AtomicBool::new(false),
+            locks: Mutex::default(),
+            keepers: AtomicU32::new(0),
         })
     }
     fn medium(&self) -> Arc<MemDevice> {
@@ -87,6 +96,18 @@ impl Fake {
         // The disk has to be able to get another listener during the call.
         let listener = self.listener.lock().unwrap().clone().expect("somebody listens");
         listener(c)
+    }
+    /// Somebody locks the part that Windows shows. Windows waits until everybody knows it.
+    fn lock_other_part(&self) {
+        let listener = |n: usize| self.locks.lock().unwrap().get(n).cloned();
+        // There can be a new one meanwhile.
+        (0..).map_while(listener).for_each(|l| assert!(l(Change::Locks)));
+    }
+    /// The same, but it is the program itself. Then it cannot wait for its own answer.
+    fn lock_by_itself(&self) {
+        let start = Instant::now();
+        self.lock_other_part();
+        assert!(start.elapsed() < Duration::from_secs(1), "it waits for itself");
     }
     /// Waits until nothing is lost if the disk is pulled out. The disk must not have partitions.
     fn wait_until_closed(&self) {
@@ -113,6 +134,14 @@ impl Fake {
 }
 
 struct Connection(Arc<Fake>);
+
+struct Keeper(Arc<Fake>);
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.0.keepers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 impl Source for Connection {
     fn info(&self) -> DiskInfo {
@@ -142,6 +171,24 @@ impl Source for Connection {
         self.0.switched_off.store(true, Ordering::Relaxed);
         Ok(())
     }
+    fn eject_medium(&self) -> io::Result<()> {
+        if self.0.is_shared.load(Ordering::Relaxed) {
+            self.0.lock_by_itself();
+            if self.0.busy.load(Ordering::Relaxed) || self.0.keepers.load(Ordering::Relaxed) > 0 {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            *self.0.media.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+    fn keep_medium(&self) -> Option<Box<dyn Send>> {
+        self.0.keepers.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(Keeper(self.0.clone())))
+    }
+    fn watch_locks(&self, l: Arc<Listener>) -> Vec<Watch> {
+        self.0.locks.lock().unwrap().extend(self.0.is_shared.load(Ordering::Relaxed).then_some(l));
+        Vec::new()
+    }
     fn remove_useless_letters(&self, volumes: &[(u64, u64)]) -> bool {
         self.0.useless_letters.lock().unwrap().push(volumes.to_vec());
         false
@@ -162,6 +209,7 @@ impl Source for Connection {
         *self.0.health.lock().unwrap()
     }
     fn begin_erase(&self) -> io::Result<Box<dyn Erase>> {
+        self.0.lock_by_itself();
         if self.0.in_use.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
@@ -852,7 +900,8 @@ fn ejecting() {
     disk.busy.store(true, Ordering::Relaxed);
     assert_eq!(pc.manager.eject(&e[1].key, false), Reply::DoneStillConnected);
     let s = pc.manager.board().snapshot();
-    assert!(s.entries.iter().all(|e| e.state == State::Ejected && e.letter.is_none()));
+    // Nobody may say that it can be unplugged now.
+    assert!(s.entries.iter().all(|e| e.state == State::StillConnected && e.letter.is_none()));
     assert!(!root(&e[0]).exists());
     disk.check();
 
@@ -1409,6 +1458,113 @@ fn a_card_reader() {
     *disk.media.lock().unwrap() = Some(MemDevice::new(image("small512")));
     let other = pc.drives(1).remove(0);
     assert_ne!(other.size, e.size);
+}
+
+/// A stick can have a part for the Mac and one for Windows. Whichever of them somebody ejects, all of it goes, and nothing gets lost.
+#[test]
+fn a_stick_with_a_part_for_windows() {
+    let disk = Fake::with(image("journaled"), true, true);
+    disk.is_shared.store(true, Ordering::Relaxed);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let e = pc.drives(1).remove(0);
+    assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done);
+    let closed = || pc.manager.board().snapshot().entries.iter().all(|e| e.letter.is_none());
+    let path = root(&e).join("Datei.bin");
+
+    // The Explorer ejects the other part. As soon as Windows has its answer, everything is on the disk.
+    fs::write(&path, [7; 100_000]).unwrap();
+    disk.lock_other_part();
+    assert!(closed());
+    disk.check();
+    let stick = disk.media.lock().unwrap().take();
+    let s = pc.wait("empty list", |s| s.entries.is_empty());
+    assert_eq!(s.notices, []);
+    *disk.media.lock().unwrap() = stick;
+    let e = pc.drives(1).remove(0);
+    assert_eq!((fs::read(&path).unwrap(), e.state), (vec![7; 100_000], State::Ready(None)));
+
+    // Somebody locks it, for example to check it, and does not eject it. Two of them do not make a difference.
+    disk.lock_other_part();
+    disk.lock_other_part();
+    assert!(closed());
+    let e = pc.drives(1).remove(0);
+    assert_eq!(fs::read(&path).unwrap(), [7; 100_000]);
+
+    // A file is open. It stays open, and for a moment nobody can eject the medium. Windows still has some of the contents.
+    let open = root(&e).join("Offen.bin");
+    let mut file = fs::File::create(&open).unwrap();
+    io::Write::write_all(&mut file, &[8; 50_000]).unwrap();
+    disk.lock_other_part();
+    assert!(!closed() && disk.keepers.load(Ordering::Relaxed) == 1);
+    io::Write::write_all(&mut file, &[9; 50_000]).unwrap();
+    drop(file);
+    let end = Instant::now() + Duration::from_secs(10);
+    while disk.keepers.load(Ordering::Relaxed) > 0 {
+        assert!(Instant::now() < end, "it is kept for ever");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(fs::read(&open).unwrap() == [[8; 50_000], [9; 50_000]].concat());
+
+    // Now somebody ejects it here. As long as Windows still needs the other part, nobody may unplug the stick.
+    disk.busy.store(true, Ordering::Relaxed);
+    assert_eq!(pc.manager.eject(&e.key, false), Reply::DoneStillConnected);
+    assert_eq!(pc.manager.board().snapshot().entries[0].state, State::StillConnected);
+    assert_eq!(pc.manager.open(&e.key), Reply::Done);
+    pc.drives(1);
+    disk.busy.store(false, Ordering::Relaxed);
+    let stick = disk.medium();
+    let file = fs::File::open(&path).unwrap();
+    disk.lock_other_part();
+    drop(file);
+    // The program itself must not be the one that keeps the medium from being ejected.
+    assert_eq!((disk.keepers.load(Ordering::Relaxed), pc.manager.eject(&e.key, false)), (1, Reply::Done));
+    assert!(disk.media.lock().unwrap().is_none() && !disk.switched_off.load(Ordering::Relaxed));
+    let s = pc.wait("empty list", |s| s.entries.is_empty());
+    assert_eq!(s.notices, []);
+    *disk.media.lock().unwrap() = Some(stick);
+    disk.check();
+    pc.drives(1);
+
+    // Erasing the stick locks the other part as well.
+    let end = pc.manager.set_up(setup(&only_disk(&pc), Kind::HfsPlus, "Neu"), |_, _| true);
+    assert!(matches!(&end, SetupEnd::Done(l) if l[0].is_some()), "{end:?}");
+}
+
+/// While somebody else has the part for Windows, the volumes next to it are closed for a moment. If somebody ejects them in that time,
+/// they must not come back.
+#[test]
+fn a_moment_next_to_a_part_for_windows() {
+    let disks = ["journaled", "small512"].map(|name| Fake::with(image(name), true, true));
+    let pc = Computer::new();
+    let mut keys = Vec::new();
+    for d in &disks {
+        d.is_shared.store(true, Ordering::Relaxed);
+        pc.plug_in(d);
+        let new = pc.drives(keys.len() + 1).into_iter().map(|e| e.key).find(|k| !keys.contains(k));
+        keys.extend(new);
+    }
+    let are_closed = || pc.manager.board().snapshot().entries.iter().all(|e| e.letter.is_none());
+
+    // Somebody needs several attempts. The time begins again with every one of them.
+    disks.iter().for_each(|d| d.lock_other_part());
+    std::thread::sleep(Duration::from_secs(2));
+    let start = Instant::now();
+    disks.iter().for_each(|d| d.lock_other_part());
+    pc.wait("one of them", |s| s.entries.iter().any(|e| e.letter.is_some()));
+    assert!(start.elapsed() > Duration::from_millis(2900), "{:?}", start.elapsed());
+    pc.drives(2);
+
+    // Windows wants to remove the first disk, and somebody ejects the second one here. Then Windows changes its mind.
+    disks.iter().for_each(|d| d.lock_other_part());
+    assert!(disks[0].windows_asks(Change::WantsToLeave));
+    disks[1].busy.store(true, Ordering::Relaxed);
+    assert_eq!(pc.manager.eject(&keys[1], false), Reply::DoneStillConnected);
+    assert!(disks[1].windows_asks(Change::Stays));
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(are_closed());
+    assert!(disks[0].windows_asks(Change::Stays));
+    assert_eq!(pc.drives(1).iter().find(|e| e.letter.is_some()).map(|e| &e.key), keys.first());
 }
 
 #[test]

@@ -76,7 +76,7 @@ pub fn state(e: &Entry) -> String {
         State::Ready(Some(_)) => t!("Read-only", "Nur Lesen"),
         State::Opening => t!("Is being opened", "Wird geöffnet"),
         State::Encrypted => t!("Encrypted", "Verschlüsselt"),
-        State::Ejected => t!("Ejected", "Ausgeworfen"),
+        State::Ejected | State::StillConnected => t!("Ejected", "Ausgeworfen"),
         State::Unsupported(_) | State::Failed(_) => t!("Cannot be opened", "Lässt sich nicht öffnen"),
     }
 }
@@ -84,6 +84,14 @@ pub fn state(e: &Entry) -> String {
 /// Size and state of a volume.
 pub fn summary(e: &Entry) -> String {
     if e.size == 0 { state(e) } else { format!("{}, {}", size(e.size), state(e)) }
+}
+
+/// Windows uses another part of a disk that was ejected here.
+pub fn still_connected() -> String {
+    t!(
+        "Windows still uses the disk. Before you unplug it, use “Safely Remove Hardware” in the taskbar.",
+        "Windows verwendet den Datenträger noch. Vor dem Abziehen „Hardware sicher entfernen“ in der Taskleiste verwenden.",
+    )
 }
 
 /// The same as [`explanation`], where disk images need other words.
@@ -230,7 +238,9 @@ pub fn explanation(e: &Entry) -> String {
             "Enter the password to open this drive. The recovery key works as well.",
             "Zum Öffnen das Passwort eingeben. Der Wiederherstellungsschlüssel geht auch.",
         ),
+        State::Ejected if !e.external => t!("The drive letter is free again.", "Der Laufwerksbuchstabe ist wieder frei."),
         State::Ejected => t!("The drive can be unplugged now.", "Das Laufwerk kann jetzt abgezogen werden."),
+        State::StillConnected => still_connected(),
         State::Unsupported(_) => t!(
             "This drive belongs to a RAID that was set up on a Mac. HFS Drive cannot open it.",
             "Dieses Laufwerk gehört zu einem RAID, das an einem Mac eingerichtet wurde. HFS Drive kann es nicht öffnen.",

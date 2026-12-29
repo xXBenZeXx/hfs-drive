@@ -306,7 +306,7 @@ fn announce_all(all: &[Entry]) {
 }
 
 fn announce(e: &Entry) {
-    if matches!(e.state, State::Opening | State::Ejected) {
+    if e.state == State::Opening || e.state.is_ejected() {
         return;
     }
     let recent: Vec<String> = app(|a| {
@@ -492,7 +492,7 @@ fn has_new_gaps(before: Option<&Entry>, now: &Entry) -> bool {
 /// Messages stay in the list of Windows. "The drive can be unplugged now" must not still be there
 /// when the drive is in use again.
 fn is_open_again(before: &[Entry], after: &[Entry]) -> bool {
-    after.iter().any(|e| e.state != State::Ejected && before.iter().any(|o| o.key == e.key && o.state == State::Ejected))
+    after.iter().any(|e| !e.state.is_ejected() && before.iter().any(|o| o.key == e.key && o.state.is_ejected()))
 }
 
 /// Shows all notices with a higher number than `last`. They wait until the user has seen them.
@@ -896,10 +896,7 @@ fn on_answer(a: Answer) {
         (Request::Eject { .. }, Ok(Reply::DoneStillConnected)) => message(
             &[],
             &t!("{label} was ejected", "{label} wurde ausgeworfen"),
-            &t!(
-                "Windows still uses the disk. Before you unplug it, use “Safely Remove Hardware” in the taskbar.",
-                "Windows verwendet den Datenträger noch. Vor dem Abziehen „Hardware sicher entfernen“ in der Taskleiste verwenden.",
-            ),
+            &text::still_connected(),
             false,
         ),
         (Request::Write { on: true, .. }, Ok(Reply::Done)) => {
@@ -979,7 +976,7 @@ fn actions(e: &Entry) -> Vec<Action> {
         State::Encrypted if e.image => vec![Action::Unlock, Action::Eject],
         s if s.is_only_for_reading() && !e.write => vec![Action::Open, Action::Save, Action::Check, Action::Eject],
         State::Ready(_) => vec![Action::Open, Action::Save, Action::Check, Action::Write, Action::Eject],
-        State::Ejected => vec![Action::OpenAgain],
+        State::Ejected | State::StillConnected => vec![Action::OpenAgain],
         State::Opening => vec![],
         State::Encrypted => vec![Action::Unlock],
         // The hardware can be the reason, and it still answers.
@@ -1576,7 +1573,7 @@ mod tests {
                 assert!(all.contains(&Action::Check) && all.iter().all(|a| (*a as usize) < 8), "{state:?}");
             }
         }
-        assert!([State::Opening, State::Encrypted, State::Ejected].into_iter().all(|s| !actions(&e("1.1", s)).contains(&Action::Check)));
+        assert!([State::Opening, State::Encrypted, State::Ejected, State::StillConnected].into_iter().all(|s| !actions(&e("1.1", s)).contains(&Action::Check)));
     }
 
     #[test]
