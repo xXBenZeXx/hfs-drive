@@ -4,7 +4,11 @@
 use std::path::Path;
 
 const ICON: &str = "assets/hfsdrive.ico";
-const PROGRAMS: [(&str, &str); 2] = [("hfsdrive", "HFS Drive command line"), ("hfsdrive-tray", "HFS Drive")];
+/// What Mac drives look like in the Explorer.
+const DRIVE_ICON: &str = "assets/drive.ico";
+/// Name, description and symbols of each program. The first symbol is its own.
+const PROGRAMS: [(&str, &str, &[&str]); 2] =
+    [("hfsdrive", "HFS Drive command line", &[ICON]), ("hfsdrive-tray", "HFS Drive", &[ICON, DRIVE_ICON])];
 
 /// Modern controls, sharp text on every monitor, no administrator rights.
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -38,20 +42,21 @@ fn put32(b: &mut Vec<u8>, v: usize) {
 }
 
 /// An .ico file has a list with the place of each picture. In a program the list has their
-/// numbers instead.
-fn icons(ico: &[u8]) -> Vec<Resource> {
-    let le = |o: usize, n: usize| ico[o..o + n].iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b));
-    let count = le(4, 2);
-    let mut group = ico[..6].to_vec();
-    let mut out = Vec::new();
-    for i in 0..count {
-        let e = 6 + i * 16;
-        let (size, at) = (le(e + 8, 4), le(e + 12, 4));
-        group.extend_from_slice(&ico[e..e + 12]);
-        put16(&mut group, i + 1);
-        out.push(Resource { kind: RT_ICON, id: i as u32 + 1, data: ico[at..at + size].to_vec() });
+/// numbers instead. The symbols are numbered from 1.
+fn icons(all: &[&str]) -> Vec<Resource> {
+    let mut out: Vec<Resource> = Vec::new();
+    for (no, file) in (1..).zip(all) {
+        let ico = std::fs::read(file).expect("the icon");
+        let le = |o: usize, n: usize| ico[o..o + n].iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b));
+        let mut group = ico[..6].to_vec();
+        for e in (0..le(4, 2)).map(|i| 6 + i * 16) {
+            let (size, at, id) = (le(e + 8, 4), le(e + 12, 4), out.len() + 1);
+            group.extend_from_slice(&ico[e..e + 12]);
+            put16(&mut group, id);
+            out.push(Resource { kind: RT_ICON, id: id as u32, data: ico[at..at + size].to_vec() });
+        }
+        out.push(Resource { kind: RT_GROUP_ICON, id: no, data: group });
     }
-    out.push(Resource { kind: RT_GROUP_ICON, id: 1, data: group });
     out
 }
 
@@ -187,11 +192,11 @@ fn object(mut resources: Vec<Resource>) -> Vec<u8> {
 }
 
 fn main() {
-    println!("cargo::rerun-if-changed={ICON}");
-    println!("cargo::rerun-if-changed=build.rs");
-    let ico = std::fs::read(ICON).expect("the icon");
-    for (program, description) in PROGRAMS {
-        let mut resources = icons(&ico);
+    for file in [ICON, DRIVE_ICON, "build.rs"] {
+        println!("cargo::rerun-if-changed={file}");
+    }
+    for (program, description, symbols) in PROGRAMS {
+        let mut resources = icons(symbols);
         resources.push(Resource { kind: RT_VERSION, id: 1, data: version(program, description) });
         resources.push(Resource { kind: RT_MANIFEST, id: 1, data: MANIFEST.into() });
         let file = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join(format!("{program}.res.o"));

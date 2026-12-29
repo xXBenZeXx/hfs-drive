@@ -200,10 +200,16 @@ pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io:
     set_registry(root, key, name, REG_OPTION_NON_VOLATILE, REG_DWORD, &value.to_le_bytes())
 }
 
-/// Writes a text to the registry. If the key does not exist yet, Windows forgets it as soon as the user signs out.
+/// Writes a text to the registry. If the key does not exist yet, Windows forgets it as soon as the user signs out. That is
+/// also true for all keys that lead to it, and nobody can put anything lasting into them. So these should be there before.
 pub fn set_registry_text_for_now(root: HKEY, key: &str, name: &str, value: &str) -> io::Result<()> {
     let value: Vec<u8> = wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
     set_registry(root, key, name, REG_OPTION_VOLATILE, REG_SZ, &value)
+}
+
+/// Creates a key if it is not there yet.
+pub fn create_registry_key(root: HKEY, key: &str) -> io::Result<()> {
+    open_or_create(root, key, REG_OPTION_NON_VOLATILE).map(|h| _ = unsafe { RegCloseKey(h) })
 }
 
 /// Deletes a key and everything in it. It does not have to be there.
@@ -214,23 +220,23 @@ pub fn delete_registry_key(root: HKEY, key: &str) -> io::Result<()> {
     }
 }
 
-fn set_registry(root: HKEY, key: &str, name: &str, option: u32, kind: u32, value: &[u8]) -> io::Result<()> {
+/// Deletes a key if there are no others in it.
+pub fn delete_last_registry_key(root: HKEY, key: &str) {
+    unsafe { RegDeleteKeyW(root, wide(key).as_ptr()) };
+}
+
+/// The option is only for a new key, and for all new keys that lead to it.
+fn open_or_create(root: HKEY, key: &str, option: u32) -> io::Result<HKEY> {
     let mut h: HKEY = null_mut();
+    match unsafe { RegCreateKeyExW(root, wide(key).as_ptr(), 0, null(), option, KEY_SET_VALUE, null(), &mut h, null_mut()) } {
+        ERROR_SUCCESS => Ok(h),
+        r => Err(io::Error::from_raw_os_error(r as i32)),
+    }
+}
+
+fn set_registry(root: HKEY, key: &str, name: &str, option: u32, kind: u32, value: &[u8]) -> io::Result<()> {
+    let h = open_or_create(root, key, option)?;
     unsafe {
-        let r = RegCreateKeyExW(
-            root,
-            wide(key).as_ptr(),
-            0,
-            null(),
-            option,
-            KEY_SET_VALUE,
-            null(),
-            &mut h,
-            null_mut(),
-        );
-        if r != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(r as i32));
-        }
         let r = RegSetValueExW(h, wide(name).as_ptr(), 0, kind, value.as_ptr(), value.len() as u32);
         RegCloseKey(h);
         if r == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }

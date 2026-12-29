@@ -165,8 +165,8 @@ struct App {
     last_notice: u64,
     /// Drive letters at the last look.
     letters: u32,
-    /// Letters for which the Explorer has the command "Eject", as soon as that is certain.
-    ejectable: Option<Vec<char>>,
+    /// Letters for which the Explorer has the symbol and the command "Eject", as soon as that is certain.
+    shown: Option<Vec<char>>,
     /// What a click on the message of the symbol does.
     click: Click,
     /// Volumes that have just appeared.
@@ -223,23 +223,9 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     d
 }
 
-/// The Explorer shows the command "Eject" for the drives that are open now.
-fn update_command(list: &[Entry]) {
-    let mut letters: Vec<char> = list.iter().filter_map(|e| e.letter).collect();
-    letters.sort();
-    if app(|a| a.ejectable.as_ref() == Some(&letters)) {
-        return;
-    }
-    if let Err(e) = explorer::show_eject(explorer::COMMANDS, &letters) {
-        crate::log!("the Explorer does not get the command for ejecting: {e}");
-    }
-    app(|a| a.ejectable = Some(letters));
-}
-
 /// Shows the symbol if there is something to show, with the drives as its description.
 fn update_icon() {
     let list = entries();
-    update_command(&list);
     let (window, was_visible, lingering) = app(|a| (a.window, a.visible, a.lingering));
     let visible = !list.is_empty() || lingering;
     let mut d = icon_data(window);
@@ -398,8 +384,29 @@ fn is_same_drive(old: &Entry, new: &Entry) -> bool {
     (&old.key, &old.label) == (&new.key, &new.label) && is_same_state
 }
 
+fn notify_explorer(letter: char, event: SHCNE_ID) {
+    let path = wide(format!("{letter}:\\"));
+    unsafe { SHChangeNotify(event as i32, SHCNF_PATHW, path.as_ptr().cast(), null()) };
+}
+
+/// The Explorer has the symbol and the command "Eject" for these drives, and for no others.
+fn update_explorer(drives: &[Entry]) {
+    let mut letters: Vec<char> = drives.iter().filter_map(|e| e.letter).collect();
+    letters.sort();
+    if app(|a| a.shown.as_ref() == Some(&letters)) {
+        return;
+    }
+    if let Err(e) = explorer::show(explorer::CLASSES, &letters) {
+        crate::log!("the Explorer does not get the symbol and the command for Mac drives: {e}");
+    }
+    let before = app(|a| a.shown.replace(letters.clone())).unwrap_or_default();
+    // It keeps the symbol it has seen first, and it may have been faster than this program.
+    ('A'..='Z').filter(|l| before.contains(l) != letters.contains(l)).for_each(|l| notify_explorer(l, SHCNE_UPDATEITEM));
+}
+
 /// The Explorer does not always notice by itself that a drive has come or gone.
 fn tell_explorer(before: &[Entry], after: &[Entry]) {
+    update_explorer(&entries());
     let letters = unsafe { GetLogicalDrives() };
     let gone = app(|a| std::mem::replace(&mut a.letters, letters)) & !letters;
     let find = |list: &[Entry], l: char| list.iter().find(|e| e.letter == Some(l)).cloned();
@@ -414,13 +421,11 @@ fn tell_explorer(before: &[Entry], after: &[Entry]) {
         if is_same && !is_gone {
             continue;
         }
-        let path = wide(format!("{l}:\\"));
-        let tell = |event: SHCNE_ID| unsafe { SHChangeNotify(event as i32, SHCNF_PATHW, path.as_ptr().cast(), null()) };
         if old.is_some() || is_gone {
-            tell(SHCNE_DRIVEREMOVED);
+            notify_explorer(l, SHCNE_DRIVEREMOVED);
         }
         if new.is_some() {
-            tell(SHCNE_DRIVEADD);
+            notify_explorer(l, SHCNE_DRIVEADD);
         }
     }
 }
@@ -1407,7 +1412,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         },
         WM_DESTROY => {
             unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(h)) };
-            let _ = explorer::show_eject(explorer::COMMANDS, &[]);
+            update_explorer(&[]);
             let _ = toast::remove(NOW);
             unsafe { PostQuitMessage(0) };
         }
@@ -1489,7 +1494,7 @@ pub fn run(call: Call) -> io::Result<()> {
             lingering: false,
             last_notice: 0,
             letters: GetLogicalDrives(),
-            ejectable: None,
+            shown: None,
             click: Click::Nothing,
             announced: Vec::new(),
             asking: None,
