@@ -84,7 +84,10 @@ impl Template {
         r
     }
     /// Puts something from [`Template::inside`] into a window.
-    pub fn put_into(&self, h: HWND, on_event: DLGPROC, about: isize) -> HWND {
+    ///
+    /// # Safety
+    /// `h` has to be a window of this thread.
+    pub unsafe fn put_into(&self, h: HWND, on_event: DLGPROC, about: isize) -> HWND {
         let inside = unsafe { CreateDialogIndirectParamW(null_mut(), self.aligned().as_ptr().cast(), h, on_event, about) };
         if inside.is_null() {
             crate::log!("a part of a window could not be made: {}", std::io::Error::last_os_error());

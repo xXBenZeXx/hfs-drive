@@ -104,7 +104,7 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 
 - **Mac OS Extended (HFS+)** is the best choice for most people. Every Mac can use it, and HFS Drive can read and write it.
 - **APFS** needs macOS 10.13 or later. Writing to it in Windows is still experimental.
-- **Several parts:** With "Divide", the drive gets two to four parts. Each one has its own name, format and size, and the last one gets what is left. For files that go back and forth, choose **exFAT** for one of them. Every PC with Windows and every Mac can use it without another program.
+- **Several parts:** With "Divide", the drive gets as many parts as you like, up to 23. Each of them needs a free drive letter in Windows, so it can also be fewer. Every part has its own name and format. Type a size for those that matter to you, and all others share what is left. For files that go back and forth, choose **exFAT** for one of them. Every PC with Windows and every Mac can use it without another program.
 - After that, HFS Drive may write to the new volumes at once. For HFS+ and APFS, other PCs with Windows also need HFS Drive.
 - You cannot change the size of a part later without formatting the whole drive again. If you eject one part, all of them are ejected, also when you eject the exFAT part in the Explorer.
 - HFS Drive only offers drives that are connected with USB or FireWire, and memory cards. It never offers disks inside of the computer, or a drive that Windows itself is on.

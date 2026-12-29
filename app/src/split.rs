@@ -606,7 +606,6 @@ impl Form {
                         SetTimer(h, TIMER, PAUSE, None);
                         self.update(h);
                     }
-                    (COUNT, EN_KILLFOCUS) => self.take_count(h),
                     _ => return 0,
                 },
                 _ => return 0,
