@@ -92,6 +92,10 @@ Click the HFS Drive symbol next to the clock. If you do not see it, click the sm
 - **Damaged drives are not a dead end.** HFS Drive [shows everything that is left](DETAILS.md#damaged-drives) and tells you that something may be missing.
 - **It is tested.** More than 500 automated tests run before a release. The [details](DETAILS.md#what-was-tested) say what was tested, and also what was not.
 
+## Why I made this
+
+I wanted to read a hard disk from a Mac on my Windows PC. The only open source program I found was [HFSExplorer](https://www.catacombae.org/hfsexplorer/). It is good for copying files out, but it needs Java and has its own window. I wanted to see the drive in the Explorer, like in MacDrive, which I really liked. So I started HFS Drive.
+
 ## Questions
 
 <details>
