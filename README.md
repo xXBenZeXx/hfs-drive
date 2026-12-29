@@ -47,6 +47,8 @@ Free, open source, and no Mac needed.
 
 You need a 64-bit PC with Windows 11, or Windows 10 version 1809 or later.
 
+The same setup is also for PCs with Windows 11 and an ARM processor, such as Snapdragon. This is new and was only tested [on a virtual machine without a real USB drive](DETAILS.md#what-was-tested) so far.
+
 <details>
 <summary><b>Windows or Edge shows a warning</b></summary>
 <br>

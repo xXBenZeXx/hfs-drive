@@ -155,6 +155,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - **Formatting, with a test build of 0.12.0:** A USB stick with 128 GB was formatted on the real PC, first with HFS+ and then with APFS. Both times, 150 new files were still right after the drive was closed and opened again, and "Check drive" found no errors.
 - **Messages, with 0.10.0:** Clicks on them worked in Windows 10 and Windows 11, also later in the notification center.
 - **Windows 11 (26H2), freshly installed, in a virtual machine, with 0.9.0:** Installing, reading and writing on HFS+ and APFS, ejecting and a restart worked without a problem. An encrypted drive was not opened there. With Smart App Control on, Windows blocked installing, updating and uninstalling. HFS Drive kept running if it was already installed.
+- **Windows 11 (25H2) on ARM, with a test build of 0.13.0:** This was a virtual machine of GitHub with an ARM processor, and the Mac drive was a virtual disk. All 829 files that a Mac had written to HFS+ and APFS were read correctly. After writing, 638 new files were still right when the disk was connected again, and Apple's own checker found nothing wrong with the HFS+ volume. "Copy everything", "Check drive", disk images, an update and uninstalling worked as well. All automatic tests passed there. An encrypted drive was only opened in those.
 - **Windows 10 (22H2) in a virtual machine, with 0.9.0:** HFS+, APFS and encrypted APFS could be read and changed, and everything was still right after a restart.
 - **Power cuts, with 0.9.0:** The virtual machine with Windows 10 was switched off five times in the middle of writing to HFS+ and APFS. At most the last 3.5 seconds were lost, and no drive was damaged.
 - **Update from 0.8.0 to 0.9.0 in Windows 10:** All settings stayed the same.
@@ -175,6 +176,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 **Not tested yet**
 
 - a second real PC, and a real PC with Windows 10
+- a real PC with ARM, a real USB drive on it, and Windows 10 on ARM
 - Windows 10 before version 22H2
 - macOS 14 and older
 - Time Machine backups made by a real Mac
@@ -191,6 +193,12 @@ Needed: Rust with the target `x86_64-pc-windows-gnu`, and Inno Setup 6.
 
 ```
 powershell -File installer\build.ps1
+```
+
+This setup is only for Intel and AMD. The programs for ARM are built by the workflow "Windows on ARM" on a computer of GitHub, which also runs all tests there. Unpack them into a folder, and both kinds go into one setup:
+
+```
+powershell -File installer\build.ps1 -Arm FOLDER
 ```
 
 `installer\winget.ps1` then makes the files for the Windows Package Manager in `installer\output\winget` and checks them. They can be submitted to https://github.com/microsoft/winget-pkgs as soon as the setup is on the releases page and everybody can download it.

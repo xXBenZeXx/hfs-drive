@@ -27,5 +27,8 @@ Installers:
 - Architecture: x64
   InstallerUrl: {url}
   InstallerSha256: {hash}
+- Architecture: arm64
+  InstallerUrl: {url}
+  InstallerSha256: {hash}
 ManifestType: installer
 ManifestVersion: 1.28.0
