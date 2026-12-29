@@ -442,7 +442,7 @@ impl Folder {
     /// Whether this is a resource fork from an earlier attempt. If something is missing in the list, it can also be the copy of a
     /// file that looks the same, and nobody knows whether that file can be read again.
     fn is_ours(&self, path: &Path) -> bool {
-        let mut start = [0; 64];
+        let mut start = [0; AppleDouble::BEGINNING];
         self.is_whole && File::open(path).and_then(|f| f.seek_read(&mut start, 0)).is_ok_and(|n| AppleDouble::is_from_here(&start[..n]))
     }
 

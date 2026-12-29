@@ -5,13 +5,29 @@ use hfsplus::btree::ForkMap;
 use hfsplus::format::{ForkKind, ID_ROOT};
 use hfsplus::unicode::decompose;
 
+/// What macOS always has in front of a resource fork.
+pub const BEFORE_FORK: usize = 3810;
+
+/// The size of the file for a resource fork of this size.
+pub fn size_with(fork: usize) -> u64 {
+    (BEFORE_FORK + fork) as u64
+}
+
+/// What is between the notes of the Finder and the resource fork: an empty list of attributes, and a mark in the space for them.
+pub fn behind_the_notes() -> Vec<u8> {
+    let list = [&b"\0\0ATTR\0\0\0\0"[..], &[0, 0, 0x0E, 0xE2, 0, 0, 0, 120], &[0; 20], b"HFS Drive"].concat();
+    [&list[..], &vec![0; BEFORE_FORK - 82 - list.len()]].concat()
+}
+
 /// Takes the file for a resource fork apart, without the help of the program: the notes of the Finder and the fork.
 pub fn apart(double: &[u8]) -> (&[u8], &[u8]) {
     let number = |at: usize, len: usize| double[at..at + len].iter().fold(0, |n, b| n << 8 | usize::from(*b));
     assert_eq!((number(0, 4), number(4, 4), number(24, 2)), (0x51607, 0x20000, 2), "two parts of a file with version 2");
     let part = |at: usize| (number(at, 4), &double[number(at + 4, 4)..][..number(at + 8, 4)]);
     let ((notes, finder), (resources, fork)) = (part(26), part(38));
-    assert_eq!((notes, finder.len(), resources, double.len()), (9, 32, 2, 82 + fork.len()));
+    assert_eq!((notes, resources, double.len()), (9, 2, BEFORE_FORK + fork.len()));
+    let (finder, rest) = finder.split_at(32);
+    assert!(rest == behind_the_notes(), "not like macOS");
     (finder, fork)
 }
 

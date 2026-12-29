@@ -121,6 +121,7 @@ Every drive has a list of all its files. If a part of it is damaged or cannot be
 - Characters that Windows does not allow in names appear as similar wide characters, such as ？ for ?. The names on the drive stay the same.
 - Some old Mac files, such as fonts and clippings, keep their contents in a second part called the resource fork. It also holds most of the programs from the time before Mac OS X. Windows cannot show this part, so such files often appear with 0 bytes, and the Explorer does not copy it.
 - "Copy everything" saves the resource fork in a hidden file next to the copy. For "Font", it is called "._Font". macOS uses the same names and the same format, AppleDouble, on drives that have no place for resource forks. The type of the original and the program it belongs to are in there as well. For files without a resource fork, they are not kept. Always keep both files together.
+- If you bring both files to a Mac on a stick with exFAT or FAT32, it shows them as one, and copies them as one. If they already are two files on a Mac drive, `dot_clean -m` in the Terminal, followed by the folder, puts them together again.
 - Many NAS do not accept names that begin with "._". There, the hidden file is called "Font (resource fork)". macOS only finds it under the name "._Font".
 - Owners and permissions from the Mac have no effect.
 - Links to folders appear as small text files with the target in them.
@@ -148,7 +149,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 
 **Windows**
 
-- **Reading and writing, with 0.11.0:** On the real PC, 0.11.0 read all files on a USB stick with HFS+ and APFS exactly like 0.10.0, and 0.11.1 read them exactly like 0.11.0. With 0.11.0, about 200 new files on each volume were still right after writing, changing and opening it again.
+- **Reading and writing, with 0.11.0:** On the real PC, 0.11.0 read all files on a USB stick with HFS+ and APFS exactly like 0.10.0, and 0.11.1 and a test build of 0.12.0 read them exactly like 0.11.0. With 0.11.0, about 200 new files on each volume were still right after writing, changing and opening it again.
 - **Copy everything, with 0.10.0:** A USB stick with HFS+ and APFS was copied on the real PC, 3,654 and 7,378 files. Every copy was the same as the original. This also worked when it was stopped and continued, and when the stick was pulled out in the middle of a large file and plugged in again.
 - **Swapped drives, with a test build shortly before 0.11.1:** Two copies of 427 files from a USB stick were paused, and another stick with the same file names got its letter. HFS Drive waited for the right one and then went on, and every file was right. With the finished 0.11.1, the letter led to other files twice during a copy of 3,654 files, and none of them was taken.
 - **Formatting, with a test build of 0.12.0:** A USB stick with 128 GB was formatted on the real PC, first with HFS+ and then with APFS. Both times, 150 new files were still right after the drive was closed and opened again, and "Check drive" found no errors.
@@ -163,9 +164,10 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 
 - **A USB stick and a MacBook with macOS 26:** HFS Drive read every file from the Mac correctly on HFS+, APFS and encrypted APFS. After writing with 0.7.0 (HFS+), 0.8.0 (APFS) and 0.9.0 (encrypted APFS), the Mac found nothing wrong with the drives.
 - **Virtual Macs with macOS 15 and 26, with 0.9.0:** Apple's own checker found nothing wrong after writing to APFS, with and without encryption. macOS read all files correctly, and Windows and macOS could take turns. This includes drives that a Mac has encrypted later or decrypted again.
+- **Sticks formatted in Windows, with a test build of 0.12.0:** A virtual Mac with macOS 26 got images of eight whole sticks, from 200 MB to 4 TB, with HFS+ and APFS and files on them. It opened them by itself, read every file correctly and wrote to them. Apple's own checkers found nothing wrong before and after that, only First Aid does not look at whole disks as small as 200 MB. HFS Drive read everything back correctly, also from a stick that the Mac had encrypted.
 - **Disk images that were made on Macs, with 0.7.0:** They were read correctly.
 - **Old HFS, with 0.10.0:** Only with disk images. 765 files on disks from a Mac, an Apple IIGS and Linux were the same as what another program reads from them.
-- **Resource forks, with a test build of 0.12.0:** Only with disk images, and not yet with a Mac. On 17 images, most of them made by Macs, 7-Zip and hfsutils found the same resource forks. In thousands of images that were broken on purpose, missing ones were noted, except in the rare case described in [Damaged drives](#damaged-drives). Copying to a Samba server worked, also if it does not accept names that begin with "._".
+- **Resource forks, with a test build of 0.12.0:** On 17 disk images, most of them made by Macs, 7-Zip and hfsutils found the same resource forks. In thousands of images that were broken on purpose, missing ones were noted, except in the rare case described in [Damaged drives](#damaged-drives). Copying to a Samba server worked, also if it does not accept names that begin with "._". On virtual Macs with macOS 15 and 26, copies from exFAT and FAT32 kept everything, in the Finder and in the Terminal, and `dot_clean` worked as well.
 - **Damaged drives, with 0.11.0:** Only with thousands of disk images that were broken on purpose. Files either had the right contents or led to an error. On a badly damaged HFS+ drive, files that were deleted earlier can appear again. 21 intact volumes, most of them made by Macs, were never called damaged.
 - **Check drive, with a test build of 0.12.0:** Only with disk images, apart from the USB stick that was formatted in Windows. About 250 volumes, nearly all of them made or changed by Macs, were never called damaged by mistake. More than 40,000 volumes were changed at random, and whenever files were missing or different after that, HFS Drive noticed it. There is one exception: if only the size of a file is lost, it looks like an empty file. Of 1,800 broken HFS+ volumes, HFS Drive called 232 healthy, and Apple's own checker agreed. For APFS, the checker `apfsck` was used. It also notices wrong values in some internal fields that do not change any file.
 - **Formatted disk images, with a test build of 0.12.0:** They had 64 MB to 36 TB. Up to 8 TB, Apple's own checker (HFS+), `apfsck` (APFS) and `sgdisk` (partition table) found nothing wrong, neither before nor after files were written. This includes disks with old contents and disks that were pulled out in the middle.
@@ -179,8 +181,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 - older Mac drives encrypted with FileVault
 - a real disk from before 1998
 - a drive that is really damaged or failing
-- whether macOS puts the resource forks from a copy together with their files again
-- using a drive on a Mac that was formatted in Windows
+- a real Mac with a drive that was formatted in Windows, or with resource forks from a copy
 - formatting a real SD card
 - "Copy everything" to a drive with FAT32 or exFAT, or to a real NAS
 

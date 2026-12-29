@@ -71,8 +71,8 @@ fn on_hfs_plus() {
         let data = with_forks(dev.snapshot(), step, &files);
         fsck(name, data.clone());
         let fs = open(MemDevice::new(data), None).unwrap();
-        assert_eq!(list(&fs, "\\"), [("Bild.jpg".into(), Some(87)), ("Programm".into(), Some(250_082))], "{name}");
-        assert_eq!(list(&fs, "\\Schriften"), [("Überschrift".into(), Some(300_082))]);
+        assert_eq!(list(&fs, "\\"), [("Bild.jpg".into(), Some(size_with(5))), ("Programm".into(), Some(size_with(250_000)))], "{name}");
+        assert_eq!(list(&fs, "\\Schriften"), [("Überschrift".into(), Some(size_with(300_000)))]);
         for (path, kind, data) in files {
             assert!(fork_of(&fs, path) == Some((notes(kind), data.to_vec())), "{name}: {path}");
         }
@@ -93,9 +93,9 @@ fn on_hfs_plus() {
 fn links_and_compressed_files() {
     let data = with_forks(image("special"), 3, &[("\\Dokumente\\Ziel.txt", b"TEXTttxt", b"Stile")]);
     let fs = open(MemDevice::new(data), None).unwrap();
-    let five = |names: &[&str]| names.iter().map(|n| (n.to_string(), Some(87))).collect::<Vec<_>>();
+    let five = |names: &[&str]| names.iter().map(|n| (n.to_string(), Some(size_with(5)))).collect::<Vec<_>>();
     let mut top = five(&["absolut", "mit Volume", "relativ", "ueber zwei"]);
-    top.insert(0, ("Klassik".into(), Some(20_082)));
+    top.insert(0, ("Klassik".into(), Some(size_with(20_000))));
     assert_eq!(list(&fs, "\\"), top);
     assert_eq!(list(&fs, "\\Dokumente"), five(&["Ziel.txt", "durch Ordnerlink"]));
     assert_eq!(list(&fs, "\\Dokumente\\tief"), five(&["hoch"]));
@@ -110,8 +110,8 @@ fn on_old_hfs() {
     let content = |n: usize, len: usize| (0..len).map(|k| (31 * n + 7 * k + k / 251) as u8).collect::<Vec<u8>>();
     let fs = open(MemDevice::new(image("forks")), None).unwrap();
     assert_eq!(fs.read_only(), Some(ReadOnly::OldFormat));
-    assert_eq!(list(&fs, "\\"), [("In many pieces".into(), Some(60_082))]);
-    assert_eq!(list(&fs, "\\Fonts"), [("Font".into(), Some(5082)), ("One byte".into(), Some(83)), ("Program".into(), Some(40_082))]);
+    assert_eq!(list(&fs, "\\"), [("In many pieces".into(), Some(size_with(60_000)))]);
+    assert_eq!(list(&fs, "\\Fonts"), [("Font".into(), Some(size_with(5000))), ("One byte".into(), Some(size_with(1))), ("Program".into(), Some(size_with(40_000)))]);
     let files = [("Font", b"FFILDMOV", 0, 0, 5000), ("Program", b"APPLttxt", 1, 3000, 40_000), ("One byte", b"rsrcRSED", 4, 1, 1)];
     for (name, kind, n, size, fork) in files {
         let (path, (finder, found)) = (format!("\\Fonts\\{name}"), fork_of(&fs, &format!("\\Fonts\\{name}")).unwrap());
@@ -157,9 +157,9 @@ fn on_apfs_with(encryption: Option<Encryption>) -> support::apfs::Container {
 }
 
 fn check_apfs(fs: &FileSystem) {
-    let top = ["Programm", "Verweis", "zweiter Name"].map(|n| (n.to_string(), Some(9082)));
+    let top = ["Programm", "Verweis", "zweiter Name"].map(|n| (n.to_string(), Some(size_with(9000))));
     assert_eq!(list(fs, "\\"), top);
-    assert_eq!(list(fs, "\\Schriften"), [("klein".into(), Some(582)), ("Überschrift".into(), Some(200_082))]);
+    assert_eq!(list(fs, "\\Schriften"), [("klein".into(), Some(size_with(500))), ("Überschrift".into(), Some(size_with(200_000)))]);
     let same = |path: &str, kind: &[u8; 8], fork: Vec<u8>| assert!(fork_of(fs, path) == Some((notes(kind), fork)), "{path}");
     same("\\Schriften\\Überschrift", b"FFILDMOV", Rng(1).bytes(200_000));
     same("\\Schriften\\klein", b"FFILDMOV", Rng(2).bytes(500));
@@ -189,7 +189,8 @@ fn in_older_backups() {
     let fs = open(MemDevice::new(c.disk), None).unwrap();
     let forks = |date: &str| list(&fs, &format!("\\{date}\\Macintosh HD - Data"));
     let now = fs.names("\\").into_iter().find(|n| n.ends_with(".previous")).unwrap();
-    assert_eq!(forks(&now), [("Brief.txt".into(), Some(85)), ("Verweis".into(), Some(85))]);
+    let size = Some(size_with(3));
+    assert_eq!(forks(&now), [("Brief.txt".into(), size), ("Verweis".into(), size)]);
     assert!(support::apfs::DATES.iter().all(|d| forks(d).is_empty()));
 }
 
@@ -204,7 +205,7 @@ fn a_deleted_file() {
     let h = fs.at("\\Programm");
     let fork = fs.resource_fork(&h).unwrap().unwrap();
     let mut part = [0; 5000];
-    assert!(fork.read(0, &mut part).unwrap() == 5000 && part[82..] == [7; 4918]);
+    assert!(fork.read(0, &mut part).unwrap() == 5000 && part[BEFORE_FORK..] == [7; 5000 - BEFORE_FORK]);
     fs.rm("\\Programm");
     fs.flush(None).unwrap();
     fs.put("\\neu", &[9; 40_000]);
@@ -315,10 +316,10 @@ fn check_broken(what: &str, fs: &FileSystem, folder: &str, right: &All, sums: &m
                 sums.lost += 1;
             }
             (Some(wanted), Ok(Some(fork))) => {
-                assert!(listed && fork.size() == wanted.len() as u64 + 82, "{what}: {path}");
+                assert!(listed && fork.size() == size_with(wanted.len()), "{what}: {path}");
                 for (i, part) in wanted.chunks(4096).enumerate() {
                     let mut buf = vec![0; part.len()];
-                    match fork.read((i * 4096 + 82) as u64, &mut buf) {
+                    match fork.read((i * 4096 + BEFORE_FORK) as u64, &mut buf) {
                         // A few bytes cannot be told from anything else, see `is_contents`.
                         Ok(_) => assert!(buf == part || part.len() <= 8, "{what}: wrong contents in {path}"),
                         Err(_) => sums.gaps += 1,
@@ -521,7 +522,7 @@ fn a_link_on_a_bad_place() {
         let bad = places[0] as u64 / 4096 * 4096;
         let fs = open(Failing::new(disk.clone(), vec![bad..bad + 4096], 0), None).unwrap();
         // Nobody knows what the link shows, so somebody has to try.
-        assert_eq!(list(&fs, "\\Dokumente"), [("Ziel.txt".into(), Some(87)), ("durch Ordnerlink".into(), None)]);
+        assert_eq!(list(&fs, "\\Dokumente"), [("Ziel.txt".into(), Some(size_with(5))), ("durch Ordnerlink".into(), None)]);
         assert!(matches!(fs.open(&w("\\Dokumente\\durch Ordnerlink")), Err(Error::Io(_))));
         assert_eq!(fs.describe_damage(), None);
 

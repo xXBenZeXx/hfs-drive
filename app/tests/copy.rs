@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use support::forks::{WithFork, apart, with_forks};
+use support::forks::{BEFORE_FORK, WithFork, apart, behind_the_notes, size_with, with_forks};
 use support::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
@@ -1654,8 +1654,8 @@ fn file_for_fork(path: &str) -> String {
 /// A file as macOS makes it for a resource fork, put together without the help of the program.
 fn double(kind: &[u8; 8], fork: &[u8]) -> Vec<u8> {
     let number = |n: usize| (n as u32).to_be_bytes();
-    let parts = [9, 50, 32, 2, 82, fork.len()].map(number).concat();
-    [&[0, 5, 0x16, 7, 0, 2, 0, 0][..], b"Mac OS X        \0\x02", &parts, kind, &[0; 24], fork].concat()
+    let parts = [9, 50, BEFORE_FORK - 50, 2, BEFORE_FORK, fork.len()].map(number).concat();
+    [&[0, 5, 0x16, 7, 0, 2, 0, 0][..], b"Mac OS X        \0\x02", &parts, kind, &[0; 24], &behind_the_notes(), fork].concat()
 }
 
 /// A drive with these files: path, contents, and the resource fork if it is not empty.
@@ -1864,7 +1864,7 @@ fn resource_forks_on_bad_places() {
     let lost = |path: &str| Problem { path: path.into(), folder: false, reason: Reason::Unreadable(ERROR_CRC) };
     assert_eq!((picture, font), (&lost("Bild.jpg"), &lost("Schrift.dfont (resource fork)")));
     // Its pages do not begin where those of the disk do, so one bad place can be in two of them.
-    let Reason::Incomplete { missing: missing @ (4096 | 8192), size: 2_000_082, saved_as } = &program.reason else { panic!("{o:?}") };
+    let Reason::Incomplete { missing: missing @ (4096 | 8192), size: 2_003_810, saved_as } = &program.reason else { panic!("{o:?}") };
     assert_eq!((program.path.as_str(), saved_as.as_str()), ("Programm (resource fork)", "._Programm (incomplete)"));
     assert_eq!(missing_in(&fs::read(o.folder.join(saved_as)).unwrap(), &double(b"APPLttxt", &data[3])), *missing);
     assert!(is_hidden(&o.folder.join(saved_as)));
@@ -1930,7 +1930,7 @@ fn names_of_resource_forks() {
         for (path, data, fork) in files {
             let copies: Vec<&String> = all.iter().filter(|(_, d)| d.as_deref() == Some(data)).map(|(n, _)| n).collect();
             assert_eq!(copies.len(), 1, "{what}: {path} {copies:?}");
-            let its_own = all.get(&format!("._{}", copies[0])).and_then(|d| d.as_deref()).filter(|d| d.len() > 82 && d[1] == 5).map(|d| apart(d).1);
+            let its_own = all.get(&format!("._{}", copies[0])).and_then(|d| d.as_deref()).filter(|d| d.len() > BEFORE_FORK && d[1] == 5).map(|d| apart(d).1);
             match path {
                 // The real files come first, and there is no room for two more characters in the long name.
                 "\\Bild" => assert_eq!(all["Bild (resource fork)"].as_deref(), Some(&double(b"APPLttxt", fork)[..]), "{what}"),
@@ -2002,12 +2002,12 @@ fn nobody_else_sees_resource_forks() {
     assert_eq!(code(fs::read(mac.root.join("._Datei mit einem etwas längeren Namen und der Nummer 003"))), ERROR_FILE_NOT_FOUND);
     // The answer has many parts.
     let found: BTreeMap<String, u64> = forks::list(&mac.root).unwrap().into_iter().map(|(n, size)| (s(&n), size)).collect();
-    let wanted: BTreeMap<String, u64> = files.iter().filter(|f| !f.2.is_empty()).map(|f| (f.0[1..].to_owned(), f.2.len() as u64 + 82)).collect();
+    let wanted: BTreeMap<String, u64> = files.iter().filter(|f| !f.2.is_empty()).map(|f| (f.0[1..].to_owned(), size_with(f.2.len()))).collect();
     assert!(found == wanted && found.len() == 600, "{}", found.len());
     let open = |i: usize| File::open(mac.root.join(&paths[i][1..])).unwrap();
-    assert_eq!((forks::size(&open(0)).unwrap(), forks::size(&open(3)).unwrap()), (0, 232));
+    assert_eq!((forks::size(&open(0)).unwrap(), forks::size(&open(3)).unwrap()), (0, size_with(150)));
     let (f, mut buf) = (open(3), [0xEE; 500]);
-    assert_eq!((forks::read(&f, 100, &mut buf).unwrap(), forks::read(&f, 232, &mut buf).unwrap()), (132, 0));
+    assert_eq!((forks::read(&f, size_with(18), &mut buf).unwrap(), forks::read(&f, size_with(150), &mut buf).unwrap()), (132, 0));
     assert!(buf[..132] == [7; 132] && buf[132..] == [0xEE; 368] && forks::read(&open(0), 0, &mut buf).unwrap() == 0);
 
     // Only the lists of files on HFS+ and old HFS say which of them have one.
@@ -2089,9 +2089,9 @@ fn a_resource_fork_that_is_gone() {
         ("\\echt", b"alte Fassung", b""),
         ("\\._echt", &real, b""),
     ];
-    // From a Mac, with more space for the notes of the Finder.
+    // From a Mac, so it does not have the mark.
     let mut strange = double(b"APPLttxt", b"vom Mac");
-    strange[37] = 0xB0;
+    strange[120..129].fill(0);
     let plain: Vec<(&str, &[u8])> = files.iter().map(|f| (f.0, f.1)).collect();
     let forks: Vec<WithFork> = files.iter().filter(|f| !f.2.is_empty()).map(|f| (f.0, b"APPLttxt", f.2)).collect();
     let volume = with_forks(volume_with(image("journaled"), &plain), 1000, &forks);
@@ -2263,7 +2263,7 @@ fn a_resource_fork_nobody_knows_about() {
     before.scratch(&data[a][10_000..10_010]);
     let first = copy(&before.root, &to);
     let known = about(&first, a);
-    assert!(matches!(known[..], [Problem { reason: Reason::Incomplete { size: 20_082, .. }, .. }]) && first.problems.len() == 1, "{first:?}");
+    assert!(matches!(known[..], [Problem { reason: Reason::Incomplete { size: 23_810, .. }, .. }]) && first.problems.len() == 1, "{first:?}");
     unfinished(&first, &before);
     drop(before);
 

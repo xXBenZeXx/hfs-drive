@@ -467,7 +467,7 @@ fn the_resource_fork_of_a_deleted_file() {
     let c = c.again();
     let h = c.fs.at("\\Programm");
     let (fork, mut part) = (c.fs.resource_fork(&h).unwrap().unwrap(), [0; 5000]);
-    assert!(fork.read(0, &mut part).unwrap() == 5000 && part[82..] == data[..4918]);
+    assert!(fork.read(0, &mut part).unwrap() == 5000 && part[3810..] == data[..1190]);
     c.fs.rm("\\Programm");
     c.fs.put("\\neu", &[9; 200_000]);
     assert!(matches!(fork.read(0, &mut part), Err(Error::NotFound)));
