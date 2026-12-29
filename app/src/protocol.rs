@@ -9,8 +9,8 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 pub const PIPE: &str = "\\\\.\\pipe\\HfsDrive";
-/// Enough for a password of 500 letters in any language.
-pub const LONGEST_REQUEST: usize = 4096;
+/// Enough for a password of 500 letters in any language, and for as many parts of a disk as possible, with long names.
+pub const LONGEST_REQUEST: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -827,13 +827,14 @@ mod tests {
                 parts: vec![part(Kind::HfsPlus, "日本", 1 << 40), part(Kind::ExFat, "Windows", 5 << 30), part(Kind::Apfs, "1", 0)],
                 force: false,
             }),
+            Request::Setup(Setup { disk: u32::MAX, seen: "f".repeat(64), parts: vec![part(Kind::HfsPlus, &"日".repeat(100), u64::MAX); hfsplus::create::MOST_PARTS], force: false }),
             Request::Allow { code: "12ab".into() },
             Request::Write { key: "1.2".into(), on: true, force: false },
             Request::Unlock { key: "1.2".into(), password: Password::new("Größe\t\"日本\"\n %".into()) },
             Request::Unlock { key: "1.2".into(), password: Password::new(String::new()) },
         ] {
             let line = r.encode();
-            assert_eq!(line.find('\n'), Some(line.len() - 1));
+            assert!(line.find('\n') == Some(line.len() - 1) && line.len() < LONGEST_REQUEST, "{}", line.len());
             assert_eq!(Request::decode(line.trim_end_matches('\n')), Some(r));
         }
         assert!(["eject", "unlock\t1.2", "unlock\t1.2\t4", "unlock\t1.2\tx0", "unlock\t1.2\tff"].iter().all(|r| {

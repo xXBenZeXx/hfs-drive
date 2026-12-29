@@ -28,6 +28,8 @@ static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static CURRENT: AtomicU32 = AtomicU32::new(0);
 /// The longest name that can be typed. Longer ones are possible, but nobody can read them in the Explorer.
 const LONGEST: usize = 100;
+/// If there are more new parts than this, the last window does not offer to open every one of them.
+const MOST_TO_OPEN: usize = 4;
 
 /// Whether there is a window about this disk anyway. Then new volumes on it do not need a message as well.
 pub fn is_about(number: u32) -> bool {
@@ -70,12 +72,26 @@ pub fn not_answering() -> String {
 
 /// Everything on a disk that somebody could miss.
 pub fn contents(d: &DiskEntry) -> String {
+    let all = names_on(d);
+    if all.is_empty() { t!("Windows cannot show anything on it.", "Windows kann darauf nichts anzeigen.") } else { all.join(", ") }
+}
+
+fn names_on(d: &DiskEntry) -> Vec<String> {
     let one = |(letter, label): &(Option<char>, String)| {
         let label = if label.trim().is_empty() { t!("without a name", "ohne Namen") } else { label.clone() };
         letter.map_or(label.clone(), |l| format!("{label} ({l}:)"))
     };
-    let all: Vec<String> = d.volumes.iter().map(one).collect();
-    if all.is_empty() { t!("Windows cannot show anything on it.", "Windows kann darauf nichts anzeigen.") } else { all.join(", ") }
+    d.volumes.iter().map(one).collect()
+}
+
+/// The same for one line. The last question names all of them.
+pub fn contents_in_short(d: &DiskEntry) -> String {
+    let (all, some) = (names_on(d), 3);
+    if all.len() <= some + 1 {
+        return contents(d);
+    }
+    let (first, n) = (all[..some].join(", "), all.len() - some);
+    t!("{first} and {n} more", "{first} und {n} weitere")
 }
 
 fn tell(headline: String, text: String, again: Option<(String, String)>, warning: bool) -> bool {
@@ -223,8 +239,8 @@ fn question(d: &DiskEntry, parts: &[Part]) -> Dialog {
         )
     };
     if is_divided {
-        text += &t!("\n\nAfter that, it has these parts:", "\n\nDanach hat es diese Teile:");
-        parts.iter().for_each(|p| text += &format!("\n{}", split::describe(p)));
+        let n = parts.len();
+        text += &(t!("\n\nAfter that, it has these {n} parts:\n", "\n\nDanach hat es diese {n} Teile:\n") + &split::list(parts));
     }
     Dialog {
         headline: t!("Delete everything on {title}?", "Wirklich alles auf {title} löschen?"),
@@ -308,7 +324,9 @@ fn show_end(title: &str, setup: &Setup, end: io::Result<SetupEnd>) -> bool {
         Ok(SetupEnd::Done(letters)) => {
             let (d, letters) = (ready(title, &setup.parts, &letters), letters.iter().flatten().collect::<Vec<_>>());
             let chosen = d.show_in(&WINDOW) - CHOICE;
-            if let Some(l) = letters.get(chosen as usize).filter(|_| chosen >= 0) {
+            if chosen >= 0 && letters.len() > MOST_TO_OPEN {
+                dialog::open("shell:MyComputerFolder");
+            } else if let Some(l) = letters.get(chosen as usize).filter(|_| chosen >= 0) {
                 dialog::open(&format!("{l}:\\"));
             }
             false
@@ -416,8 +434,14 @@ fn ready(title: &str, parts: &[Part], letters: &[Option<char>]) -> Dialog {
         d.text += &experimental();
     }
     d.text += &eject();
-    let open = names.iter().zip(parts).filter(|(n, _)| n.1);
-    d.choices = (CHOICE..).zip(open).map(|(id, ((name, _), p))| (id, t!("Open {name}", "{name} öffnen"), split::summary(p))).collect();
+    let open: Vec<_> = names.iter().zip(parts).filter(|(n, _)| n.1).collect();
+    if open.len() > MOST_TO_OPEN {
+        let all = open.iter().map(|((name, _), _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        d.text = format!("{all}\n\n{}", d.text);
+        d.choices = vec![(CHOICE, t!("Show all drives", "Alle Laufwerke anzeigen"), t!("Opens “This PC” in the Explorer.", "Öffnet „Dieser PC“ im Explorer."))];
+    } else {
+        d.choices = (CHOICE..).zip(open).map(|(id, ((name, _), p))| (id, t!("Open {name}", "{name} öffnen"), split::summary(p))).collect();
+    }
     d
 }
 
@@ -484,7 +508,7 @@ fn ask_details(d: &DiskEntry, first: &(Kind, String)) -> Option<Wish> {
     let title = name(d);
     t.add(STATIC, ICON, [10, 10, 21, 20], SS_ICON, "");
     t.add(STATIC, HEADLINE, [left, 9, width, 14], SS_NOPREFIX, &t!("Format for Mac", "Für den Mac formatieren"));
-    t.add(STATIC, TEXT, [left, 27, width, 18], SS_NOPREFIX, &format!("{title}\n{}", contents(d)));
+    t.add(STATIC, TEXT, [left, 27, width, 18], SS_NOPREFIX, &format!("{title}\n{}", contents_in_short(d)));
     t.add(STATIC, -1, [left, 52, width, 9], 0, &t!("&Name:", "&Name:"));
     t.add(EDIT, INPUT, [left, 62, width, 14], WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL as u32, "");
     t.add(STATIC, MESSAGE, [left, 79, width, 9], SS_NOPREFIX, "");
@@ -594,6 +618,10 @@ mod tests {
         assert_eq!(contents(&disk(&[(Some('E'), "Fotos"), (None, "Alt")])), "Fotos (E:), Alt");
         assert!(!contents(&disk(&[])).is_empty() && contents(&disk(&[(Some('F'), " ")])).ends_with("(F:)"));
         assert!(!name(&DiskEntry { name: String::new(), ..disk(&[]) }).starts_with(' '));
+        let many = [(Some('E'), "A"), (Some('F'), "B"), (None, "C"), (Some('G'), "D"), (Some('H'), "Letzter")];
+        let (four, five) = (contents_in_short(&disk(&many[..4])), contents_in_short(&disk(&many)));
+        assert!(four == contents(&disk(&many[..4])) && five.starts_with("A (E:), B (F:), C ") && five.contains('2') && !five.contains("Letzter"), "{five}");
+        assert!(question(&disk(&many), &[]).text.contains("Letzter (H:)"));
     }
 
     #[test]
@@ -629,7 +657,15 @@ mod tests {
         let all = ready("Stick", &[mac.clone(), windows.clone()], &[Some('E'), Some('F')]);
         assert!(all.headline.contains("Stick") && numbers(&all) == [CHOICE, CHOICE + 1] && all.choices[1].1.contains("Windows (F:)"));
         // The numbers of the choices stand for the letters that are there.
-        let some = ready("Stick", &[mac, windows, new], &[None, Some('F'), Some('G')]);
+        let some = ready("Stick", &[mac.clone(), windows.clone(), new.clone()], &[None, Some('F'), Some('G')]);
         assert!(numbers(&some) == [CHOICE, CHOICE + 1] && some.choices[0].1.contains("Windows (F:)") && some.text != all.text);
+
+        // Many of them get neither a line nor a choice of their own, but all are there.
+        let (many, letters): (Vec<Part>, Vec<Option<char>>) = ('D'..='Z').map(|l| (part(Kind::ExFat, &format!("Teil {l}")), Some(l))).unzip();
+        let (before, after) = (question(&d, &many), ready("Stick", &many, &letters));
+        assert!(('D'..='Z').all(|l| before.text.contains(&format!("Teil {l} (60")) && after.text.contains(&format!("Teil {l} ({l}:)"))), "{} {}", before.text, after.text);
+        assert!(before.text.lines().count() < 8 && before.text.contains("23") && numbers(&after) == [CHOICE]);
+        // With only a few letters, everything that is there can be opened.
+        assert_eq!(numbers(&ready("Stick", &many, &[&letters[..4], &[None; 19]].concat())).len(), 4);
     }
 }

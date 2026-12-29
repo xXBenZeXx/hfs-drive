@@ -74,9 +74,9 @@ const MB: u64 = 1 << 20;
 /// Nothing sensible fits on a smaller disk.
 const SMALLEST: u64 = 64 * MB;
 /// The same for one of its parts. The partition table needs some space, too.
-const SMALLEST_PART: u64 = 62 * MB;
-/// More parts than this are of no use to anybody.
-pub const MOST_PARTS: usize = 4;
+pub const SMALLEST_PART: u64 = 62 * MB;
+/// Windows needs a drive letter for each of them, and there are not more from D to Z.
+pub const MOST_PARTS: usize = 23;
 /// A Mac only makes the small partition on disks that are large enough.
 const SMALLEST_WITH_HELPER: u64 = 2 << 30;
 /// Behind a volume with HFS+, a Mac leaves room for a helper of its own, for example to encrypt the volume later.

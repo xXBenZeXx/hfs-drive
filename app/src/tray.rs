@@ -43,6 +43,10 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const LINGER: u32 = 20_000;
 /// Drives that appear within this time share a message, because Windows only shows the last one.
 const TOGETHER: Duration = Duration::from_secs(5);
+/// With more drives than this, a menu or a message with all of them would be too long.
+const MANY: usize = 4;
+/// So many of them are in a window at the same time.
+const PAGE: usize = 6;
 /// Opening an image is worth a message if it takes longer than this.
 const LONG: u32 = 2_000;
 /// Looking for a new version of this program has to wait until the message about a new drive is gone.
@@ -301,7 +305,8 @@ fn announce_all(all: &[Entry]) {
         Some(_) => text::name(e),
         None => format!("{}: {}", text::name(e), text::state(e)),
     };
-    let list = all.iter().map(line).collect::<Vec<_>>().join("\n");
+    // Windows only shows a few lines.
+    let list = all.iter().map(line).collect::<Vec<_>>().join(if n > MANY { ", " } else { "\n" });
     message(all, &t!("{n} Mac drives", "{n} Mac-Laufwerke"), &list, false);
 }
 
@@ -1065,11 +1070,20 @@ fn show_menu(x: i32, y: i32) {
     const SETUP_ITEM: usize = 4;
     let chosen = unsafe {
         let menu = CreatePopupMenu();
-        let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+        let add_to = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
             AppendMenuW(menu, MF_STRING | flags, id, wide(text.replace('&', "&&")).as_ptr());
         };
         for (i, e) in list.iter().enumerate() {
-            add(MF_GRAYED, 0, &text::name(e));
+            // With many drives, every one of them gets a menu of its own.
+            let own = if list.len() > MANY { CreatePopupMenu() } else { menu };
+            let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+                add_to(own, flags, id, if own == menu { text } else { text.trim_start() });
+            };
+            if own == menu {
+                add(MF_GRAYED, 0, &text::name(e));
+            } else {
+                add_to(menu, MF_POPUP, own as usize, &text::name(e));
+            }
             if e.state == State::Opening {
                 add(MF_GRAYED, 0, &t!("    is being opened …", "    wird geöffnet …"));
             }
@@ -1092,8 +1106,11 @@ fn show_menu(x: i32, y: i32) {
                     Action::Unlock => add(0, id, &t!("    Enter password …", "    Passwort eingeben …")),
                 }
             }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if own == menu || i + 1 == list.len() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
         }
+        let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| add_to(menu, flags, id, text);
         add(0, OPEN_ITEM, &t!("Open a disk image or a backup …", "Abbild oder Backup öffnen …"));
         add(0, SETUP_ITEM, &t!("Format a drive for Mac …", "Laufwerk für den Mac formatieren …"));
         if let Some(v) = Memory::of_user().available() {
@@ -1124,6 +1141,15 @@ fn show_menu(x: i32, y: i32) {
 
 fn about_link() -> String {
     t!("<a href=\"about\">About HFS Drive</a>", "<a href=\"about\">Info über HFS Drive</a>")
+}
+
+fn all_links() -> String {
+    [
+        about_link(),
+        t!("<a href=\"open\">Open a disk image or a backup</a>", "<a href=\"open\">Abbild oder Backup öffnen</a>"),
+        t!("<a href=\"setup\">Format a drive for Mac</a>", "<a href=\"setup\">Laufwerk für den Mac formatieren</a>"),
+    ]
+    .join("     ")
 }
 
 /// Collects the facts for a report without blocking the symbol. An image that could not be opened is
@@ -1203,12 +1229,7 @@ fn show_entry(e: &Entry) {
         headline: text::name(e),
         text: format!("{}\n\n{}", text::summary(e), text::explanation(e)),
         warning: matches!(e.state, State::Failed(_)),
-        footer: [
-            about_link(),
-            t!("<a href=\"open\">Open a disk image or a backup</a>", "<a href=\"open\">Abbild oder Backup öffnen</a>"),
-            t!("<a href=\"setup\">Format a drive for Mac</a>", "<a href=\"setup\">Laufwerk für den Mac formatieren</a>"),
-        ]
-        .join("     "),
+        footer: all_links(),
         ..Dialog::default()
     };
     let choices = actions(e);
@@ -1281,6 +1302,9 @@ fn show_all() {
     if let [only] = &list[..] {
         return show_entry(only);
     }
+    if list.len() > MANY {
+        return show_many(&list, 0);
+    }
     let d = Dialog {
         headline: if list.is_empty() {
             t!("No Mac drive connected", "Kein Mac-Laufwerk angeschlossen")
@@ -1305,6 +1329,32 @@ fn show_all() {
         SETUP => setup::start(),
         n => {
             if let Some(e) = list.get((n - CHOICE) as usize).filter(|_| n >= CHOICE) {
+                show_entry(e);
+            }
+        }
+    }
+}
+
+/// So many drives that they do not fit on the screen, a few at a time. This one is the first of them.
+fn show_many(list: &[Entry], first: usize) {
+    let page = &list[first..list.len().min(first + PAGE)];
+    let (n, from, to) = (list.len(), first + 1, first + page.len());
+    let mut d = Dialog {
+        headline: t!("Mac drives, {from} to {to} of {n}", "Mac-Laufwerke, {from} bis {to} von {n}"),
+        choices: (0..).zip(page).map(|(i, e)| (CHOICE + i, text::name(e), text::summary(e))).collect(),
+        footer: all_links(),
+        ..Dialog::default()
+    };
+    if n > PAGE {
+        d.choices.push((CHOICE + PAGE as i32, t!("Other drives", "Weitere Laufwerke"), String::new()));
+    }
+    match d.show() {
+        ABOUT => show_about(),
+        OPEN_IMAGE => show_open_image(),
+        SETUP => setup::start(),
+        n if n == CHOICE + PAGE as i32 => show_many(list, if to < list.len() { to } else { 0 }),
+        n => {
+            if let Some(e) = page.get((n - CHOICE) as usize).filter(|_| n >= CHOICE) {
                 show_entry(e);
             }
         }

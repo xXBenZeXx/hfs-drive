@@ -2241,8 +2241,13 @@ fn dividing_a_disk() {
     c.plug_in(&disk);
     c.drives(1);
     disk.reserved.store(c.letters, Ordering::Relaxed);
-    let wishes: [&[(Kind, &str, u64)]; 3] = [
+    let small = |kind, name| (kind, name, 64 << 20);
+    let mut many = vec![small(Kind::HfsPlus, "Mac")];
+    many.extend(["1", "2", "3", "4", "5", "6", "7", "8"].map(|n| small(Kind::ExFat, n)));
+    many.push(small(Kind::Apfs, "Rest"));
+    let wishes: [&[(Kind, &str, u64)]; 4] = [
         &[(Kind::HfsPlus, "Mac", 200 << 20), (Kind::ExFat, "Windows", 0)],
+        &many,
         &[(Kind::ExFat, "Eins", 100 << 20), (Kind::Apfs, "Zwei", 200 << 20), (Kind::ExFat, "Drei", 100 << 20), (Kind::HfsPlus, "Vier", 0)],
         &[(Kind::ExFat, "Nur Windows", 0)],
     ];

@@ -369,15 +369,23 @@ pub fn volumes(path: &str) -> io::Result<Vec<WindowsVolume>> {
     }
 }
 
+/// So long nothing happens before nobody waits for another letter any more.
+const PATIENCE_FOR_LETTERS: Duration = Duration::from_secs(8);
+
 /// The letters that Windows gives to new volumes at these places of a disk. That takes a moment, and somebody may have told
 /// Windows not to do it.
 pub fn new_letters(path: &str, starts: &[u64]) -> Vec<Option<char>> {
-    let end = Instant::now() + Duration::from_secs(8);
+    let (mut end, mut known) = (Instant::now() + PATIENCE_FOR_LETTERS, 0);
     loop {
         let all = volumes(path).unwrap_or_default();
         let letters: Vec<Option<char>> = starts.iter().map(|&s| all.iter().find(|v| v.start == s)?.letter).collect();
-        if letters.iter().all(|l| l.is_some()) || Instant::now() > end {
+        let now = letters.iter().flatten().count();
+        if now == letters.len() || Instant::now() > end {
             return letters;
+        }
+        // Windows opens one volume after the other, and there can be many of them.
+        if now > known {
+            (end, known) = (Instant::now() + PATIENCE_FOR_LETTERS, now);
         }
         std::thread::sleep(Duration::from_millis(100));
     }

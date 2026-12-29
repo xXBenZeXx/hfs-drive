@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::{UDS_ALIGNRIGHT, UDS_ARROWKEYS, UDS_AUTOBUDDY, UDS_NOTHOUSANDS, UDS_SETBUDDYINT};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -31,10 +32,17 @@ impl Template {
         self.0.extend(wide(t));
     }
     pub fn new(title: &str, size: [i16; 2]) -> Template {
+        Template::with(WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_MODALFRAME | DS_CENTER) as u32, 0, title, size)
+    }
+    /// Something with a scroll bar that is a part of another window. With the tab key, people get into it and out of it again.
+    pub fn inside(size: [i16; 2]) -> Template {
+        Template::with(WS_CHILD | WS_VISIBLE | WS_VSCROLL | DS_CONTROL as u32, WS_EX_CONTROLPARENT, "", size)
+    }
+    fn with(style: u32, more: u32, title: &str, size: [i16; 2]) -> Template {
         let mut t = Template(vec![1, 0xFFFF]);
         t.long(0);
-        t.long(0);
-        t.long(WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_SETFONT | DS_MODALFRAME | DS_CENTER) as u32);
+        t.long(more);
+        t.long(style | DS_SETFONT as u32);
         // Number of controls, place, size, no menu and no class of its own.
         t.0.extend([0, 0, 0, size[0] as u16, size[1] as u16, 0, 0]);
         t.text(title);
@@ -44,27 +52,55 @@ impl Template {
         t
     }
     pub fn add(&mut self, class: u16, id: i32, place: [i16; 4], style: u32, text: &str) {
+        self.add_as(&[0xFFFF, class], id, place, style, text);
+    }
+    /// Two arrows for the number in the input field that was added before them. They go to its right end.
+    pub fn add_arrows(&mut self, id: i32) {
+        let style = UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS;
+        self.add_as(&wide("msctls_updown32"), id, [0; 4], style, "");
+    }
+    fn add_as(&mut self, class: &[u16], id: i32, place: [i16; 4], style: u32, text: &str) {
         self.0.resize(self.0.len().next_multiple_of(2), 0);
         self.long(0);
-        self.long(if class == EDIT { WS_EX_CLIENTEDGE } else { 0 });
+        self.long(if class == [0xFFFF, EDIT] { WS_EX_CLIENTEDGE } else { 0 });
         self.long(WS_CHILD | WS_VISIBLE | style);
         self.0.extend(place.map(|v| v as u16));
         self.long(id as u32);
-        self.0.extend([0xFFFF, class]);
+        self.0.extend(class);
         self.text(text);
         self.0.push(0);
         self.0[8] += 1;
     }
+    /// Windows wants it at an address that can be divided by four.
+    fn aligned(&self) -> Vec<u32> {
+        self.0.chunks(2).map(|c| u32::from(c[0]) | c.get(1).map_or(0, |&h| u32::from(h) << 16)).collect()
+    }
     /// Shows the window until it is closed. `about` gets to `on_event` with the first message.
     pub fn show(&self, on_event: DLGPROC, about: isize) -> isize {
-        // Windows wants it at an address that can be divided by four.
-        let aligned: Vec<u32> = self.0.chunks(2).map(|c| u32::from(c[0]) | c.get(1).map_or(0, |&h| u32::from(h) << 16)).collect();
-        let r = unsafe { DialogBoxIndirectParamW(null_mut(), aligned.as_ptr().cast(), null_mut(), on_event, about) };
+        let r = unsafe { DialogBoxIndirectParamW(null_mut(), self.aligned().as_ptr().cast(), null_mut(), on_event, about) };
         if r == -1 {
             crate::log!("a window could not be shown: {}", std::io::Error::last_os_error());
         }
         r
     }
+    /// Puts something from [`Template::inside`] into a window.
+    pub fn put_into(&self, h: HWND, on_event: DLGPROC, about: isize) -> HWND {
+        let inside = unsafe { CreateDialogIndirectParamW(null_mut(), self.aligned().as_ptr().cast(), h, on_event, about) };
+        if inside.is_null() {
+            crate::log!("a part of a window could not be made: {}", std::io::Error::last_os_error());
+        }
+        inside
+    }
+}
+
+/// Turns units of a window into pixels.
+///
+/// # Safety
+/// `h` has to be a window that was made from a [`Template`].
+pub unsafe fn pixels(h: HWND, x: i16, y: i16) -> [i32; 2] {
+    let mut r = RECT { left: x.into(), top: y.into(), right: 0, bottom: 0 };
+    unsafe { MapDialogRect(h, &mut r) };
+    [r.left, r.top]
 }
 
 /// What such a window looks like: a blue headline, and a grey part with the buttons.

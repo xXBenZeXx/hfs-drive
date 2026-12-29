@@ -4,7 +4,7 @@ mod support;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::check::Progress;
-use hfsplus::create::{self, Ended, Kind, Wanted, WantedPart, check_label, is_possible, places, plan};
+use hfsplus::create::{self, Ended, Kind, MOST_PARTS, Wanted, WantedPart, check_label, is_possible, places, plan};
 use hfsplus::device::{BlockDevice, SubDevice};
 use hfsplus::partition::{Content, Partition, Scheme, scan};
 use std::io;
@@ -166,7 +166,14 @@ fn disks_with_several_parts() {
     const H: Kind = Kind::HfsPlus;
     const A: Kind = Kind::Apfs;
     const X: Kind = Kind::ExFat;
-    let all: [(u64, u32, &[(Kind, &str, u64)]); 13] = [
+    // As many as possible, and also some of each format next to each other.
+    let names: Vec<String> = (1..=MOST_PARTS).map(|n| format!("Teil {n}")).collect();
+    let many = |kinds: &[Kind], size: u64| -> Vec<(Kind, &str, u64)> { names.iter().enumerate().map(|(i, n)| (kinds[i % kinds.len()], n.as_str(), size)).collect() };
+    let (mixed, small, hfs_only) = (many(&[H, X, A, A, X, H, H], 520 * MB), many(&[X, X, H, A], 550 * MB), many(&[H], 80 * GB));
+    let all: [(u64, u32, &[(Kind, &str, u64)]); 16] = [
+        (16_008_609_792, 512, &mixed),
+        (8 * GB, 4096, &small[..12]),
+        (2_000_398_934_016, 512, &hfs_only),
         (GB, 512, &[(H, "Mac", 400 * MB), (X, "Windows", 0)]),
         (GB, 4096, &[(X, "Windows", 100 * MB), (A, "Mac", 0)]),
         (4 * GB + 8192, 512, &[(H, "Größe 1", GB), (X, "Größe 2", 0)]),
@@ -257,10 +264,10 @@ fn parts_that_do_not_fit() {
     // Most of the rest is still enough, and a little more is not.
     let most = 8 * GB - 395 * MB;
     assert!(room(8 * GB, &[(H, most), (X, 0)]).is_some() && room(8 * GB, &[(H, most + 10 * MB), (X, 0)]).is_none());
-    for bad in [&[][..], &[(H, 0), (X, 0)], &[(H, 61 * MB), (X, 0)], &[(H, 8 * GB), (X, 0)], &[(H, u64::MAX), (X, 0)], &[(X, 100 * MB); 5]] {
+    for bad in [&[][..], &[(H, 0), (X, 0)], &[(H, 61 * MB), (X, 0)], &[(H, 8 * GB), (X, 0)], &[(H, u64::MAX), (X, 0)], &[(X, 100 * MB); MOST_PARTS + 1]] {
         assert_eq!(room(8 * GB, bad), None, "{bad:?}");
     }
-    assert!(room(8 * GB, &[(X, 100 * MB); 4]).is_some());
+    assert!(room(8 * GB, &[(X, 100 * MB); MOST_PARTS]).is_some());
     assert_eq!((room(63 * MB, &[(X, 0)]), places(8 * GB, 520, &[(X, 0)])), (None, None));
     assert!(matches!(plan(8 * GB, 512, &several(&[(H, "a", 8 * GB), (X, "b", 0)])), Err(Error::NoSpace)));
     // A name that is not possible for one of them.
