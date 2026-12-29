@@ -7,7 +7,7 @@ use crate::manager::{Manager, number_of};
 use crate::protocol::{Entry, Notice, PIPE, Reply, Request, Snapshot, State};
 use crate::win::{self, Owned, wide};
 use crate::update::{self, Memory, Version};
-use crate::{check, choose, password, pipe, report, save, setup, t, text, toast};
+use crate::{check, choose, explorer, password, pipe, report, save, setup, t, text, toast};
 use hfsplus::image::is_image;
 use hfsplus::volume::ReadOnly;
 use std::cell::RefCell;
@@ -76,7 +76,14 @@ pub enum Call {
     Open(PathBuf),
     /// Somebody clicked a message about this volume.
     Clicked(String),
+    /// The command of the Explorer for the drive with this letter.
+    Eject(char),
 }
+
+/// What the Explorer puts in front of the drive.
+pub const EJECT: &str = "--eject";
+/// Numbers of calls to eject a drive. The letters are counted from here.
+const EJECT_A: usize = 100;
 
 impl Call {
     pub fn parse(args: &[OsString]) -> Call {
@@ -86,6 +93,10 @@ impl Call {
         match args {
             [a] if a == "--background" => Call::Nothing,
             [a] if a == "--quit" => Call::Quit,
+            [a, drive] if a == EJECT => match drive.to_string_lossy().as_bytes() {
+                [l, b':'] | [l, b':', b'\\'] if l.is_ascii_alphabetic() => Call::Eject(l.to_ascii_uppercase() as char),
+                _ => Call::Show,
+            },
             [path] => Call::Open(std::path::absolute(path).unwrap_or(path.into())),
             _ => Call::Show,
         }
@@ -105,12 +116,14 @@ impl Call {
             Call::Nothing | Call::Open(_) | Call::Clicked(_) => 0,
             Call::Show => 1,
             Call::Quit => 2,
+            Call::Eject(letter) => EJECT_A + (*letter as usize - 'A' as usize),
         }
     }
     fn from_number(n: usize) -> Call {
         match n {
             1 => Call::Show,
             2 => Call::Quit,
+            EJECT_A.. if n < EJECT_A + 26 => Call::Eject((b'A' + (n - EJECT_A) as u8) as char),
             _ => Call::Nothing,
         }
     }
@@ -152,6 +165,8 @@ struct App {
     last_notice: u64,
     /// Drive letters at the last look.
     letters: u32,
+    /// Letters for which the Explorer has the command "Eject", as soon as that is certain.
+    ejectable: Option<Vec<char>>,
     /// What a click on the message of the symbol does.
     click: Click,
     /// Volumes that have just appeared.
@@ -208,9 +223,23 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     d
 }
 
+/// The Explorer shows the command "Eject" for the drives that are open now.
+fn update_command(list: &[Entry]) {
+    let mut letters: Vec<char> = list.iter().filter_map(|e| e.letter).collect();
+    letters.sort();
+    if app(|a| a.ejectable.as_ref() == Some(&letters)) {
+        return;
+    }
+    if let Err(e) = explorer::show_eject(explorer::COMMANDS, &letters) {
+        crate::log!("the Explorer does not get the command for ejecting: {e}");
+    }
+    app(|a| a.ejectable = Some(letters));
+}
+
 /// Shows the symbol if there is something to show, with the drives as its description.
 fn update_icon() {
     let list = entries();
+    update_command(&list);
     let (window, was_visible, lingering) = app(|a| (a.window, a.visible, a.lingering));
     let visible = !list.is_empty() || lingering;
     let mut d = icon_data(window);
@@ -1278,6 +1307,11 @@ fn on_call(call: Call) {
         Call::Show => show_all(),
         Call::Open(path) => open_image(path),
         Call::Clicked(key) => on_click(Click::Volumes(vec![key])),
+        // If it is not there any more, the user sees what is.
+        Call::Eject(letter) => match entries().iter().find(|e| e.letter == Some(letter)) {
+            Some(e) => run_action(Action::Eject, e),
+            None => show_all(),
+        },
         Call::Quit => {
             // The program is about to be updated or removed. Messages would only be wrong after that.
             let _ = toast::clear();
@@ -1373,6 +1407,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         },
         WM_DESTROY => {
             unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(h)) };
+            let _ = explorer::show_eject(explorer::COMMANDS, &[]);
             let _ = toast::remove(NOW);
             unsafe { PostQuitMessage(0) };
         }
@@ -1454,6 +1489,7 @@ pub fn run(call: Call) -> io::Result<()> {
             lingering: false,
             last_notice: 0,
             letters: GetLogicalDrives(),
+            ejectable: None,
             click: Click::Nothing,
             announced: Vec::new(),
             asking: None,
@@ -1571,6 +1607,23 @@ mod tests {
         assert!(!is_open_again(std::slice::from_ref(&a), &[]));
         assert!(!is_open_again(&[e("1.1", State::Ready(None))], std::slice::from_ref(&a)));
         assert!(!is_open_again(std::slice::from_ref(&a), &[a.clone(), e("2.1", State::Ready(None))]));
+    }
+
+    #[test]
+    fn the_explorer_wants_to_eject_a_drive() {
+        let parse = |drive: &str| Call::parse(&[EJECT.into(), drive.into()]);
+        for (drive, letter) in [("E:\\", 'E'), ("e:", 'E'), ("Z:\\", 'Z')] {
+            assert_eq!(parse(drive), Call::Eject(letter));
+            // Another copy of this program only passes on a number.
+            assert_eq!(Call::from_number(Call::Eject(letter).number()), Call::Eject(letter));
+        }
+        for drive in ["", "E", "E:\\a", "1:\\", "ä:\\", "\\\\nas\\E:", "E:\""] {
+            assert_eq!(parse(drive), Call::Show, "{drive}");
+        }
+        assert_eq!(Call::parse(&[EJECT.into(), "E:\\".into(), "F:\\".into()]), Call::Show);
+        // Neither can a web page do it, nor a number that belongs to no letter.
+        assert_eq!(super::tests::parse("hfs-drive:--eject E:"), Call::Show);
+        assert_eq!([99, 126, usize::MAX].map(Call::from_number), [Call::Nothing, Call::Nothing, Call::Nothing]);
     }
 
     #[test]

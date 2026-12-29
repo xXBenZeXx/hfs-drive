@@ -197,6 +197,24 @@ pub fn registry_number(root: HKEY, key: &str, name: &str) -> Option<u32> {
 
 /// Writes a number to the registry and creates the key if necessary.
 pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io::Result<()> {
+    set_registry(root, key, name, REG_OPTION_NON_VOLATILE, REG_DWORD, &value.to_le_bytes())
+}
+
+/// Writes a text to the registry. If the key does not exist yet, Windows forgets it as soon as the user signs out.
+pub fn set_registry_text_for_now(root: HKEY, key: &str, name: &str, value: &str) -> io::Result<()> {
+    let value: Vec<u8> = wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
+    set_registry(root, key, name, REG_OPTION_VOLATILE, REG_SZ, &value)
+}
+
+/// Deletes a key and everything in it. It does not have to be there.
+pub fn delete_registry_key(root: HKEY, key: &str) -> io::Result<()> {
+    match unsafe { RegDeleteTreeW(root, wide(key).as_ptr()) } {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+        r => Err(io::Error::from_raw_os_error(r as i32)),
+    }
+}
+
+fn set_registry(root: HKEY, key: &str, name: &str, option: u32, kind: u32, value: &[u8]) -> io::Result<()> {
     let mut h: HKEY = null_mut();
     unsafe {
         let r = RegCreateKeyExW(
@@ -204,7 +222,7 @@ pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io:
             wide(key).as_ptr(),
             0,
             null(),
-            REG_OPTION_NON_VOLATILE,
+            option,
             KEY_SET_VALUE,
             null(),
             &mut h,
@@ -213,7 +231,7 @@ pub fn set_registry_number(root: HKEY, key: &str, name: &str, value: u32) -> io:
         if r != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(r as i32));
         }
-        let r = RegSetValueExW(h, wide(name).as_ptr(), 0, REG_DWORD, (&raw const value).cast(), 4);
+        let r = RegSetValueExW(h, wide(name).as_ptr(), 0, kind, value.as_ptr(), value.len() as u32);
         RegCloseKey(h);
         if r == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(r as i32)) }
     }

@@ -26,6 +26,7 @@ HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it 
 - If an APFS drive has several volumes, each one gets its own drive letter. Volumes that only macOS itself needs are not shown.
 - "Allow writing" is remembered for the drive. Only administrators can choose it for built-in disks, and only they can change the name of a drive.
 - An encrypted drive also opens with its recovery key. Startup disks from before APFS that were encrypted with FileVault work as well.
+- You can also eject a Mac drive or an image with a right-click on it in the Explorer. In Windows 11, "Eject" is under "Show more options".
 - The password of an encrypted drive is needed again after the drive was ejected or unplugged.
 - Before the PC goes to standby, everything is saved. When it wakes up, HFS Drive first checks whether the drive was used somewhere else, and only then goes on writing.
 - If a Mac has not finished encrypting or decrypting a drive, only the Mac can open it until that is done.

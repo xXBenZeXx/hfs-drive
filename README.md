@@ -80,7 +80,7 @@ Click the HFS Drive symbol next to the clock. If you do not see it, click the sm
 | **Copy everything** | Saves all files in a folder on the PC and lists what could not be read. |
 | **Check drive** | Looks for damage in the list of files. Nothing is changed. |
 | **Allow writing** | Lets you change files on the drive. Until then, it can only be read. |
-| **Eject** | Always do this before you unplug the drive. |
+| **Eject** | Always do this before you unplug the drive. You also find it with a right-click on the drive in the Explorer. |
 | **Format a drive for Mac** | Deletes everything on a USB drive or an SD card and [sets it up for a Mac](DETAILS.md#formatting-a-drive). |
 
 **Backup on a NAS:** Choose "Open a disk image or a backup" and pick the folder that ends in `.sparsebundle` or `.backupbundle`. Do not open it while the Mac is backing up.

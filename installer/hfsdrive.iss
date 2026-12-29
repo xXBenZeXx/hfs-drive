@@ -124,6 +124,10 @@ Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive"; ValueType: stri
 Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\hfsdrive-tray.exe,0"
 Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive"; ValueType: string; ValueName: "AppliesTo"; ValueData: "System.FileName:~>"".sparsebundle"" OR System.FileName:~>"".backupbundle"""
 Root: HKLM; Subkey: "SOFTWARE\Classes\Directory\shell\HFSDrive\command"; ValueType: string; ValueData: """{app}\hfsdrive-tray.exe"" ""%1"""
+; The command "Eject" for drives is made by the program, see explorer.rs.
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\HFSDrive.Eject"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Drive\shell"; Flags: dontcreatekey uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\Drive"; Flags: dontcreatekey uninsdeletekeyifempty
 
 [Run]
 Filename: "{app}\hfsdrive-tray.exe"; Parameters: "--background"; Flags: nowait runasoriginaluser
