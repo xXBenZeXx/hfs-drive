@@ -1475,7 +1475,12 @@ fn a_stick_with_a_part_for_windows() {
 
     // The Explorer ejects the other part. As soon as Windows has its answer, everything is on the disk.
     fs::write(&path, [7; 100_000]).unwrap();
+    let start = Instant::now();
     assert!(disk.lock_other_part() && closed());
+    // Other programs have had some time to notice that a drive is gone. If there is nothing to close, nobody has to wait.
+    assert!(start.elapsed() > Duration::from_millis(900), "{:?}", start.elapsed());
+    let start = Instant::now();
+    assert!(disk.lock_other_part() && start.elapsed() < Duration::from_millis(500));
     disk.check();
     let stick = disk.media.lock().unwrap().take();
     let s = pc.wait("empty list", |s| s.entries.is_empty());

@@ -57,6 +57,9 @@ const MOST_CHECKS: usize = 3;
 const LOOK_AGAIN: u32 = 10;
 /// If somebody has locked another part of a stick, but does not eject it, our volumes come back after this time.
 const TIME_TO_EJECT: Duration = Duration::from_secs(3);
+/// When drives disappear, the Explorer and other programs look at all others. For a moment, Windows cannot lock any of them. With
+/// five volumes on a stick, this took a quarter of a second.
+const TIME_TO_LOOK_AROUND: Duration = Duration::from_secs(1);
 /// Number of the first image. Those of disks always stay below.
 const FIRST_IMAGE: u32 = 10_001;
 
@@ -1456,10 +1459,18 @@ impl Worker {
         if self.files_in_use_for_long(&all) > 0 {
             return false;
         }
+        let is_open = self.slots.iter().any(|s| s.drive.is_some());
         for i in all {
             // It can already be lent, and still has to come back.
             self.slots[i].lent |= self.slots[i].drive.is_some();
             let _ = self.unmount(i);
+        }
+        if is_open {
+            // Whoever wants to know that they are gone has to know it before the time begins.
+            self.publish();
+            if self.source.volumes().is_ok_and(|all| all.iter().any(|v| v.0.is_some())) {
+                std::thread::sleep(TIME_TO_LOOK_AROUND);
+            }
         }
         true
     }

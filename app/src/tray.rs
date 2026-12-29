@@ -1340,7 +1340,7 @@ fn show_many(list: &[Entry], first: usize) {
     let page = &list[first..list.len().min(first + PAGE)];
     let (n, from, to) = (list.len(), first + 1, first + page.len());
     let mut d = Dialog {
-        headline: t!("Mac drives, {from} to {to} of {n}", "Mac-Laufwerke, {from} bis {to} von {n}"),
+        headline: if n > PAGE { t!("Mac drives, {from} to {to} of {n}", "Mac-Laufwerke, {from} bis {to} von {n}") } else { t!("Mac drives", "Mac-Laufwerke") },
         choices: (0..).zip(page).map(|(i, e)| (CHOICE + i, text::name(e), text::summary(e))).collect(),
         footer: all_links(),
         ..Dialog::default()
