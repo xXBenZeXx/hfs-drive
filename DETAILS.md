@@ -150,7 +150,7 @@ HFS Drive has only run on one real PC so far, with Windows 11. The other Windows
 
 **Windows**
 
-- **Reading and writing, with 0.11.0:** On the real PC, 0.11.0 read all files on a USB stick with HFS+ and APFS exactly like 0.10.0, and 0.11.1 and a test build of 0.12.0 read them exactly like 0.11.0. With 0.11.0, about 200 new files on each volume were still right after writing, changing and opening it again.
+- **Reading and writing, with 0.11.0:** On the real PC, 0.11.0 read all files on a USB stick with HFS+ and APFS exactly like 0.10.0, and 0.11.1 and a test build of 0.12.0 read them exactly like 0.11.0. 0.13.0 read another stick with APFS exactly like 0.12.0, and 153 new files on it were right. With 0.11.0, about 200 new files on each volume were still right after writing, changing and opening it again.
 - **Copy everything, with 0.10.0:** A USB stick with HFS+ and APFS was copied on the real PC, 3,654 and 7,378 files. Every copy was the same as the original. This also worked when it was stopped and continued, and when the stick was pulled out in the middle of a large file and plugged in again.
 - **Swapped drives, with a test build shortly before 0.11.1:** Two copies of 427 files from a USB stick were paused, and another stick with the same file names got its letter. HFS Drive waited for the right one and then went on, and every file was right. With the finished 0.11.1, the letter led to other files twice during a copy of 3,654 files, and none of them was taken.
 - **Formatting, with a test build of 0.12.0:** A USB stick with 128 GB was formatted on the real PC, first with HFS+ and then with APFS. Both times, 150 new files were still right after the drive was closed and opened again, and "Check drive" found no errors.
