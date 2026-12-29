@@ -100,8 +100,8 @@ pub trait Source: Send + 'static {
     fn eject_medium(&self) -> io::Result<()> {
         Ok(())
     }
-    /// Nobody else can eject the medium as long as the result exists.
-    fn keep_medium(&self) -> Option<Box<dyn Send>> {
+    /// See [`disk::keep_in_use`].
+    fn keep_in_use(&self) -> Option<Box<dyn Send>> {
         None
     }
     /// See [`Watch::locks`].
@@ -185,8 +185,8 @@ impl Source for Physical {
     fn eject_medium(&self) -> io::Result<()> {
         disk::eject_medium(&self.0)
     }
-    fn keep_medium(&self) -> Option<Box<dyn Send>> {
-        let kept = disk::keep_medium(&self.0).map_err(|e| crate::log!("the medium can be ejected although files are open: {e}"));
+    fn keep_in_use(&self) -> Option<Box<dyn Send>> {
+        let kept = disk::keep_in_use(&self.0).map_err(|e| crate::log!("the medium can be ejected although files are open: {e}"));
         Some(Box::new(kept.ok()?))
     }
     fn watch_locks(&self, listener: Arc<dyn Fn(Change) -> bool + Send + Sync>) -> Vec<Watch> {
@@ -463,7 +463,8 @@ struct Worker {
     watch: Option<Watch>,
     /// Reports when another part of a stick or card is going to be ejected.
     locks: Option<Locks>,
-    /// Somebody may be ejecting the medium. After this moment, the volumes that were closed for that come back.
+    /// Somebody may be ejecting the medium. After this moment, the volumes that were closed for that come back. If files are open here,
+    /// the other parts stay in use until then.
     way_is_free: Option<(Instant, Option<Box<dyn Send>>)>,
     /// The disk is no longer there. Another one, or the same one again, can already have its name.
     gone: Arc<AtomicBool>,
@@ -1348,7 +1349,7 @@ impl Worker {
         if n > 0 {
             return SetupEnd::InUse(n);
         }
-        self.locks = None;
+        (self.locks, self.way_is_free) = (None, None);
         // Whatever could not be saved is going to be erased anyway, unless that does not happen.
         let unsaved: Vec<String> = all.into_iter().filter_map(|i| self.unmount(i).is_err().then(|| self.slots[i].entry.label.clone())).collect();
         self.publish();
@@ -1463,12 +1464,20 @@ impl Worker {
         true
     }
 
-    /// Somebody has locked another part of the stick or card, usually to eject all of it. That cannot be refused, but Windows waits
-    /// until this is over. If files are open here, they stay open, and for a moment nobody can eject the medium. Whoever wants to
-    /// do that hears from Windows that it is still in use.
+    /// Somebody wants to lock another part of the stick or card, usually to eject all of it. Windows waits until this is over. If files
+    /// are open here, they stay open, and whoever wants to eject the medium hears from Windows that it is still in use. If they do it
+    /// by force, at least everything up to now is on the disk.
     fn make_way(&mut self) {
-        let is_closed = self.lend();
-        crate::log!("disk {}: another part was locked, {}", self.number, if is_closed { "so this one is closed" } else { "but files are open here" });
+        let is_open = self.slots.iter().any(|s| s.drive.is_some());
+        // The Explorer tries it several times. Files only get a moment to be closed when it does so for the first time.
+        let was_refused = matches!(self.way_is_free, Some((_, Some(_))));
+        let has_files = self.slots.iter().filter_map(|s| s.drive.as_ref()).any(|d| d.files_in_use() > 0);
+        let is_closed = !(was_refused && has_files) && self.lend();
+        if is_closed && is_open {
+            crate::log!("disk {}: another part is being locked, so this one is closed", self.number);
+        } else if !is_closed && !was_refused {
+            crate::log!("disk {}: another part cannot be locked, because files are open here", self.number);
+        }
         let kept = if is_closed {
             None
         } else {
@@ -1477,7 +1486,7 @@ impl Worker {
                     crate::log!("{}: saving before the medium is ejected failed: {e}", s.entry.key);
                 }
             }
-            self.source.keep_medium()
+            self.source.keep_in_use()
         };
         self.way_is_free = Some((Instant::now() + TIME_TO_EJECT, kept));
     }

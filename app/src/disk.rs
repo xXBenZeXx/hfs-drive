@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::CreateEventW;
-use windows_sys::Win32::UI::WindowsAndMessaging::GUID_IO_VOLUME_LOCK;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GUID_IO_VOLUME_DISMOUNT, GUID_IO_VOLUME_LOCK};
 use windows_sys::core::GUID;
 
 /// What Windows knows about a disk without looking at its contents.
@@ -472,14 +472,14 @@ pub fn eject_medium(path: &str) -> io::Result<()> {
     unsafe { control::<(), ()>(any, IOCTL_STORAGE_EJECT_MEDIA, None, null_mut(), 0) }.map(|_| ())
 }
 
-/// As long as this exists, nobody can eject the medium. Pulling out a stick is always possible.
-pub struct Kept(#[expect(dead_code)] Owned);
+/// As long as this exists, Windows does not lock the volumes that it shows on a disk, because something on them is open. So nobody can
+/// eject the medium, except by force. Sticks do not know the command that keeps a medium inside.
+pub struct InUse(#[expect(dead_code)] Vec<Owned>);
 
-pub fn keep_medium(path: &str) -> io::Result<Kept> {
-    let h = open_device(path, FILE_READ_ATTRIBUTES, 0)?;
-    let prevent = PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: true.into() };
-    unsafe { control::<_, ()>(&h, IOCTL_STORAGE_EJECTION_CONTROL, Some(&prevent), null_mut(), 0) }?;
-    Ok(Kept(h))
+pub fn keep_in_use(path: &str) -> io::Result<InUse> {
+    let used = volumes(path)?.into_iter().filter(|v| v.is_shown && v.is_known);
+    let top = |v: WindowsVolume| open_device(&format!("{}\\", v.path), FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS);
+    Ok(InUse(used.map(top).collect::<io::Result<_>>()?))
 }
 
 impl Erasing {
@@ -674,8 +674,8 @@ pub enum Change {
     WantsToLeave,
     /// It stays after all.
     Stays,
-    /// Somebody wants to have a volume of Windows on the disk alone, usually to eject all of it. Windows waits until there is an
-    /// answer, but the answer makes no difference.
+    /// Somebody wants to have a volume of Windows on the disk alone, or closes it by force, usually to eject all of it. Windows waits
+    /// until there is an answer, but the answer makes no difference.
     Locks,
 }
 
@@ -714,7 +714,7 @@ unsafe extern "system" fn on_change(
 
 fn is_lock(event: &GUID) -> bool {
     let number = |g: &GUID| (g.data1, g.data2, g.data3, g.data4);
-    number(event) == number(&GUID_IO_VOLUME_LOCK)
+    [GUID_IO_VOLUME_LOCK, GUID_IO_VOLUME_DISMOUNT].iter().any(|g| number(g) == number(event))
 }
 
 impl Watch {
