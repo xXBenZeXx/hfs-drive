@@ -1821,7 +1821,7 @@ fn many_programs_at_once_on_a_broken_volume() {
         };
         std::thread::scope(|s| {
             for thread in 0..3 {
-                let (copy, done, copied, refused, is_over) = (&copy, &done, &copied, &refused, &is_over);
+                let (fs, copy, done, copied, refused, is_over) = (&fs, &copy, &done, &copied, &refused, &is_over);
                 s.spawn(move || {
                     let mut rng = Rng(run as u64 * 100 + thread + 1);
                     for i in 0.. {
@@ -1835,6 +1835,8 @@ fn many_programs_at_once_on_a_broken_volume() {
                                 refused.fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
+                            // A fast computer can fill the volume before the search is over. Then there is less left than all three may want.
+                            Err(hfsplus::Error::NoSpace) if fs.volume_info().unwrap().free < 3 * 150_000 => std::thread::sleep(Duration::from_millis(5)),
                             Err(e) => panic!("run {run}: {path}: {e}"),
                         }
                     }

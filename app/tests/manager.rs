@@ -283,7 +283,9 @@ fn plugging_in_and_allowing_changes() {
     let pc = Computer::new();
     pc.plug_in(&disk);
 
-    let s = pc.wait("all volumes", |s| s.entries.len() == 4 && matches!(s.entries[3].state, State::Failed(_)));
+    // The damaged one is the last.
+    let all = |s: &Snapshot| s.entries.len() == 4 && matches!(s.entries[3].state, State::Failed(_));
+    let s = pc.wait("all volumes", all);
     let states: Vec<State> = s.entries.iter().map(|e| e.state).collect();
     let untouched = State::Ready(Some(ReadOnly::Requested));
     assert_eq!(states, [untouched, State::Unsupported(Content::AppleRaid), untouched, State::Failed(Problem::Damaged)]);
@@ -315,7 +317,7 @@ fn plugging_in_and_allowing_changes() {
     pc.manager.remove(&format!("{:p}", Arc::as_ptr(&disk)));
     pc.wait("empty list", |s| s.entries.is_empty());
     pc.plug_in(&disk);
-    let after = pc.drives(2);
+    let after = pc.wait("all volumes again", all).entries;
     for (a, b) in before.iter().zip(&after) {
         assert_eq!((a.letter, a.write, a.state), (b.letter, b.write, b.state));
         assert_ne!(a.key, b.key, "commands meant for the old connection must not reach the new one");
@@ -770,14 +772,22 @@ fn formatting_the_disk_in_windows() {
     // Another drive with a letter appears, like the new volume would. Then the disk is looked at.
     let another_letter = || {
         let other = Fake::new(image("small512"));
-        let before = disk.useless_letters.lock().unwrap().len();
+        let looks = || disk.useless_letters.lock().unwrap().len();
+        // That happens once per second, unless there is nothing left on the disk.
+        let wait_for_look = |before: usize| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while looks() == before && !pc.manager.board().snapshot().entries.is_empty() {
+                assert!(Instant::now() < end, "the disk was not looked at");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let before = looks();
         pc.plug_in(&other);
-        let end = Instant::now() + Duration::from_secs(10);
-        while disk.useless_letters.lock().unwrap().len() == before {
-            assert!(Instant::now() < end, "the disk was not looked at");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_for_look(before);
+        let before = looks();
         pc.pull_out(&other);
+        // The next drive can get the same letter. Nobody would notice that before the disk was looked at without it.
+        wait_for_look(before);
         disk.useless_letters.lock().unwrap().last().unwrap().clone()
     };
 
@@ -2142,7 +2152,9 @@ fn setting_up_a_disk_through_the_pipe() {
     });
     let d = pipe::disks(&names[0]).unwrap().0.remove(0);
     assert_eq!(d, only_disk(&c));
-    // Nobody but an administrator can erase a disk of the whole computer, not even with the code.
+    // Nobody but an administrator can erase a disk of the whole computer, not even with the code. On GitHub, everything
+    // runs as an administrator, so this cannot be tried there.
+    let is_admin = pipe::ask(&names[1], &Request::Allow { code: String::new() }).unwrap() != Reply::NeedsAdmin;
     let before = disk.medium().snapshot();
     let mut answers = Vec::new();
     let allow = |code: &str| {
@@ -2153,9 +2165,11 @@ fn setting_up_a_disk_through_the_pipe() {
         std::thread::sleep(Duration::from_millis(1200));
         false
     };
-    assert_eq!(pipe::set_up(&names[1], setup(&d, Kind::Apfs, "Weg"), allow, |_, _| true).unwrap(), SetupEnd::Denied);
-    assert_eq!(answers, [Reply::NeedsAdmin, Reply::NeedsAdmin, Reply::NeedsAdmin]);
-    std::thread::sleep(Duration::from_millis(1200));
+    if !is_admin {
+        assert_eq!(pipe::set_up(&names[1], setup(&d, Kind::Apfs, "Weg"), allow, |_, _| true).unwrap(), SetupEnd::Denied);
+        assert_eq!(answers, [Reply::NeedsAdmin, Reply::NeedsAdmin, Reply::NeedsAdmin]);
+        std::thread::sleep(Duration::from_millis(1200));
+    }
     assert!(disk.medium().snapshot() == before);
 
     // The user stops it in the middle. Then the disk is empty, and everybody knows that.
