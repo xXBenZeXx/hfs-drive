@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::*;
 use windows_sys::Win32::Foundation::*;
@@ -302,18 +302,20 @@ fn number_of(path: &str) -> io::Result<u32> {
     if disk.DeviceNumber == u32::MAX { Err(io::ErrorKind::Unsupported.into()) } else { Ok(disk.DeviceNumber) }
 }
 
-/// The numbers of all disks that have a part of a volume.
-fn disks_of(volume: &str) -> io::Result<Vec<u32>> {
+/// The numbers of all disks that have a part of a volume, and where on them it starts.
+fn disks_of(volume: &str) -> io::Result<Vec<(u32, u64)>> {
     // The number of parts, and then 24 bytes for each of them that begin with the number of the disk.
     let mut b = [0u64; 512];
     let h = open_device(volume, 0, 0)?;
     unsafe { control::<(), _>(&h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, b.as_mut_ptr(), size_of_val(&b)) }?;
-    Ok((0..b[0] as u32 as usize).map(|i| b[1 + 3 * i] as u32).collect())
+    Ok((0..b[0] as u32 as usize).map(|i| (b[1 + 3 * i] as u32, b[2 + 3 * i])).collect())
 }
 
 /// Something on a disk that Windows can use.
 pub struct WindowsVolume {
     path: String,
+    /// Where on the disk it starts.
+    start: u64,
     pub letter: Option<char>,
     pub label: String,
     /// Windows can read what is in it.
@@ -334,22 +336,23 @@ pub fn volumes(path: &str) -> io::Result<Vec<WindowsVolume>> {
             let root = win::text(&name);
             // With the backslash at the end, this would be the top folder.
             let volume = root.trim_end_matches('\\').to_string();
-            match disks_of(&volume) {
-                Ok(disks) if disks.contains(&disk) => {
+            let place = disks_of(&volume).map(|all| all.into_iter().find(|d| d.0 == disk));
+            match place {
+                Ok(Some((_, start))) => {
                     let (mut letters, mut label, mut n) = ([0u16; 512], [0u16; 256], 0);
                     GetVolumePathNamesForVolumeNameW(name.as_ptr(), letters.as_mut_ptr(), letters.len() as u32, &mut n);
                     let read = GetVolumeInformationW(name.as_ptr(), label.as_mut_ptr(), 256, null_mut(), null_mut(), null_mut(), null_mut(), 0);
                     // It can also be in a folder of another volume.
                     let mut places = letters.split(|&c| c == 0).filter(|p| p.len() == 3 && p[1..] == [u16::from(b':'), u16::from(b'\\')]);
                     let letter = places.next().and_then(|p| char::from_u32(p[0].into())).filter(|c| c.is_ascii_uppercase());
-                    out.push(WindowsVolume { path: volume, letter, label: win::text(&label), is_known: read != 0 });
+                    out.push(WindowsVolume { path: volume, start, letter, label: win::text(&label), is_known: read != 0 });
                 }
-                // Drives for discs and empty card readers.
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA as i32) => {
                     FindVolumeClose(search);
                     return Err(e);
                 }
+                // Drives for discs and empty card readers.
                 Err(_) => {}
             }
             if FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) == 0 {
@@ -358,6 +361,20 @@ pub fn volumes(path: &str) -> io::Result<Vec<WindowsVolume>> {
                 return if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) { Ok(out) } else { Err(e) };
             }
         }
+    }
+}
+
+/// The letters that Windows gives to new volumes at these places of a disk. That takes a moment, and somebody may have told
+/// Windows not to do it.
+pub fn new_letters(path: &str, starts: &[u64]) -> Vec<Option<char>> {
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        let all = volumes(path).unwrap_or_default();
+        let letters: Vec<Option<char>> = starts.iter().map(|&s| all.iter().find(|v| v.start == s)?.letter).collect();
+        if letters.iter().all(|l| l.is_some()) || Instant::now() > end {
+            return letters;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -372,14 +389,14 @@ pub fn is_needed(path: &str) -> bool {
         let program = std::env::current_exe()?.to_string_lossy().trim_start_matches("\\\\?\\").to_string();
         for place in [win::text(&windows), program] {
             let Some(letter) = place.chars().next().filter(|_| place.get(1..).is_some_and(|p| p.starts_with(':'))) else { return Ok(true) };
-            if disks_of(&format!("\\\\.\\{letter}:"))?.contains(&disk) {
+            if disks_of(&format!("\\\\.\\{letter}:"))?.iter().any(|d| d.0 == disk) {
                 return Ok(true);
             }
         }
         // Without this entry, or if it is about something that is not there any more, the computer starts from the disk with Windows.
         let Some(start) = win::registry_text(HKEY_LOCAL_MACHINE, "SYSTEM\\Setup", "SystemPartition") else { return Ok(false) };
         match disks_of(&format!("\\\\?\\GLOBALROOT{start}")) {
-            Ok(disks) => Ok(disks.contains(&disk)),
+            Ok(disks) => Ok(disks.iter().any(|d| d.0 == disk)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }

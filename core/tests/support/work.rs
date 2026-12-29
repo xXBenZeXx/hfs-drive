@@ -301,10 +301,11 @@ pub fn save_for_mac(folder: &Path, name: &str, count: u64, contents: &blank::Con
 /// The volume on a disk that this program has set up for a Mac, without the partition table: how many blocks, and what is in them.
 pub fn formatted(size: u64, kind: hfsplus::create::Kind) -> (u64, blank::Contents) {
     let disk = Disk::new(size / blank::SIZE as u64, blank::Contents::new());
-    let wanted = hfsplus::create::Wanted { kind, label: w("Aus Windows"), time_zone: 3600 };
-    let plan = hfsplus::create::plan(disk.size(), 512, &wanted).unwrap();
+    let part = hfsplus::create::WantedPart { kind, label: w("Aus Windows"), size: 0 };
+    let plan = hfsplus::create::plan(disk.size(), 512, &hfsplus::create::Wanted { parts: vec![part], time_zone: 3600 }).unwrap();
     plan.write(&*disk, &Default::default()).unwrap();
-    let (first, count) = (plan.volume().start / blank::SIZE as u64, (plan.volume().end - plan.volume().start) / blank::SIZE as u64);
+    let place = &plan.volumes()[0];
+    let (first, count) = (place.start / blank::SIZE as u64, (place.end - place.start) / blank::SIZE as u64);
     let inside = disk.contents().into_iter().filter(|(no, _)| (first..first + count).contains(no));
     (count, inside.map(|(no, b)| (no - first, b)).collect())
 }

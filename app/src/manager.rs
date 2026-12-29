@@ -15,7 +15,7 @@ use crate::winfsp::Api;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::check::{Check, Ended, Progress};
-use hfsplus::create::{self, Wanted};
+use hfsplus::create::{self, Kind, Wanted, WantedPart};
 use hfsplus::crypt::Key;
 use hfsplus::describe::{self, Known};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
@@ -102,6 +102,10 @@ pub trait Source: Send + 'static {
     fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
         Ok(Vec::new())
     }
+    /// See [`disk::new_letters`].
+    fn new_letters(&self, starts: &[u64]) -> Vec<Option<char>> {
+        vec![None; starts.len()]
+    }
     /// See [`disk::media_changes`].
     fn media_changes(&self) -> u32 {
         0
@@ -170,6 +174,9 @@ impl Source for Physical {
     fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
         let all = disk::volumes(&self.0)?.into_iter();
         Ok(all.filter(|v| v.is_known || v.letter.is_some()).map(|v| (v.letter, v.label)).collect())
+    }
+    fn new_letters(&self, starts: &[u64]) -> Vec<Option<char>> {
+        disk::new_letters(&self.0, starts)
     }
     fn media_changes(&self) -> u32 {
         disk::media_changes(&self.0)
@@ -578,7 +585,8 @@ impl Worker {
                 }
                 Ok(Message::Setup { setup, progress, reply }) => {
                     let end = self.set_up(&setup, &progress);
-                    crate::log!("disk {} was going to be set up as {:?}: {end:?}", self.number, setup.kind);
+                    let parts: Vec<(Kind, u64)> = setup.parts.iter().map(|p| (p.kind, p.size)).collect();
+                    crate::log!("disk {} was going to be set up as {parts:?}: {end:?}", self.number);
                     self.publish();
                     let _ = reply.send(end);
                 }
@@ -1241,7 +1249,8 @@ impl Worker {
         if now.fitness != Fitness::Good {
             return SetupEnd::Refused;
         }
-        let wanted = Wanted { kind: setup.kind, label: setup.label.encode_utf16().collect(), time_zone: win::time_zone() };
+        let parts = setup.parts.iter().map(|p| WantedPart { kind: p.kind, label: p.label.encode_utf16().collect(), size: p.size });
+        let wanted = Wanted { parts: parts.collect(), time_zone: win::time_zone() };
         let sector = match self.source.open(false) {
             Ok(dev) => dev.sector_size(),
             Err(e) => return failed(e.to_string(), false),
@@ -1282,13 +1291,23 @@ impl Worker {
         // If not even the first change was possible, everything is still there.
         let is_empty = progress.now().0 > 0 || self.seen(erasing.device()).is_ok_and(|s| s != setup.seen);
         erasing.finish();
-        // A new drive that can only be read would be of no use to anybody.
-        if let (Ok(Ok(())), Some(settings), Ok(id)) = (&result, &self.shared.settings, self.id_of_only_volume()) {
-            settings.set_write(&id, true);
+        let places = || setup.parts.iter().map(|p| p.kind).zip(plan.volumes().iter().map(|v| v.start));
+        let mut letters = Vec::new();
+        if let Ok(Ok(())) = &result {
+            // Windows chooses its letters first. Otherwise, it could take the same ones a moment later.
+            letters = self.source.new_letters(&places().filter(|p| p.0 == Kind::ExFat).map(|p| p.1).collect::<Vec<_>>());
+            // A new drive that can only be read would be of no use to anybody.
+            if let (Some(settings), Ok(ids)) = (&self.shared.settings, self.ids_of_volumes()) {
+                ids.iter().for_each(|id| settings.set_write(id, true));
+            }
         }
         self.search();
         match result {
-            Ok(Ok(())) => SetupEnd::Done(self.slots.iter().find(|s| s.drive.is_some()).map(|s| s.entry.key.clone())),
+            Ok(Ok(())) => {
+                let mut of_windows = letters.into_iter();
+                let ours = |start: u64| self.slots.iter().find(|s| s.part.offset == start && s.drive.is_some()).and_then(|s| s.entry.letter);
+                SetupEnd::Done(places().map(|(kind, start)| if kind == Kind::ExFat { of_windows.next().flatten() } else { ours(start) }).collect())
+            }
             Ok(Err(create::Ended::Stopped)) => SetupEnd::Stopped(progress.now().0 > 0),
             Ok(Err(create::Ended::Forgetful)) => SetupEnd::Forgetful,
             Ok(Err(create::Ended::Failed(e))) => failed(e.to_string(), is_empty),
@@ -1296,16 +1315,17 @@ impl Worker {
         }
     }
 
-    /// The name for the settings of the volume on a disk that was just set up.
-    fn id_of_only_volume(&self) -> Result<String, Error> {
-        let part = self.partitions()?.into_iter().find(|p| p.content.is_readable()).ok_or(Error::NotFound)?;
-        guarded(|| {
+    /// The names for the settings of all volumes on a disk that was just set up.
+    fn ids_of_volumes(&self) -> Result<Vec<String>, Error> {
+        let parts = self.partitions()?.into_iter().filter(|p| p.content.is_readable());
+        let id = |part: Partition| {
             if Container::is_in(&part) {
                 return Ok(self.container(&part)?.open_volume(0, None, false)?.id());
             }
             let dev = Arc::new(SubDevice::new(self.source.open(false)?, part.offset, part.len));
             Ok(FileSystem::open_volume(dev, false)?.id())
-        })
+        };
+        parts.map(|part| guarded(|| id(part))).collect()
     }
 
     fn set_write(&mut self, key: &str, on: bool, force: bool, admin: bool) -> Reply {

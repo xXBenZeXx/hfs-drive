@@ -2,10 +2,10 @@
 
 use hfsdrive::drive::Drive;
 use hfsdrive::manager::{FakeDisk, Manager};
-use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, PIPE, Password, Reply, Request, Setup, SetupEnd, kind_of};
+use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, PIPE, Part, Password, Reply, Request, Setup, SetupEnd, kind_of};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
-use hfsdrive::{check, log, pipe, report, service, setup, t, text};
+use hfsdrive::{check, log, pipe, report, service, setup, split, t, text};
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::device::{BlockDevice, FileDevice, SubDevice};
 use hfsplus::image::Image;
@@ -28,6 +28,8 @@ hfsdrive check E:                looks for errors on a drive, without changing a
 hfsdrive unlock NAME             asks for the password of an encrypted drive
 hfsdrive disks                   shows all drives that can be formatted for a Mac
 hfsdrive format NUMBER hfs NAME  deletes everything on such a drive and formats it (or: apfs)
+hfsdrive format NUMBER hfs NAME GB exfat NAME
+                                 the same with several parts, the last one gets what is left
 hfsdrive mount IMAGE E: [--write]
                                  opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report                  shows a report that helps to find an error
@@ -39,6 +41,8 @@ hfsdrive check E:                sucht Fehler auf einem Laufwerk, ohne etwas zu 
 hfsdrive unlock NAME             fragt nach dem Passwort eines verschlüsselten Laufwerks
 hfsdrive disks                   zeigt alle Laufwerke, die sich für den Mac formatieren lassen
 hfsdrive format NUMMER hfs NAME  löscht alles auf so einem Laufwerk und formatiert es (oder: apfs)
+hfsdrive format NUMMER hfs NAME GB exfat NAME
+                                 dasselbe mit mehreren Teilen, der letzte bekommt den Rest
 hfsdrive mount ABBILD E: [--write]
                                  öffnet ein Abbild oder ein Backup auf einem NAS, bis es ausgeworfen wird
 hfsdrive report                  zeigt einen Bericht, der beim Finden von Fehlern hilft
@@ -231,26 +235,46 @@ fn all_disks() -> Result<Vec<DiskEntry>, Failure> {
     Ok(all)
 }
 
+/// Format and name of every part, and between two of them the size of the first one.
+fn parts_of(mut words: &[&str]) -> Option<Vec<Part>> {
+    let mut parts = Vec::new();
+    while let [kind, label, rest @ ..] = words {
+        let size = rest.first().map_or(Some(0), |gb| split::from_gb(gb));
+        parts.push(Part { kind: kind_of(kind)?, label: label.to_string(), size: size? });
+        // A size at the end would be about nothing.
+        words = match rest {
+            [] => return Some(parts),
+            [_, next @ ..] => next,
+        };
+    }
+    None
+}
+
 /// Erases a disk and sets it up for a Mac. Somebody has to type the word that is shown, so that it never happens by accident.
-fn format_disk(number: &str, kind: &str, label: &str, force: bool) -> Result<(), Failure> {
-    let kind = kind_of(kind).ok_or_else(usage)?;
+fn format_disk(number: &str, parts: &[&str], force: bool) -> Result<(), Failure> {
+    let parts = parts_of(parts).ok_or_else(usage)?;
     let wanted: Option<u32> = number.parse().ok();
     let missing = || t!("There is no drive with the number {number}.", "Es gibt kein Laufwerk mit der Nummer {number}.");
     let disk = all_disks()?.into_iter().find(|d| Some(d.number) == wanted).ok_or_else(missing)?;
+    let too_much = || t!("This does not fit on the drive.", "Das passt nicht auf das Laufwerk.");
+    let parts = split::with_sizes(disk.size, &parts).ok_or_else(too_much)?;
     let (name, word) = (setup::name(&disk), t!("delete", "alles"));
     println!("{name}\n    {}", setup::contents(&disk));
+    if parts.len() > 1 {
+        println!("{}", t!("These parts are made:", "Diese Teile entstehen:"));
+        parts.iter().for_each(|p| println!("    {}", split::describe(p)));
+    }
     println!("{}", t!("Everything on this drive will be deleted. Type \"{word}\" to go on:", "Alles auf diesem Laufwerk wird gelöscht. Zum Fortfahren „{word}“ eingeben:"));
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     if line.trim() != word {
         return Err(t!("Nothing was deleted.", "Gelöscht wurde nichts.").into());
     }
-    let setup = Setup { disk: disk.number, seen: disk.seen, kind, label: label.into(), force };
+    let setup = Setup { disk: disk.number, seen: disk.seen, parts: parts.clone(), force };
     let end = pipe::set_up(PIPE, setup, |_| false, |_, _| true).map_err(|_| text::no_service())?;
     Err(match end {
-        SetupEnd::Done(key) => {
-            let open = list()?.into_iter().find(|e| Some(&e.key) == key.as_ref());
-            println!("{}", open.map_or(label.into(), |e| text::name(&e)));
+        SetupEnd::Done(letters) => {
+            parts.iter().zip(letters).for_each(|(p, l)| println!("{}", setup::name_of(p, l)));
             return Ok(());
         }
         SetupEnd::Denied => t!("Only an administrator can do this.", "Das kann nur ein Administrator."),
@@ -312,7 +336,7 @@ fn run(args: &[&str]) -> Result<(), Failure> {
             }
             Ok(())
         }
-        ["format", number, kind, label] => format_disk(number, kind, label, force),
+        ["format", number, ref parts @ ..] => format_disk(number, parts, force),
         // The program next to the clock starts this with administrator rights.
         ["allow", code] => ask(Request::Allow { code: code.into() }),
         ["unlock", name] => {

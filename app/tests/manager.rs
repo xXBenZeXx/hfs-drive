@@ -8,7 +8,7 @@ use hfsdrive::disk::{Change, DiskInfo, Watch};
 use hfsdrive::health::Health;
 use hfsdrive::manager::{Erase, Manager, Source};
 use hfsdrive::pipe;
-use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, Notice, Password, Problem, Reply, Request, Setup, SetupEnd, Snapshot, State};
+use hfsdrive::protocol::{CheckEnd, DiskEntry, Entry, Fitness, Notice, Part, Password, Problem, Reply, Request, Setup, SetupEnd, Snapshot, State};
 use hfsdrive::settings::Settings;
 use hfsdrive::win::{self, wide};
 use hfsplus::check::{Problem as Error, Report};
@@ -52,6 +52,8 @@ struct Fake {
     listener: Mutex<Option<Arc<Listener>>>,
     /// Volumes for which Windows was asked to take back useless letters, for every time.
     useless_letters: Mutex<Vec<Vec<(u64, u64)>>>,
+    /// Places of new volumes for which Windows was asked about a letter.
+    asked: Mutex<Vec<Vec<u64>>>,
 }
 
 impl Fake {
@@ -72,6 +74,7 @@ impl Fake {
             health: Mutex::default(),
             listener: Mutex::new(None),
             useless_letters: Mutex::default(),
+            asked: Mutex::default(),
         })
     }
     fn medium(&self) -> Arc<MemDevice> {
@@ -142,6 +145,11 @@ impl Source for Connection {
     }
     fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
         Ok(vec![(Some('Q'), "Windows".into()), (None, "EFI".into())])
+    }
+    /// Windows calls them Q, R and so on. While it does that, nobody else may take a letter for something on the disk.
+    fn new_letters(&self, starts: &[u64]) -> Vec<Option<char>> {
+        self.0.asked.lock().unwrap().push(starts.to_vec());
+        ('Q'..).zip(starts).map(|(l, _)| Some(l)).collect()
     }
     fn media_changes(&self) -> u32 {
         self.0.changes.load(Ordering::Relaxed)
@@ -2002,7 +2010,12 @@ fn a_check_through_the_pipe() {
 // ---- setting up a disk for a Mac ----
 
 fn setup(d: &DiskEntry, kind: Kind, label: &str) -> Setup {
-    Setup { disk: d.number, seen: d.seen.clone(), kind, label: label.into(), force: false }
+    divided(d, &[(kind, label, 0)])
+}
+
+fn divided(d: &DiskEntry, parts: &[(Kind, &str, u64)]) -> Setup {
+    let parts = parts.iter().map(|&(kind, label, size)| Part { kind, label: label.into(), size }).collect();
+    Setup { disk: d.number, seen: d.seen.clone(), parts, force: false }
 }
 
 #[track_caller]
@@ -2029,9 +2042,10 @@ fn setting_up_a_disk() {
         seen.push(d.seen.clone());
         let mut last = (0, 0);
         let end = c.manager.set_up(setup(&d, kind, label), |done, all| { last = (done, all); true });
-        let SetupEnd::Done(Some(key)) = end else { panic!("{end:?}") };
         let e = c.manager.board().snapshot().entries.remove(0);
-        assert_eq!((&e.key, e.label.as_str(), e.state, e.write, e.apfs), (&key, label, State::Ready(None), true, kind == Kind::Apfs));
+        assert!(e.letter.is_some() && end == SetupEnd::Done(vec![e.letter]), "{end:?}");
+        assert_eq!((e.label.as_str(), e.state, e.write, e.apfs), (label, State::Ready(None), true, kind == Kind::Apfs));
+        let key = e.key.clone();
         assert!(!root(&e).join("Dokumente").exists() && fs::read_dir(root(&e)).unwrap().next().is_none());
         for n in 0..20 {
             fs::write(root(&e).join(format!("Datei {n}.txt")), vec![n; 50_000]).unwrap();
@@ -2052,6 +2066,46 @@ fn setting_up_a_disk() {
     assert_eq!(c.manager.board().snapshot().notices, []);
 }
 
+/// Several volumes at once. Those for Windows are none of our business, except for their letters.
+#[test]
+fn dividing_a_disk() {
+    let disk = Fake::new({ let mut data = image("journaled"); data.resize(700 << 20, 0); data });
+    let c = Computer::new();
+    c.plug_in(&disk);
+    c.drives(1);
+    let wishes: [&[(Kind, &str, u64)]; 3] = [
+        &[(Kind::HfsPlus, "Mac", 200 << 20), (Kind::ExFat, "Windows", 0)],
+        &[(Kind::ExFat, "Eins", 100 << 20), (Kind::Apfs, "Zwei", 200 << 20), (Kind::ExFat, "Drei", 100 << 20), (Kind::HfsPlus, "Vier", 0)],
+        &[(Kind::ExFat, "Nur Windows", 0)],
+    ];
+    for parts in wishes {
+        let d = only_disk(&c);
+        let end = c.manager.set_up(divided(&d, parts), |_, _| true);
+        let all = c.manager.board().snapshot().entries;
+        // Every part has its letter, in the order in which they are on the disk.
+        let (mut mac, mut windows) = (all.iter(), 'Q'..);
+        let expected = parts.iter().map(|p| if p.0 == Kind::ExFat { windows.next() } else { mac.next().unwrap().letter });
+        assert_eq!(end, SetupEnd::Done(expected.collect()));
+        let places: Vec<u64> = scan(&*disk.medium()).unwrap().iter().zip(parts).filter(|(_, w)| w.0 == Kind::ExFat).map(|(p, _)| p.offset).collect();
+        assert_eq!(disk.asked.lock().unwrap().pop(), Some(places));
+        assert!(all.iter().map(|e| (e.label.as_str(), e.state, e.write)).eq(parts.iter().filter(|p| p.0 != Kind::ExFat).map(|p| (p.1, State::Ready(None), true))), "{all:?}");
+        for (n, e) in all.iter().enumerate() {
+            fs::write(root(e).join("Datei.txt"), vec![n as u8; 70_000]).unwrap();
+        }
+        for (n, e) in all.iter().enumerate() {
+            assert!(fs::read(root(e).join("Datei.txt")).unwrap() == vec![n as u8; 70_000]);
+        }
+        for p in scan(&*disk.medium()).unwrap().iter().zip(parts).filter(|(_, w)| w.0 == Kind::ExFat).map(|(p, _)| p) {
+            support::exfat::look(&*disk.medium(), p.offset, p.len).unwrap();
+        }
+    }
+    // What does not fit changes nothing.
+    let d = only_disk(&c);
+    let before = disk.medium().snapshot();
+    let end = c.manager.set_up(divided(&d, &[(Kind::ExFat, "Eins", 650 << 20), (Kind::HfsPlus, "Zwei", 0)]), |_, _| true);
+    assert!(matches!(end, SetupEnd::Failed { empty: false, .. }) && disk.medium().snapshot() == before, "{end:?}");
+}
+
 /// If anything is not as it should be, not a single byte on the disk may change.
 #[test]
 fn disks_that_must_not_be_erased() {
@@ -2067,7 +2121,7 @@ fn disks_that_must_not_be_erased() {
     c.plug_in(&disk);
     let number: u32 = c.drives(1)[0].key.split('.').next().unwrap().parse().unwrap();
     assert_eq!(c.manager.disks(Duration::from_secs(10)), (Vec::new(), 0));
-    let blind = Setup { disk: number, seen: String::new(), kind: Kind::Apfs, label: "Weg".into(), force: true };
+    let blind = Setup { disk: number, seen: String::new(), parts: vec![Part { kind: Kind::Apfs, label: "Weg".into(), size: 0 }], force: true };
     refused(&disk, &c, blind.clone(), SetupEnd::Refused);
     refused(&disk, &c, Setup { disk: 77, ..blind }, SetupEnd::Unknown);
     drop(c);
@@ -2139,7 +2193,7 @@ fn setting_up_a_disk_in_use() {
     let file = fs::File::open(path).unwrap();
     let d = only_disk(&c);
     assert_eq!(c.manager.set_up(setup(&d, Kind::HfsPlus, "Neu"), |_, _| true), SetupEnd::InUse(1));
-    assert!(matches!(c.manager.set_up(Setup { force: true, ..setup(&d, Kind::HfsPlus, "Neu") }, |_, _| true), SetupEnd::Done(Some(_))));
+    assert!(matches!(&c.manager.set_up(Setup { force: true, ..setup(&d, Kind::HfsPlus, "Neu") }, |_, _| true), SetupEnd::Done(l) if l[0].is_some()));
     drop(file);
     assert_eq!(c.drives(1)[0].label, "Neu");
 }
@@ -2194,6 +2248,6 @@ fn setting_up_a_disk_through_the_pipe() {
     disk.slow.store(false, Ordering::Relaxed);
     let d = pipe::disks(&names[0]).unwrap().0.remove(0);
     let end = pipe::set_up(&names[0], setup(&d, Kind::HfsPlus, "Größe 1"), |_| panic!(), |_, _| true).unwrap();
-    assert!(matches!(end, SetupEnd::Done(Some(_))), "{end:?}");
-    assert_eq!(c.drives(1)[0].label, "Größe 1");
+    let e = c.drives(1).remove(0);
+    assert_eq!((end, e.label.as_str()), (SetupEnd::Done(vec![e.letter]), "Größe 1"));
 }

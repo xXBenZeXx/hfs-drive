@@ -4,13 +4,14 @@ mod support;
 use hfsplus::Error;
 use hfsplus::any::{Container, FileSystem};
 use hfsplus::check::Progress;
-use hfsplus::create::{self, Ended, Kind, Wanted, check_label, is_possible, plan};
+use hfsplus::create::{self, Ended, Kind, Wanted, WantedPart, check_label, is_possible, places, plan};
 use hfsplus::device::{BlockDevice, SubDevice};
 use hfsplus::partition::{Content, Partition, Scheme, scan};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use support::blank::{Contents, Disk, SIZE, blank, volume};
+use support::exfat::look;
 use support::work::volume_in;
 use support::*;
 
@@ -20,7 +21,12 @@ const GB: u64 = 1 << 30;
 const TB: u64 = 1 << 40;
 
 fn wanted(kind: Kind, label: &str) -> Wanted {
-    Wanted { kind, label: w(label), time_zone: 3600 }
+    several(&[(kind, label, 0)])
+}
+
+fn several(parts: &[(Kind, &str, u64)]) -> Wanted {
+    let parts = parts.iter().map(|&(kind, label, size)| WantedPart { kind, label: w(label), size });
+    Wanted { parts: parts.collect(), time_zone: 3600 }
 }
 
 /// Disks that say how large their sectors are.
@@ -42,9 +48,13 @@ impl BlockDevice for Sectors {
 }
 
 fn set_up(disk: &Arc<Disk>, sector: u32, kind: Kind) {
+    set_up_as(disk, sector, &wanted(kind, "Größe 1"));
+}
+
+fn set_up_as(disk: &Arc<Disk>, sector: u32, wanted: &Wanted) {
     let dev = Sectors(disk.clone(), sector);
     let progress = Progress::default();
-    plan(dev.size(), sector, &wanted(kind, "Größe 1")).unwrap().write(&dev, &progress).unwrap();
+    plan(dev.size(), sector, wanted).unwrap().write(&dev, &progress).unwrap();
     let (done, all) = progress.now();
     assert!(done == all && all > 0);
 }
@@ -62,17 +72,24 @@ fn the_volume(dev: &dyn BlockDevice) -> Partition {
 }
 
 fn open(disk: &Arc<Disk>, sector: u32, write: bool) -> FileSystem {
+    let part = the_volume(&Sectors(disk.clone(), sector));
+    open_part(disk, sector, &part, write)
+}
+
+fn open_part(disk: &Arc<Disk>, sector: u32, part: &Partition, write: bool) -> FileSystem {
     let dev: Arc<dyn BlockDevice> = Arc::new(Sectors(disk.clone(), sector));
-    let part = the_volume(&*dev);
-    if Container::is_in(&part) {
-        return volume_in(&Container::open(dev, &part).unwrap(), 0, write);
+    if Container::is_in(part) {
+        return volume_in(&Container::open(dev, part).unwrap(), 0, write);
     }
     FileSystem::open_volume(Arc::new(SubDevice::new(dev, part.offset, part.len)), write).unwrap()
 }
 
 /// Only what is in the partition with the volume.
 fn volume_of(disk: &Arc<Disk>, sector: u32) -> (u64, Contents) {
-    let part = the_volume(&Sectors(disk.clone(), sector));
+    inside(disk, &the_volume(&Sectors(disk.clone(), sector)))
+}
+
+fn inside(disk: &Arc<Disk>, part: &Partition) -> (u64, Contents) {
     assert!(part.offset % SIZE as u64 == 0 && part.len % SIZE as u64 == 0);
     let (first, count) = (part.offset / SIZE as u64, part.len / SIZE as u64);
     let inside = disk.contents().into_iter().filter(|(no, _)| (first..first + count).contains(no));
@@ -141,6 +158,116 @@ fn disks_of_every_size() {
         made.lock().unwrap().push((format!("{name}-used"), sector, kind, disk));
     });
     judge(made.into_inner().unwrap());
+}
+
+/// Several volumes on one disk, in every order that matters. None of them may know anything about its neighbours.
+#[test]
+fn disks_with_several_parts() {
+    const H: Kind = Kind::HfsPlus;
+    const A: Kind = Kind::Apfs;
+    const X: Kind = Kind::ExFat;
+    let all: [(u64, u32, &[(Kind, &str, u64)]); 13] = [
+        (GB, 512, &[(H, "Mac", 400 * MB), (X, "Windows", 0)]),
+        (GB, 4096, &[(X, "Windows", 100 * MB), (A, "Mac", 0)]),
+        (4 * GB + 8192, 512, &[(H, "Größe 1", GB), (X, "Größe 2", 0)]),
+        (4 * GB, 4096, &[(H, "Eins", GB), (H, "Zwei", 0)]),
+        (8 * GB, 512, &[(X, "Austausch", 3 * GB), (H, "Backup", 0)]),
+        (8 * GB, 512, &[(A, "Neu", 2 * GB), (H, "Alt", 2 * GB), (X, "Beide", GB), (A, "Rest", 0)]),
+        (16_008_609_792, 512, &[(H, "1", 3 * GB), (H, "2", 3 * GB), (H, "3", 3 * GB), (H, "4", 0)]),
+        (62_742_792_192, 512, &[(A, "Mac", 40 * GB), (X, "Windows", 0)]),
+        (128_320_801_792, 512, &[(H, "Mac", 60 * GB), (X, "Windows", 0)]),
+        (128_320_801_792, 4096, &[(X, "日本", 60 * GB + 12_345), (X, "a.b", 0)]),
+        (500_107_862_016, 512, &[(X, "Klein", 64 * MB), (H, "Time Machine", 0)]),
+        (2_000_398_934_016, 512, &[(H, "Time Machine", TB), (A, "Daten", 500 * GB), (X, "Austausch", 0)]),
+        (64 * MB, 512, &[(X, "Allein", 0)]),
+    ];
+    let (tables, hfs, apfs) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+    for_all(all.len(), |i| {
+        let (size, sector, parts) = &all[i];
+        let (disk, name) = (empty_disk(*size), format!("several-{i}"));
+        let (size, dev) = (disk.size(), Sectors(disk.clone(), *sector));
+        // Leftovers at places that could be taken for a volume.
+        let garbage = Rng(i as u64).bytes(1 << 20);
+        let plan = plan(size, *sector, &several(parts)).unwrap();
+        plan.volumes().iter().for_each(|v| [v.start, v.end - garbage.len() as u64].iter().for_each(|&at| disk.write_at(at, &garbage).unwrap()));
+        plan.write(&dev, &Progress::default()).unwrap();
+        let found = scan(&dev).unwrap();
+        let has_helper = size >= 2 * GB;
+        assert_eq!(found.len(), parts.len() + usize::from(has_helper), "{name}: {found:?}");
+        let found = &found[usize::from(has_helper)..];
+        let mut end = 0;
+        for (n, ((p, v), (kind, label, wanted))) in found.iter().zip(plan.volumes()).zip(*parts).enumerate() {
+            let name = format!("{name}-{n}");
+            assert_eq!(p.offset..p.offset + p.len, *v, "{name}");
+            assert!(p.offset >= end && (n == 0 && *kind != X || p.offset % MB == 0), "{name}: {p:?} after {end}");
+            // The user gets what was asked for, and the last part everything that is left.
+            assert!(if n + 1 < parts.len() { p.len == wanted / MB * MB } else { size - p.offset - p.len < 130 * MB }, "{name}: {p:?}");
+            end = p.offset + p.len + if *kind == H && has_helper { 128 * MB } else { 0 };
+            assert!(end <= size - 16_384 - u64::from(*sector), "{name}: {p:?} touches the table");
+            if *kind == X {
+                assert_eq!(p.content, Content::Other);
+                let v = look(&dev, p.offset, p.len).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(v.label == *label && v.size > p.len / 100 * 96, "{name}: {v:?} of {}", p.len);
+                let unit = match p.len { n if n <= 256 * MB => 4096, n if n <= 32 * GB => 32_768, _ => 131_072 };
+                assert_eq!(v.unit, unit, "{name}: as Windows would do it");
+                continue;
+            }
+            assert_eq!(p.content, if *kind == A { Content::Apfs } else { Content::HfsPlus }, "{name}");
+            let data = Rng(n as u64).bytes(200_000);
+            let fs = open_part(&disk, *sector, p, true);
+            assert_eq!((s(&fs.volume_info().unwrap().label), fs.names("\\").len()), (label.to_string(), 0), "{name}");
+            (0..20).for_each(|n| fs.put(&format!("\\Bild {n}.jpg"), &data[n * 1000..]));
+            fs.unmount().unwrap();
+            let fs = open_part(&disk, *sector, p, false);
+            assert_fine(&fs, 20);
+            assert!((0..20).all(|n| fs.get(&format!("\\Bild {n}.jpg")) == data[n * 1000..]), "{name}");
+        }
+        // Whatever happened to one of them, the others are still what they were.
+        for (n, (p, (kind, ..))) in found.iter().zip(*parts).enumerate() {
+            let list = match kind {
+                Kind::ExFat => { look(&dev, p.offset, p.len).unwrap(); continue }
+                Kind::HfsPlus => &hfs,
+                Kind::Apfs => &apfs,
+            };
+            assert_fine(&open_part(&disk, *sector, p, false), 20);
+            let (count, inside) = inside(&disk, p);
+            list.lock().unwrap().push((format!("{name}-{n}"), count, inside));
+        }
+        if *sector == 512 {
+            tables.lock().unwrap().push((name, disk.count(), disk.contents()));
+        }
+    });
+    let [tables, hfs, apfs] = [tables, hfs, apfs].map(|m| m.into_inner().unwrap());
+    std::thread::scope(|s| {
+        s.spawn(|| sgdisk_all(&tables).unwrap_or_else(|e| panic!("{e}")));
+        s.spawn(|| fsck_large(&hfs).unwrap_or_else(|e| panic!("{e}")));
+        s.spawn(|| apfsck_all(&apfs, false).unwrap_or_else(|e| panic!("{e}")));
+    });
+}
+
+#[test]
+fn parts_that_do_not_fit() {
+    const H: Kind = Kind::HfsPlus;
+    const X: Kind = Kind::ExFat;
+    let room = |size: u64, parts: &[(Kind, u64)]| places(size, 512, parts).map(|all| all.iter().map(|r| r.end - r.start).collect::<Vec<_>>());
+    // One of them alone gets everything, and nobody has to know how much that is.
+    assert_eq!(room(8 * GB, &[(X, 0)]), room(8 * GB, &[(X, 77 * TB)]));
+    let two = room(8 * GB, &[(H, 3 * GB), (X, 0)]).unwrap();
+    assert!(two[0] == 3 * GB && two[1] > 4 * GB + 600 * MB && two[1] < 5 * GB, "{two:?}");
+    // Most of the rest is still enough, and a little more is not.
+    let most = 8 * GB - 395 * MB;
+    assert!(room(8 * GB, &[(H, most), (X, 0)]).is_some() && room(8 * GB, &[(H, most + 10 * MB), (X, 0)]).is_none());
+    for bad in [&[][..], &[(H, 0), (X, 0)], &[(H, 61 * MB), (X, 0)], &[(H, 8 * GB), (X, 0)], &[(H, u64::MAX), (X, 0)], &[(X, 100 * MB); 5]] {
+        assert_eq!(room(8 * GB, bad), None, "{bad:?}");
+    }
+    assert!(room(8 * GB, &[(X, 100 * MB); 4]).is_some());
+    assert_eq!((room(63 * MB, &[(X, 0)]), places(8 * GB, 520, &[(X, 0)])), (None, None));
+    assert!(matches!(plan(8 * GB, 512, &several(&[(H, "a", 8 * GB), (X, "b", 0)])), Err(Error::NoSpace)));
+    // A name that is not possible for one of them.
+    for (names, is_long) in [(["a/b", "b"], false), (["a", "zwölf Zeichen"], true), (["a", "b?"], false)] {
+        let r = plan(8 * GB, 512, &several(&[(H, names[0], GB), (X, names[1], 0)]));
+        assert!(matches!(r, Err(Error::NameTooLong)) == is_long && r.is_err(), "{names:?}");
+    }
 }
 
 /// The containers for other tests were accepted by several real Macs, so the same has to come out here.
@@ -238,12 +365,13 @@ fn whatever_was_there_before() {
 /// Somebody pulls out the disk at any moment. Then it is as before, empty or done, and nothing in between.
 #[test]
 fn pulled_out_in_the_middle() {
-    for kind in KINDS {
+    let both = [(Kind::HfsPlus, "Mac", GB), (Kind::ExFat, "Windows", 0)];
+    for wanted in KINDS.map(|k| wanted(k, "Größe 1")).into_iter().chain([several(&both)]) {
         let disk = used_before(3 * GB, 0);
         let mut now = disk.contents();
         let before = scan(&*disk).unwrap();
         disk.start_log();
-        set_up(&disk, 512, kind);
+        set_up_as(&disk, 512, &wanted);
         let log = disk.take_log();
         let (mut empty, mut done) = (0, 0);
         assert!(log.len() > 40, "{}", log.len());
@@ -256,7 +384,14 @@ fn pulled_out_in_the_middle() {
             } else if i + 2 >= log.len() || after != before {
                 done += 1;
                 // The table is complete, and everything behind it was already there.
-                assert_fine(&open(&Disk::new(disk.count(), now.clone()), 512, false), 0);
+                let disk = Disk::new(disk.count(), now.clone());
+                assert_eq!(after.len(), 1 + wanted.parts.len());
+                for (p, w) in after[1..].iter().zip(&wanted.parts) {
+                    match w.kind {
+                        Kind::ExFat => assert_eq!(look(&*disk, p.offset, p.len).unwrap().label, "Windows"),
+                        _ => assert_fine(&open_part(&disk, 512, p, false), 0),
+                    }
+                }
             }
             assert!(empty == 0 || !after.contains(&before[1]), "the old volume must not come back");
         }

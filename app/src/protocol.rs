@@ -453,8 +453,9 @@ const FITNESS: [Fitness; 3] = [Fitness::Good, Fitness::Locked, Fitness::Unsuitab
 words!(kind: Kind {
     Kind::HfsPlus => "hfs",
     Kind::Apfs => "apfs",
+    Kind::ExFat => "exfat",
 });
-const KIND: [Kind; 2] = [Kind::HfsPlus, Kind::Apfs];
+const KIND: [Kind; 3] = [Kind::HfsPlus, Kind::Apfs, Kind::ExFat];
 
 /// The format that somebody has written in a command.
 pub fn kind_of(word: &str) -> Option<Kind> {
@@ -507,14 +508,23 @@ impl DiskEntry {
     }
 }
 
+/// One part of a disk that is going to be set up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub kind: Kind,
+    pub label: String,
+    /// In bytes. The last part gets everything that is left.
+    pub size: u64,
+}
+
 /// What a disk is going to be, and which one it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setup {
     pub disk: u32,
     /// See [`DiskEntry::seen`].
     pub seen: String,
-    pub kind: Kind,
-    pub label: String,
+    /// From the start of the disk to its end.
+    pub parts: Vec<Part>,
     /// Goes on although files on the Mac volumes of the disk are open.
     pub force: bool,
 }
@@ -522,8 +532,8 @@ pub struct Setup {
 /// How setting up a disk ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupEnd {
-    /// The new volume with this key is open, if everything went well.
-    Done(Option<String>),
+    /// Everything is there. These are the drive letters of the parts, as far as they are open already.
+    Done(Vec<Option<char>>),
     /// The user did not want to wait any longer. If that is true, the disk is empty now, and otherwise nothing has happened.
     Stopped(bool),
     /// So many files on it are open. Nothing has happened.
@@ -561,7 +571,7 @@ impl SetupNews {
             SetupNews::End(end) => end,
         };
         (match end {
-            SetupEnd::Done(key) => format!("done\t{}", key.as_deref().unwrap_or_default()),
+            SetupEnd::Done(letters) => format!("done\t{}", letters.iter().map(|l| l.unwrap_or('-')).collect::<String>()),
             SetupEnd::Stopped(empty) => format!("stopped\t{}", u8::from(*empty)),
             SetupEnd::InUse(n) => format!("in-use\t{n}"),
             SetupEnd::Busy => "busy".into(),
@@ -579,7 +589,7 @@ impl SetupNews {
         Some(SetupNews::End(match f[..] {
             ["permission", code] => return Some(SetupNews::Permission(code.into())),
             ["progress", done, all] => return Some(SetupNews::Progress(done.parse().ok()?, all.parse().ok()?)),
-            ["done", key] => SetupEnd::Done(Some(key.to_string()).filter(|k| !k.is_empty())),
+            ["done", letters] => SetupEnd::Done(letters.chars().map(|c| Some(c).filter(char::is_ascii_uppercase)).collect()),
             ["stopped", empty] => SetupEnd::Stopped(empty == "1"),
             ["in-use", n] => SetupEnd::InUse(n.parse().ok()?),
             ["busy"] => SetupEnd::Busy,
@@ -710,7 +720,10 @@ impl Request {
             Request::Check { key } => format!("check\t{key}"),
             Request::Health { key } => format!("health\t{key}"),
             Request::Disks => "disks".into(),
-            Request::Setup(s) => format!("setup\t{}\t{}\t{}\t{}\t{}", s.disk, s.seen, kind::word(s.kind), flag(&s.force), plain(&s.label)),
+            Request::Setup(s) => {
+                let parts = s.parts.iter().map(|p| format!("\t{}\t{}\t{}", kind::word(p.kind), p.size, plain(&p.label)));
+                format!("setup\t{}\t{}\t{}{}", s.disk, s.seen, flag(&s.force), parts.collect::<String>())
+            }
             Request::Allow { code } => format!("allow\t{code}"),
             Request::Write { key, on, force } => format!("write\t{key}\t{}\t{}", flag(on), flag(force)),
             Request::Unlock { key, .. } => format!("unlock\t{key}\t"),
@@ -735,13 +748,12 @@ impl Request {
             ["check", key] => Request::Check { key: key.into() },
             ["health", key] => Request::Health { key: key.into() },
             ["disks"] => Request::Disks,
-            ["setup", disk, seen, kind, force, label] => Request::Setup(Setup {
-                disk: disk.parse().ok()?,
-                seen: seen.into(),
-                kind: kind_of(kind)?,
-                label: label.into(),
-                force: force == "1",
-            }),
+            // Anything that does not look exactly like this must not erase a disk.
+            ["setup", disk, seen, force @ ("0" | "1"), ref parts @ ..] if !parts.is_empty() && parts.len() % 3 == 0 => {
+                let part = |p: &[&str]| Some(Part { kind: kind_of(p[0])?, size: p[1].parse().ok()?, label: p[2].into() });
+                let parts = parts.chunks(3).map(part).collect::<Option<_>>()?;
+                Request::Setup(Setup { disk: disk.parse().ok()?, seen: seen.into(), parts, force: force == "1" })
+            }
             ["allow", code] => Request::Allow { code: code.into() },
             ["write", key, on, force] => Request::Write { key: key.into(), on: on == "1", force: force == "1" },
             ["unlock", key, digits] => {
@@ -799,8 +811,13 @@ mod tests {
             Request::Check { key: "1.2".into() },
             Request::Health { key: "1.2".into() },
             Request::Disks,
-            Request::Setup(Setup { disk: 7, seen: "0af3".into(), kind: Kind::Apfs, label: "Größe 1".into(), force: true }),
-            Request::Setup(Setup { disk: 8, seen: "1".into(), kind: Kind::HfsPlus, label: "日本".into(), force: false }),
+            Request::Setup(Setup { disk: 7, seen: "0af3".into(), parts: vec![part(Kind::Apfs, "Größe 1", 0)], force: true }),
+            Request::Setup(Setup {
+                disk: 8,
+                seen: "1".into(),
+                parts: vec![part(Kind::HfsPlus, "日本", 1 << 40), part(Kind::ExFat, "Windows", 5 << 30), part(Kind::Apfs, "1", 0)],
+                force: false,
+            }),
             Request::Allow { code: "12ab".into() },
             Request::Write { key: "1.2".into(), on: true, force: false },
             Request::Unlock { key: "1.2".into(), password: Password::new("Größe\t\"日本\"\n %".into()) },
@@ -816,6 +833,14 @@ mod tests {
         }));
         let secret = Request::Unlock { key: "1.2".into(), password: Password::new("geheim".into()) };
         assert!(!format!("{secret:?}").contains("geheim"));
+        // The second one is how older versions have asked for it.
+        for r in ["setup\t7\t0af3\t1", "setup\t7\t0af3\tapfs\t1\tGröße 1", "setup\t7\t0af3\t1\thfs\tx\tMac", "setup\t7\t0af3\t1\tntfs\t0\tMac", "setup\t7\t0af3\t1\thfs\t0"] {
+            assert_eq!(Request::decode(r), None, "{r}");
+        }
+    }
+
+    fn part(kind: Kind, label: &str, size: u64) -> Part {
+        Part { kind, label: label.into(), size }
     }
 
     #[test]
@@ -831,7 +856,7 @@ mod tests {
         assert_eq!(read, (all.to_vec(), 2));
         let failed = |empty| SetupEnd::Failed { message: "x y".into(), empty };
         let ends = [
-            SetupEnd::Done(Some("3.1.0".into())), SetupEnd::Done(None), SetupEnd::Stopped(true), SetupEnd::Stopped(false), SetupEnd::InUse(3), SetupEnd::Busy,
+            SetupEnd::Done(vec![Some('E'), None, Some('F')]), SetupEnd::Done(vec![None]), SetupEnd::Stopped(true), SetupEnd::Stopped(false), SetupEnd::InUse(3), SetupEnd::Busy,
             SetupEnd::Changed, SetupEnd::Refused, SetupEnd::Denied, SetupEnd::Unknown, SetupEnd::Forgetful, failed(true), failed(false),
         ];
         let news = ends.into_iter().map(SetupNews::End).chain([SetupNews::Permission("ab".into()), SetupNews::Progress(5, 1 << 40)]);

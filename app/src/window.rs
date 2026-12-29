@@ -14,7 +14,10 @@ const WM_NEW_FONT: u32 = WM_APP + 100;
 pub const BUTTON: u16 = 0x80;
 pub const EDIT: u16 = 0x81;
 pub const STATIC: u16 = 0x82;
+pub const COMBOBOX: u16 = 0x85;
+pub const SS_RIGHT: u32 = 0x2;
 pub const SS_ICON: u32 = 0x3;
+pub const SS_OWNERDRAW: u32 = 0xD;
 pub const SS_NOPREFIX: u32 = 0x80;
 
 /// A window in the form Windows expects in memory. All places are in units that depend on the size of the text.
@@ -73,7 +76,7 @@ pub struct Look {
     /// An input field that shows that nothing can be typed right now.
     pub input: i32,
     /// Where the grey part starts.
-    pub buttons: i16,
+    pub buttons: Cell<i16>,
     font: Cell<HFONT>,
 }
 
@@ -85,7 +88,7 @@ impl Drop for Look {
 
 impl Look {
     pub fn new(headline: i32, message: i32, input: i32, buttons: i16) -> Look {
-        Look { headline, message, wrong: Cell::new(false), input, buttons, font: Cell::new(null_mut()) }
+        Look { headline, message, wrong: Cell::new(false), input, buttons: Cell::new(buttons), font: Cell::new(null_mut()) }
     }
 
     /// Has to be called once the window exists.
@@ -140,7 +143,7 @@ impl Look {
                 }
                 WM_ERASEBKGND => {
                     let nothing = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    let (dc, mut area, mut buttons) = (w as HDC, nothing, RECT { bottom: self.buttons.into(), ..nothing });
+                    let (dc, mut area, mut buttons) = (w as HDC, nothing, RECT { bottom: self.buttons.get().into(), ..nothing });
                     GetClientRect(h, &mut area);
                     MapDialogRect(h, &mut buttons);
                     let top = buttons.bottom;

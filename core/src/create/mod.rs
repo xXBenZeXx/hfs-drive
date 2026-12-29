@@ -1,5 +1,5 @@
 //! Sets up a whole disk for a Mac, the way Disk Utility does it: a partition table, the small partition that Macs keep for
-//! starting a computer, and one empty volume. Everything that was on the disk before is lost.
+//! starting a computer, and one or several empty volumes. Everything that was on the disk before is lost.
 //!
 //! What gets written is decided first, without touching the disk. The partition table comes last, so if somebody pulls out the
 //! disk in the middle of it, the disk is empty and not half finished.
@@ -8,8 +8,10 @@
 //! * [`fat`]: the small partition
 //! * [`hfs`]: an empty HFS+ volume
 //! * [`apfs`]: an empty APFS container with one volume
+//! * [`exfat`]: an empty volume for Windows and Macs
 
 mod apfs;
+mod exfat;
 mod fat;
 mod gpt;
 mod hfs;
@@ -22,21 +24,32 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::ops::Range;
 
-/// The formats a disk can get.
+/// The formats a part of a disk can get.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Mac OS Extended with a journal. Every Mac since 2002 can use it.
     HfsPlus,
     /// For macOS 10.13 and later.
     Apfs,
+    /// For Windows and Macs. Neither of them needs another program for it.
+    ExFat,
+}
+
+/// One part of a disk, with a volume of its own.
+#[derive(Clone, Debug)]
+pub struct WantedPart {
+    pub kind: Kind,
+    /// Name of the volume, as somebody types it on Windows.
+    pub label: Vec<u16>,
+    /// In bytes. The last part gets everything that is left, whatever this says.
+    pub size: u64,
 }
 
 /// What the user has chosen.
 #[derive(Clone, Debug)]
 pub struct Wanted {
-    pub kind: Kind,
-    /// Name of the volume, as somebody types it on Windows.
-    pub label: Vec<u16>,
+    /// From the start of the disk to its end.
+    pub parts: Vec<WantedPart>,
     /// Seconds between this place and Greenwich. HFS+ notes the date of formatting in local time.
     pub time_zone: i32,
 }
@@ -57,13 +70,20 @@ impl From<io::Error> for Ended {
     }
 }
 
+const MB: u64 = 1 << 20;
 /// Nothing sensible fits on a smaller disk.
-const SMALLEST: u64 = 64 << 20;
+const SMALLEST: u64 = 64 * MB;
+/// The same for one of its parts. The partition table needs some space, too.
+const SMALLEST_PART: u64 = 62 * MB;
+/// More parts than this are of no use to anybody.
+pub const MOST_PARTS: usize = 4;
 /// A Mac only makes the small partition on disks that are large enough.
 const SMALLEST_WITH_HELPER: u64 = 2 << 30;
+/// Behind a volume with HFS+, a Mac leaves room for a helper of its own, for example to encrypt the volume later.
+const ROOM_FOR_HELPER: u64 = 128 * MB;
 /// Leftovers at the start and at the end of a disk could be taken for something that is still there.
-const START: u64 = 4 << 20;
-const END: u64 = 1 << 20;
+const START: u64 = 4 * MB;
+const END: u64 = MB;
 /// So much is written at once.
 const PIECE: usize = 1 << 20;
 
@@ -90,8 +110,8 @@ pub struct Plan {
     size: u64,
     contents: Part,
     table: gpt::Table,
-    /// Where the volume is.
-    volume: Range<u64>,
+    /// Where the volumes are.
+    volumes: Vec<Range<u64>>,
 }
 
 /// Whether a disk with this size and these sectors can be set up at all.
@@ -104,7 +124,43 @@ pub fn check_label(kind: Kind, label: &[u16]) -> Result<()> {
     match kind {
         Kind::HfsPlus => names::for_new_item(label).map(|_| ()),
         Kind::Apfs => apfs::label(label).map(|_| ()),
+        Kind::ExFat => exfat::label(label).map(|_| ()),
     }
+}
+
+/// Where a Mac begins with the first partition: behind the table, at the next place that can be divided by 4096.
+fn first_place(size: u64, sector: u64) -> u64 {
+    gpt::usable(size, sector).start.next_multiple_of(4096)
+}
+
+/// The room for every part, in bytes. Of the last one, only the format matters, because it gets everything that is left. Nothing
+/// if that is not enough for all of them.
+pub fn places(size: u64, sector: u32, parts: &[(Kind, u64)]) -> Option<Vec<Range<u64>>> {
+    if !is_possible(size, sector) || parts.is_empty() || parts.len() > MOST_PARTS {
+        return None;
+    }
+    let unit = u64::from(sector);
+    let end = gpt::usable(size, unit).end;
+    let has_helper = size >= SMALLEST_WITH_HELPER;
+    let mut next = first_place(size, unit) + if has_helper { fat::size(unit) } else { 0 };
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for (i, &(kind, wanted)) in parts.iter().enumerate() {
+        // The first one is where a Mac would have it, and all others where memory chips like it.
+        let start = if i == 0 && kind != Kind::ExFat { next } else { next.next_multiple_of(MB) };
+        let gap = if has_helper && kind == Kind::HfsPlus { ROOM_FOR_HELPER } else { 0 };
+        let most = end.checked_sub(start + gap)?;
+        let len = match () {
+            _ if i + 1 < parts.len() => wanted / MB * MB,
+            _ if kind == Kind::ExFat => most / MB * MB,
+            _ => most,
+        };
+        if !(SMALLEST_PART..=most).contains(&len) {
+            return None;
+        }
+        out.push(start..start + len);
+        next = start + len + gap;
+    }
+    Some(out)
 }
 
 /// Decides what a disk is going to look like.
@@ -112,41 +168,35 @@ pub fn plan(size: u64, sector: u32, wanted: &Wanted) -> Result<Plan> {
     if !is_possible(size, sector) {
         return Err(Error::Unsupported(format!("a disk with {size} bytes in sectors of {sector}")));
     }
+    let sizes: Vec<(Kind, u64)> = wanted.parts.iter().map(|p| (p.kind, p.size)).collect();
+    let places = places(size, sector, &sizes).ok_or(Error::NoSpace)?;
     let unit = u64::from(sector);
-    let usable = gpt::usable(size, unit);
-    let has_helper = size >= SMALLEST_WITH_HELPER;
-    // Where a Mac begins: behind the table, at the next place that can be divided by 4096.
-    let first = usable.start.next_multiple_of(4096);
-    let mut partitions = Vec::new();
-    let mut contents = Part::default();
-    let mut start = first;
-    if has_helper {
-        let end = first + fat::size(unit);
-        partitions.push(gpt::Partition { kind: gpt::EFI, place: first..end, name: "EFI System Partition".encode_utf16().collect() });
-        contents = fat::empty(fat::size(unit), unit, first).moved(first);
-        start = end;
+    let (mut partitions, mut contents, mut volumes) = (Vec::new(), Part::default(), Vec::new());
+    if size >= SMALLEST_WITH_HELPER {
+        let place = first_place(size, unit)..first_place(size, unit) + fat::size(unit);
+        contents = fat::empty(fat::size(unit), unit, place.start).moved(place.start);
+        partitions.push(gpt::Partition { kind: gpt::EFI, place, name: "EFI System Partition".encode_utf16().collect() });
     }
-    let (kind, gap, name) = match wanted.kind {
-        // Behind such a volume, a Mac leaves room for a helper of its own, for example to encrypt the volume later.
-        Kind::HfsPlus => (gpt::HFS, if has_helper { 128 << 20 } else { 0 }, wanted.label.clone()),
-        Kind::Apfs => (gpt::APFS, 0, Vec::new()),
-    };
-    let most = usable.end - gap - start;
-    let (len, volume) = match wanted.kind {
-        Kind::HfsPlus => hfs::empty(most, &names::for_new_item(&wanted.label)?, wanted.time_zone),
-        Kind::Apfs => apfs::empty(most, &apfs::label(&wanted.label)?),
-    };
-    let volume_part = volume.moved(start);
-    contents.blocks.extend(volume_part.blocks);
-    contents.zeros.extend(volume_part.zeros);
-    partitions.push(gpt::Partition { kind, place: start..start + len, name });
-    Ok(Plan { size, contents, table: gpt::table(size, unit, &partitions), volume: start..start + len })
+    for (p, place) in wanted.parts.iter().zip(places) {
+        let (start, room) = (place.start, place.end - place.start);
+        let (kind, name, (len, part)) = match p.kind {
+            Kind::HfsPlus => (gpt::HFS, p.label.clone(), hfs::empty(room, &names::for_new_item(&p.label)?, wanted.time_zone)),
+            Kind::Apfs => (gpt::APFS, Vec::new(), apfs::empty(room, &apfs::label(&p.label)?)),
+            Kind::ExFat => (gpt::DATA, p.label.clone(), (room, exfat::empty(room, unit, start, &exfat::label(&p.label)?))),
+        };
+        let part = part.moved(start);
+        contents.blocks.extend(part.blocks);
+        contents.zeros.extend(part.zeros);
+        volumes.push(start..start + len);
+        partitions.push(gpt::Partition { kind, place: start..start + len, name });
+    }
+    Ok(Plan { size, contents, table: gpt::table(size, unit, &partitions), volumes })
 }
 
 impl Plan {
-    /// Where the new volume is going to be, in bytes.
-    pub fn volume(&self) -> Range<u64> {
-        self.volume.clone()
+    /// Where the new volumes are going to be, in bytes.
+    pub fn volumes(&self) -> &[Range<u64>] {
+        &self.volumes
     }
 
     /// Writes everything. From the first moment on, nothing of what was on the disk can be found any more.

@@ -3,7 +3,8 @@
 //! the service, and Windows asks for an administrator first.
 
 use crate::dialog::{self, CHOICE, Counted, Dialog, SETUP};
-use crate::protocol::{DiskEntry, Entry, Fitness, PIPE, Setup, SetupEnd};
+use crate::protocol::{DiskEntry, Fitness, PIPE, Part, Setup, SetupEnd};
+use crate::split::{self, Answer};
 use crate::win::{self, wide};
 use crate::window::{self, BUTTON, EDIT, Look, SS_ICON, SS_NOPREFIX, STATIC, Template};
 use crate::{pipe, t, text, tray};
@@ -144,12 +145,25 @@ fn run() -> bool {
             );
         }
     }
-    let Some((kind, label)) = ask_details(d) else { return false };
-    if !confirm(d) {
+    let mut first = (Kind::HfsPlus, suggestion(d));
+    let parts = loop {
+        match ask_details(d, &first) {
+            None => return false,
+            Some(Wish::Whole(kind, label)) => break vec![Part { kind, label, size: 0 }],
+            Some(Wish::Divided(kind, label)) => {
+                match split::ask(d, kind, if label.is_empty() { "Mac" } else { &label }, &WINDOW) {
+                    Answer::Parts(parts) => break parts,
+                    Answer::Back => first = (kind, label),
+                    Answer::Cancel => return false,
+                }
+            }
+        }
+    };
+    if !confirm(d, &parts) {
         return false;
     }
     CURRENT.store(d.number, Ordering::Relaxed);
-    let mut setup = Setup { disk: d.number, seen: d.seen.clone(), kind, label, force: false };
+    let mut setup = Setup { disk: d.number, seen: d.seen.clone(), parts, force: false };
     loop {
         match work(&title, setup.clone()) {
             Ok(SetupEnd::InUse(n)) => match ask_about_files(&title, n) {
@@ -192,29 +206,42 @@ fn ask_about_files(title: &str, n: usize) -> Option<bool> {
 }
 
 /// The last question. The answer that changes nothing is the one that Enter gives.
-fn confirm(d: &DiskEntry) -> bool {
+fn confirm(d: &DiskEntry, parts: &[Part]) -> bool {
+    question(d, parts).show_in(&WINDOW) == CHOICE
+}
+
+fn question(d: &DiskEntry, parts: &[Part]) -> Dialog {
     let title = name(d);
     let on_it = contents(d);
-    let q = Dialog {
+    let is_divided = parts.len() > 1;
+    let mut text = if d.volumes.is_empty() {
+        t!("All files on this drive are deleted. This cannot be undone.", "Alle Dateien auf diesem Laufwerk werden gelöscht. Das lässt sich nicht rückgängig machen.")
+    } else {
+        t!(
+            "On this drive: {on_it}\n\nAll files on it are deleted. This cannot be undone.",
+            "Auf diesem Laufwerk: {on_it}\n\nAlle Dateien darauf werden gelöscht. Das lässt sich nicht rückgängig machen.",
+        )
+    };
+    if is_divided {
+        text += &t!("\n\nAfter that, it has these parts:", "\n\nDanach hat es diese Teile:");
+        parts.iter().for_each(|p| text += &format!("\n{}", split::describe(p)));
+    }
+    Dialog {
         headline: t!("Delete everything on {title}?", "Wirklich alles auf {title} löschen?"),
-        text: if d.volumes.is_empty() {
-            t!("All files on this drive are deleted. This cannot be undone.", "Alle Dateien auf diesem Laufwerk werden gelöscht. Das lässt sich nicht rückgängig machen.")
-        } else {
-            t!(
-                "On this drive: {on_it}\n\nAll files on it are deleted. This cannot be undone.",
-                "Auf diesem Laufwerk: {on_it}\n\nAlle Dateien darauf werden gelöscht. Das lässt sich nicht rückgängig machen.",
-            )
-        },
+        text,
         choices: vec![(
             CHOICE,
-            t!("Delete everything and format for Mac", "Alles löschen und für den Mac formatieren"),
+            if is_divided {
+                t!("Delete everything and divide the drive", "Alles löschen und das Laufwerk aufteilen")
+            } else {
+                t!("Delete everything and format for Mac", "Alles löschen und für den Mac formatieren")
+            },
             String::new(),
         )],
         warning: true,
         careful: true,
         ..Dialog::default()
-    };
-    q.show_in(&WINDOW) == CHOICE
+    }
 }
 
 /// Lets the service do it, and shows how far it is.
@@ -278,18 +305,11 @@ fn show_end(title: &str, setup: &Setup, end: io::Result<SetupEnd>) -> bool {
     match end {
         // The user has said no to Windows.
         Ok(SetupEnd::Denied | SetupEnd::Stopped(false)) => false,
-        Ok(SetupEnd::Done(key)) => {
-            let find = |key: String| pipe::list(PIPE).ok()?.entries.into_iter().find(|e| e.key == key && e.letter.is_some());
-            match key.and_then(find) {
-                Some(e) => show_ready(&e),
-                None => {
-                    let label = &setup.label;
-                    let text = t!(
-                        "A Mac can use it now. HFS Drive could not open it yet. Unplug it and connect it again.",
-                        "Ein Mac kann es jetzt verwenden. HFS Drive konnte es noch nicht öffnen. Bitte einmal abziehen und wieder anschließen.",
-                    );
-                    tell(t!("{label} is set up", "{label} ist eingerichtet"), text, None, false);
-                }
+        Ok(SetupEnd::Done(letters)) => {
+            let (d, letters) = (ready(title, &setup.parts, &letters), letters.iter().flatten().collect::<Vec<_>>());
+            let chosen = d.show_in(&WINDOW) - CHOICE;
+            if let Some(l) = letters.get(chosen as usize).filter(|_| chosen >= 0) {
+                dialog::open(&format!("{l}:\\"));
             }
             false
         }
@@ -337,28 +357,68 @@ fn show_end(title: &str, setup: &Setup, end: io::Result<SetupEnd>) -> bool {
     }
 }
 
-fn show_ready(e: &Entry) {
-    let name = text::name(e);
-    let d = Dialog {
-        headline: t!("{name} is ready", "{name} ist fertig"),
-        text: if e.apfs {
+/// The name of a new part, with its letter if it is open.
+pub fn name_of(p: &Part, letter: Option<char>) -> String {
+    letter.map_or(p.label.clone(), |l| format!("{} ({l}:)", p.label))
+}
+
+/// What is there after everything went well. The choices are those parts that have a letter, in their order.
+fn ready(title: &str, parts: &[Part], letters: &[Option<char>]) -> Dialog {
+    let names: Vec<(String, bool)> = parts.iter().zip(letters).map(|(p, l)| (name_of(p, *l), l.is_some())).collect();
+    let eject = || t!("Always eject the drive before you unplug it.", "Das Laufwerk vor dem Abziehen immer auswerfen.");
+    let experimental = || {
+        t!(
+            "Writing to APFS in Windows is still experimental, so keep a copy of all files somewhere else. ",
+            "In Windows ist das Schreiben auf APFS noch experimentell, also von allen Dateien woanders eine Kopie behalten. ",
+        )
+    };
+    let has_apfs = parts.iter().any(|p| p.kind == Kind::Apfs);
+    let mut d = Dialog { is_over: true, ..Dialog::default() };
+    if let [(name, is_open)] = &names[..] {
+        d.headline = if *is_open { t!("{name} is ready", "{name} ist fertig") } else { t!("{name} is set up", "{name} ist eingerichtet") };
+        d.text = if !is_open {
             t!(
-                "Files can be copied to it now, and every Mac with macOS 10.13 or later can use it. Other PCs with Windows need HFS Drive for it. Writing to APFS in Windows is still experimental, so keep a copy of all files somewhere else. Always eject the drive before you unplug it.",
-                "Dateien lassen sich jetzt darauf kopieren, und jeder Mac ab macOS 10.13 kann es verwenden. Andere Windows-PCs brauchen dafür HFS Drive. In Windows ist das Schreiben auf APFS noch experimentell, also von allen Dateien woanders eine Kopie behalten. Das Laufwerk vor dem Abziehen immer auswerfen.",
+                "A Mac can use it now. HFS Drive could not open it yet. Unplug it and connect it again.",
+                "Ein Mac kann es jetzt verwenden. HFS Drive konnte es noch nicht öffnen. Bitte einmal abziehen und wieder anschließen.",
             )
+        } else if has_apfs {
+            t!(
+                "Files can be copied to it now, and every Mac with macOS 10.13 or later can use it. Other PCs with Windows need HFS Drive for it. ",
+                "Dateien lassen sich jetzt darauf kopieren, und jeder Mac ab macOS 10.13 kann es verwenden. Andere Windows-PCs brauchen dafür HFS Drive. ",
+            ) + &experimental() + &eject()
         } else {
             t!(
-                "Files can be copied to it now, and every Mac can use it. Other PCs with Windows need HFS Drive for it. Always eject the drive before you unplug it.",
-                "Dateien lassen sich jetzt darauf kopieren, und jeder Mac kann es verwenden. Andere Windows-PCs brauchen dafür HFS Drive. Das Laufwerk vor dem Abziehen immer auswerfen.",
-            )
-        },
-        choices: vec![(CHOICE, t!("Open", "Öffnen"), t!("Shows the drive in the Explorer.", "Zeigt das Laufwerk im Explorer."))],
-        is_over: true,
-        ..Dialog::default()
-    };
-    if d.show_in(&WINDOW) == CHOICE && let Some(l) = e.letter {
-        dialog::open(&format!("{l}:\\"));
+                "Files can be copied to it now, and every Mac can use it. Other PCs with Windows need HFS Drive for it. ",
+                "Dateien lassen sich jetzt darauf kopieren, und jeder Mac kann es verwenden. Andere Windows-PCs brauchen dafür HFS Drive. ",
+            ) + &eject()
+        };
+        if *is_open {
+            d.choices.push((CHOICE, t!("Open", "Öffnen"), t!("Shows the drive in the Explorer.", "Zeigt das Laufwerk im Explorer.")));
+        }
+        return d;
     }
+    d.headline = t!("{title} is ready", "{title} ist fertig");
+    d.text = if names.iter().all(|n| n.1) {
+        t!("Files can be copied to all parts now.", "Dateien lassen sich jetzt auf alle Teile kopieren.")
+    } else {
+        t!(
+            "Not every part has a drive letter yet. Unplug the drive and connect it again.",
+            "Noch nicht jeder Teil hat einen Laufwerksbuchstaben. Das Laufwerk einmal abziehen und wieder anschließen.",
+        )
+    } + "\n\n";
+    if parts.iter().any(|p| p.kind == Kind::ExFat) {
+        d.text += &t!("Every PC with Windows and every Mac can use exFAT. ", "exFAT kann jeder Windows-PC und jeder Mac verwenden. ");
+    }
+    if parts.iter().any(|p| p.kind != Kind::ExFat) {
+        d.text += &t!("For HFS+ and APFS, other PCs with Windows need HFS Drive. ", "Für HFS+ und APFS brauchen andere Windows-PCs HFS Drive. ");
+    }
+    if has_apfs {
+        d.text += &experimental();
+    }
+    d.text += &eject();
+    let open = names.iter().zip(parts).filter(|(n, _)| n.1);
+    d.choices = (CHOICE..).zip(open).map(|(id, ((name, _), p))| (id, t!("Open {name}", "{name} öffnen"), split::summary(p))).collect();
+    d
 }
 
 // ---- name and format ----
@@ -368,16 +428,25 @@ const HEADLINE: i32 = 11;
 const TEXT: i32 = 12;
 const INPUT: i32 = 13;
 const MESSAGE: i32 = 14;
+const DIVIDE: i32 = 15;
 const FORMATS: [(i32, Kind); 2] = [(20, Kind::HfsPlus), (21, Kind::Apfs)];
 
 const SIZE: [i16; 2] = [262, 196];
 const BUTTONS: i16 = 170;
 
+/// What the user has decided about the disk.
+enum Wish {
+    /// All of it for one volume.
+    Whole(Kind, String),
+    /// Several parts. What was chosen so far is for the first one.
+    Divided(Kind, String),
+}
+
 struct Form {
     look: Look,
-    label: String,
+    first: (Kind, String),
     icons: [HICON; 2],
-    answer: RefCell<Option<(Kind, String)>>,
+    answer: RefCell<Option<Wish>>,
 }
 
 /// The name that a drive has now, if it can stay.
@@ -388,22 +457,28 @@ fn suggestion(d: &DiskEntry) -> String {
     }
 }
 
-/// Why a Mac would not accept a name.
-fn what_is_wrong(kind: Kind, label: &str) -> Option<String> {
+/// Why a name is not possible. It is empty if there is no name yet.
+pub fn what_is_wrong(kind: Kind, label: &str) -> Option<String> {
     let label: Vec<u16> = label.trim().encode_utf16().collect();
     match check_label(kind, &label) {
         Ok(()) => None,
         Err(_) if label.is_empty() => Some(String::new()),
+        Err(Error::NameTooLong) if kind == Kind::ExFat => {
+            Some(t!("With exFAT, a name can have 11 characters at most.", "Bei exFAT darf der Name höchstens 11 Zeichen haben."))
+        }
         Err(Error::NameTooLong) => Some(t!("The name is too long.", "Der Name ist zu lang.")),
         Err(_) if label.iter().any(|&c| c == u16::from(b'/') || c == u16::from(b':')) => {
             Some(t!("A slash or a colon is not possible.", "Schrägstrich und Doppelpunkt sind nicht möglich."))
+        }
+        Err(_) if kind == Kind::ExFat => {
+            Some(t!("With exFAT, these are not possible: \\ * ? \" < > |", "Bei exFAT sind diese Zeichen nicht möglich: \\ * ? \" < > |"))
         }
         Err(_) => Some(t!("Not every Mac accepts this name.", "Diesen Namen akzeptiert nicht jeder Mac.")),
     }
 }
 
-/// Asks for the format and the name.
-fn ask_details(d: &DiskEntry) -> Option<(Kind, String)> {
+/// Asks for the format and the name, or whether the disk should be divided.
+fn ask_details(d: &DiskEntry, first: &(Kind, String)) -> Option<Wish> {
     let mut t = Template::new(text::NAME, SIZE);
     let (left, width) = (38, SIZE[0] - 48);
     let title = name(d);
@@ -430,11 +505,14 @@ fn ask_details(d: &DiskEntry) -> Option<(Kind, String)> {
         t.add(STATIC, -1, [left + 11, top + 12, width - 11, 18], SS_NOPREFIX, &note);
     }
     let button = |n: i16| [SIZE[0] - 10 - n * 60, BUTTONS + 6, 54, 14];
+    if split::is_possible(d) {
+        t.add(BUTTON, DIVIDE, [10, BUTTONS + 6, 60, 14], WS_TABSTOP | WS_GROUP | BS_PUSHBUTTON as u32, &t!("&Divide …", "Auf&teilen …"));
+    }
     t.add(BUTTON, IDOK, button(2), WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON as u32, &t!("&Continue", "&Weiter"));
     t.add(BUTTON, IDCANCEL, button(1), WS_TABSTOP | BS_PUSHBUTTON as u32, &t!("Cancel", "Abbrechen"));
     let icons = [false, true].map(dialog::program_icon);
     // Nothing is ever locked here, so there is no input field with grey text.
-    let form = Form { look: Look::new(HEADLINE, MESSAGE, 0, BUTTONS), label: suggestion(d), icons, answer: RefCell::new(None) };
+    let form = Form { look: Look::new(HEADLINE, MESSAGE, 0, BUTTONS), first: first.clone(), icons, answer: RefCell::new(None) };
     t.show(Some(on_event), &raw const form as isize);
     WINDOW.store(0, Ordering::Relaxed);
     icons.iter().for_each(|i| _ = unsafe { DestroyIcon(*i) });
@@ -468,8 +546,9 @@ unsafe extern "system" fn on_event(h: HWND, event: u32, w: WPARAM, l: LPARAM) ->
                 SendDlgItemMessageW(h, ICON, STM_SETICON, form.icons[1] as usize, 0);
                 form.look.begin(h);
                 SendDlgItemMessageW(h, INPUT, EM_LIMITTEXT, LONGEST, 0);
-                CheckRadioButton(h, FORMATS[0].0, FORMATS[1].0, FORMATS[0].0);
-                SetDlgItemTextW(h, INPUT, wide(&form.label).as_ptr());
+                let format = FORMATS.iter().find(|f| f.1 == form.first.0).unwrap_or(&FORMATS[0]);
+                CheckRadioButton(h, FORMATS[0].0, FORMATS[1].0, format.0);
+                SetDlgItemTextW(h, INPUT, wide(&form.first.1).as_ptr());
                 SendDlgItemMessageW(h, INPUT, EM_SETSEL, 0, -1);
                 SetForegroundWindow(h);
                 SetFocus(GetDlgItem(h, INPUT));
@@ -480,9 +559,14 @@ unsafe extern "system" fn on_event(h: HWND, event: u32, w: WPARAM, l: LPARAM) ->
                 (IDOK, _) => {
                     let (kind, label) = details(h);
                     if what_is_wrong(kind, &label).is_none() {
-                        form.answer.replace(Some((kind, label)));
+                        form.answer.replace(Some(Wish::Whole(kind, label)));
                         EndDialog(h, 1);
                     }
+                }
+                (DIVIDE, _) => {
+                    let (kind, label) = details(h);
+                    form.answer.replace(Some(Wish::Divided(kind, label)));
+                    EndDialog(h, 1);
                 }
                 (IDCANCEL, _) => _ = EndDialog(h, 0),
                 (INPUT, EN_CHANGE) => check(),
@@ -518,10 +602,34 @@ mod tests {
         for other in [&[][..], &[(None, "")], &[(None, "a:b")], &[(None, "a"), (None, "b")], &[(None, "Ein Name, der viel zu lang für ein Laufwerk ist")]] {
             assert_eq!(suggestion(&disk(other)), "Mac");
         }
-        for kind in [Kind::HfsPlus, Kind::Apfs] {
+        for kind in [Kind::HfsPlus, Kind::Apfs, Kind::ExFat] {
             assert!(what_is_wrong(kind, " Größe 1 ").is_none() && what_is_wrong(kind, "  ") == Some(String::new()));
             let all = ["a/b", "日".repeat(300).as_str()].map(|n| what_is_wrong(kind, n).unwrap());
             assert!(all.iter().all(|t| t.ends_with('.')) && all[0] != all[1]);
         }
+        assert!(what_is_wrong(Kind::ExFat, "a|b").unwrap().contains('|') && what_is_wrong(Kind::HfsPlus, "a|b").is_none());
+        assert!(what_is_wrong(Kind::ExFat, "Zwölf Zeichen").unwrap().contains("11"));
+    }
+
+    #[test]
+    fn the_last_question_and_the_result_name_every_part() {
+        let part = |kind, label: &str| Part { kind, label: label.into(), size: 60 << 30 };
+        let (mac, windows, new) = (part(Kind::HfsPlus, "Mac"), part(Kind::ExFat, "Windows"), part(Kind::Apfs, "Neu"));
+        let d = disk(&[(Some('E'), "Fotos")]);
+        let one = question(&d, std::slice::from_ref(&mac));
+        let both = question(&d, &[mac.clone(), windows.clone()]);
+        assert!(one.careful && both.careful && one.warning && both.warning && one.choices != both.choices);
+        assert!(["Mac: 60", "Windows: 60", "Fotos (E:)"].iter().all(|t| both.text.contains(t)) && !one.text.contains("Mac: 60"), "{}", both.text);
+
+        let numbers = |d: &Dialog| d.choices.iter().map(|c| c.0).collect::<Vec<_>>();
+        let open = ready("Stick", std::slice::from_ref(&mac), &[Some('E')]);
+        let closed = ready("Stick", std::slice::from_ref(&mac), &[None]);
+        assert!(open.headline.contains("Mac (E:)") && numbers(&open) == [CHOICE] && numbers(&closed).is_empty() && open.text != closed.text);
+        assert_ne!(ready("Stick", std::slice::from_ref(&new), &[Some('E')]).text, open.text);
+        let all = ready("Stick", &[mac.clone(), windows.clone()], &[Some('E'), Some('F')]);
+        assert!(all.headline.contains("Stick") && numbers(&all) == [CHOICE, CHOICE + 1] && all.choices[1].1.contains("Windows (F:)"));
+        // The numbers of the choices stand for the letters that are there.
+        let some = ready("Stick", &[mac, windows, new], &[None, Some('F'), Some('G')]);
+        assert!(numbers(&some) == [CHOICE, CHOICE + 1] && some.choices[0].1.contains("Windows (F:)") && some.text != all.text);
     }
 }

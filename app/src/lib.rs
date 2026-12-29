@@ -23,6 +23,7 @@ pub mod save;
 pub mod service;
 pub mod settings;
 pub mod setup;
+pub mod split;
 pub mod text;
 pub mod toast;
 pub mod tray;
