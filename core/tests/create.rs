@@ -186,8 +186,8 @@ fn disks_with_several_parts() {
         let (size, sector, parts) = &all[i];
         let (disk, name) = (empty_disk(*size), format!("several-{i}"));
         let (size, dev) = (disk.size(), Sectors(disk.clone(), *sector));
-        // Leftovers at places that could be taken for a volume.
-        let garbage = Rng(i as u64).bytes(1 << 20);
+        // Leftovers at all places that could be taken for a volume, or for a part of the new one.
+        let garbage = Rng(i as u64).bytes(3 << 20);
         let plan = plan(size, *sector, &several(parts)).unwrap();
         plan.volumes().iter().for_each(|v| [v.start, v.end - garbage.len() as u64].iter().for_each(|&at| disk.write_at(at, &garbage).unwrap()));
         plan.write(&dev, &Progress::default()).unwrap();

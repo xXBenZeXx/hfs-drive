@@ -54,6 +54,8 @@ struct Fake {
     useless_letters: Mutex<Vec<Vec<(u64, u64)>>>,
     /// Places of new volumes for which Windows was asked about a letter.
     asked: Mutex<Vec<Vec<u64>>>,
+    /// Letters that nobody may have at that moment.
+    reserved: AtomicU32,
 }
 
 impl Fake {
@@ -75,6 +77,7 @@ impl Fake {
             listener: Mutex::new(None),
             useless_letters: Mutex::default(),
             asked: Mutex::default(),
+            reserved: AtomicU32::new(0),
         })
     }
     fn medium(&self) -> Arc<MemDevice> {
@@ -148,6 +151,7 @@ impl Source for Connection {
     }
     /// Windows calls them Q, R and so on. While it does that, nobody else may take a letter for something on the disk.
     fn new_letters(&self, starts: &[u64]) -> Vec<Option<char>> {
+        assert_eq!(unsafe { GetLogicalDrives() } & self.0.reserved.load(Ordering::Relaxed), 0);
         self.0.asked.lock().unwrap().push(starts.to_vec());
         ('Q'..).zip(starts).map(|(l, _)| Some(l)).collect()
     }
@@ -2073,6 +2077,7 @@ fn dividing_a_disk() {
     let c = Computer::new();
     c.plug_in(&disk);
     c.drives(1);
+    disk.reserved.store(c.letters, Ordering::Relaxed);
     let wishes: [&[(Kind, &str, u64)]; 3] = [
         &[(Kind::HfsPlus, "Mac", 200 << 20), (Kind::ExFat, "Windows", 0)],
         &[(Kind::ExFat, "Eins", 100 << 20), (Kind::Apfs, "Zwei", 200 << 20), (Kind::ExFat, "Drei", 100 << 20), (Kind::HfsPlus, "Vier", 0)],

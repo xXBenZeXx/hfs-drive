@@ -110,7 +110,7 @@ pub fn look(dev: &dyn BlockDevice, start: u64, len: u64) -> Result<Volume, Strin
     check(capitals[usize::from('ä' as u16)] == 'Ä' as u16 && capitals[usize::from('я' as u16)] == 'Я' as u16, "other letters")?;
 
     let used: BTreeSet<u64> = (0..units).filter(|n| bits[(n / 8) as usize] >> (n % 8) & 1 != 0).map(|n| n + 2).collect();
-    check(used == taken && bits.last().unwrap() >> (units - 1) % 8 <= 1, "used units")?;
+    check(used == taken && bits.last().unwrap() >> ((units - 1) % 8) <= 1, "used units")?;
     check((2..list.len() as u64 / 4).filter(|&n| next(n) != 0).collect::<BTreeSet<_>>() == taken, "nothing else is in the list")?;
     check(b[112] == (used.len() as u64 * 100 / units) as u8, "percentage")?;
     Ok(Volume { label, unit, units, used: used.len() as u64, size: units * unit })

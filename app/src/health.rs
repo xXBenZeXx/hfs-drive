@@ -152,8 +152,9 @@ mod tests {
     fn numbers_with_something_else_in_them() {
         let nothing = [0; BLOCK];
         // The higher bytes have minutes, the lowest and highest temperature, or other counters.
-        let h = of_ata(&counted(&[(5, 0x33, 100, 0x2000_0000_0000), (9, 0x32, 90, 0x3B_0000_1234), (194, 0x22, 64, 0x2D_0012_0024)]), &nothing).unwrap();
-        assert_eq!(h, Health { temperature: Some(36), hours: Some(0x1234), ..Health::default() });
+        let h = of_ata(&counted(&[(5, 0x33, 100, 0x2000_0007_0008), (9, 0x32, 90, 0x3B_0000_1234), (194, 0x22, 64, 0x2D_0012_0024)]), &nothing).unwrap();
+        assert_eq!(h, Health { replaced: 8, temperature: Some(36), hours: Some(0x1234), ..Health::default() });
+        assert_eq!(of_ata(&counted(&[(5, 0x33, 100, 0x7_0008)]), &nothing).unwrap().replaced, 8);
         let odd = of_ata(&counted(&[(9, 0x32, 1, 0xFF_FFFF), (190, 0x22, 1, 0), (194, 0x22, 1, 0xFF), (197, 0x32, 100, 0xFFFF_FFFF)]), &nothing).unwrap();
         assert_eq!(odd, Health::default());
         // Only the second place for the temperature makes sense.

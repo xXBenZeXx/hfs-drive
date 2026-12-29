@@ -834,8 +834,8 @@ mod tests {
         let secret = Request::Unlock { key: "1.2".into(), password: Password::new("geheim".into()) };
         assert!(!format!("{secret:?}").contains("geheim"));
         // The second one is how older versions have asked for it.
-        for r in ["setup\t7\t0af3\t1", "setup\t7\t0af3\tapfs\t1\tGröße 1", "setup\t7\t0af3\t1\thfs\tx\tMac", "setup\t7\t0af3\t1\tntfs\t0\tMac", "setup\t7\t0af3\t1\thfs\t0"] {
-            assert_eq!(Request::decode(r), None, "{r}");
+        for r in ["7\t0af3\t1", "7\t0af3\tapfs\t1\tGröße 1", "7\t0af3\t1\thfs\tx\tMac", "7\t0af3\t1\tntfs\t0\tMac", "7\t0af3\t1\thfs\t0", "7\t0af3\tx\thfs\t0\tMac"] {
+            assert_eq!(Request::decode(&format!("setup\t{r}")), None, "{r}");
         }
     }
 

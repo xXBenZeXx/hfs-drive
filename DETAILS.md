@@ -26,6 +26,7 @@ HFS Drive can be removed in the Windows settings under "Apps". WinFsp, which it 
 - If an APFS drive has several volumes, each one gets its own drive letter. Volumes that only macOS itself needs are not shown.
 - "Allow writing" is remembered for the drive. Only administrators can choose it for built-in disks, and only they can change the name of a drive.
 - An encrypted drive also opens with its recovery key. Startup disks from before APFS that were encrypted with FileVault work as well.
+- In the Explorer, Mac drives and images have a symbol of their own. If you have chosen another symbol for a drive letter, HFS Drive does not change it.
 - You can also eject a Mac drive or an image with a right-click on it in the Explorer. In Windows 11, "Eject" is under "Show more options".
 - The password of an encrypted drive is needed again after the drive was ejected or unplugged.
 - Before the PC goes to standby, everything is saved. When it wakes up, HFS Drive first checks whether the drive was used somewhere else, and only then goes on writing.
@@ -88,13 +89,24 @@ This is new since version 0.8.0, for encrypted drives since version 0.9.0, and s
 - Of older Time Machine backups on APFS, HFS Drive only checks whether their lists can still be read, and it does not count their files. On drives with old HFS, it does not look at the used space.
 - If a Mac writes to a backup on a NAS during the check, there is no result. Wait until it is done.
 
+**The hardware:** Hard disks and SSDs count what goes wrong inside of them. HFS Drive asks the drive for these numbers first and shows them with the result.
+
+- If a drive says that it is going to fail soon, or that it cannot read some places any more, HFS Drive tells you before it checks the files. A check is one more strain for such a drive, so choose "Copy everything" first.
+- As far as the drive knows them, you also see its temperature, how many hours it has been in use, how many bad places it has replaced, and how much of its life span is used.
+- USB sticks and memory cards do not count anything, so HFS Drive does not ask them. Some cases for USB do not pass on the question either. This includes most cases for SSDs with NVMe.
+- If HFS Drive cannot open a drive, "Check drive" can still ask it about its hardware.
+- HFS Drive only asks for the numbers. It changes no settings of the drive and does not start a self-test.
+- A drive can also fail without any warning. Good numbers do not replace a backup.
+
 ## Formatting a drive
 
-"Format a drive for Mac" is at the end of the menu. It deletes everything on a USB drive or an SD card and sets it up with one empty volume. If you do not see the symbol next to the clock, because no Mac drive is connected, open HFS Drive in the start menu.
+"Format a drive for Mac" is at the end of the menu. It deletes everything on a USB drive or an SD card and sets it up again, with one empty volume or with several. If you do not see the symbol next to the clock, because no Mac drive is connected, open HFS Drive in the start menu.
 
 - **Mac OS Extended (HFS+)** is the best choice for most people. Every Mac can use it, and HFS Drive can read and write it.
 - **APFS** needs macOS 10.13 or later. Writing to it in Windows is still experimental.
-- After that, HFS Drive may write to the new volume at once. Other PCs with Windows also need HFS Drive to open it.
+- **Several parts:** With "Divide", the drive gets two to four parts. Each one has its own name, format and size, and the last one gets what is left. For files that go back and forth, choose **exFAT** for one of them. Every PC with Windows and every Mac can use it without another program.
+- After that, HFS Drive may write to the new volumes at once. For HFS+ and APFS, other PCs with Windows also need HFS Drive.
+- You cannot change the size of a part later without formatting the whole drive again. If you eject one part, all of them are ejected.
 - HFS Drive only offers drives that are connected with USB or FireWire, and memory cards. It never offers disks inside of the computer, or a drive that Windows itself is on.
 - Look at the name, the size and the contents in the window before you go on. An administrator has to allow it, so Windows usually asks once more.
 - If a program still uses something on the drive, nothing is deleted. The same goes if there is another card in the reader than the one you have seen.
@@ -141,6 +153,8 @@ hfsdrive check E:            looks for errors on a drive
 hfsdrive unlock NAME         asks for the password of an encrypted drive
 hfsdrive disks               shows all drives that can be formatted for a Mac
 hfsdrive format 3 hfs NAME   deletes everything on drive 3 and formats it (or: apfs)
+hfsdrive format 3 hfs NAME 60 exfat NAME
+                             the same with two parts, the first one has 60 GB
 hfsdrive mount IMAGE E:      opens a disk image or a backup on a NAS until it is ejected
 hfsdrive report              shows the report about an error
 ```

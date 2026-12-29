@@ -23,8 +23,8 @@ Free, open source, and no Mac needed.
 - **Open Mac drives.** They get a drive letter, and you use your files as usual. Encrypted drives open with their password.
 - **Save an old drive.** "Copy everything" copies all files to your PC and compares every copy with the original.
 - **Open disk images and backups.** Double-click a `.dmg`, or open a Time Machine backup on a NAS.
-- **Check a drive.** Find out whether its list of files is damaged, without changing anything.
-- **Set up a drive for a Mac.** Format a USB drive or an SD card in Windows.
+- **Check a drive.** Find out whether its list of files is damaged and what the drive says about its hardware. Nothing is changed.
+- **Set up a drive for a Mac.** Format a USB drive or an SD card in Windows. If you like, one part is for the Mac and one for Windows.
 
 ## What it opens
 
@@ -78,10 +78,10 @@ Click the HFS Drive symbol next to the clock. If you do not see it, click the sm
 |---|---|
 | **Open** | Shows the files in the Explorer. For an encrypted drive, choose "Enter password" first. |
 | **Copy everything** | Saves all files in a folder on the PC and lists what could not be read. |
-| **Check drive** | Looks for damage in the list of files. Nothing is changed. |
+| **Check drive** | Looks for damage in the list of files, and asks the drive [about its hardware](DETAILS.md#checking-a-drive). Nothing is changed. |
 | **Allow writing** | Lets you change files on the drive. Until then, it can only be read. |
 | **Eject** | Always do this before you unplug the drive. You also find it with a right-click on the drive in the Explorer. |
-| **Format a drive for Mac** | Deletes everything on a USB drive or an SD card and [sets it up for a Mac](DETAILS.md#formatting-a-drive). |
+| **Format a drive for Mac** | Deletes everything on a USB drive or an SD card and [sets it up for a Mac](DETAILS.md#formatting-a-drive). It can also have several parts. |
 
 **Backup on a NAS:** Choose "Open a disk image or a backup" and pick the folder that ends in `.sparsebundle` or `.backupbundle`. Do not open it while the Mac is backing up.
 
