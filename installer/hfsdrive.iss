@@ -1,4 +1,4 @@
-﻿; Setup for HFS Drive. Built by build.ps1, which passes Version and Bin.
+﻿; Setup for HFS Drive. Built by build.ps1, which passes Version, Bin and, for PCs with ARM, Arm.
 
 #ifndef Version
   #error Please use build.ps1
@@ -16,8 +16,13 @@ DefaultDirName={autopf}\HFS Drive
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
+#ifdef Arm
+ArchitecturesAllowed=x64os or arm64
+ArchitecturesInstallIn64BitMode=x64os or arm64
+#else
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
+#endif
 MinVersion=10.0.17763
 OutputDir=output
 OutputBaseFilename=HFS-Drive-Setup-{#Version}
@@ -71,8 +76,12 @@ de.StopFailed=Das laufende HFS Drive konnte nicht beendet werden. Bitte alle Mac
 Type: files; Name: "{app}\LIESMICH.txt"
 
 [Files]
-Source: "{#Bin}\hfsdrive.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Bin}\hfsdrive-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bin}\hfsdrive.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+Source: "{#Bin}\hfsdrive-tray.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+#ifdef Arm
+Source: "{#Arm}\hfsdrive.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+Source: "{#Arm}\hfsdrive-tray.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+#endif
 Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "output\README.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -139,12 +148,15 @@ var
 { The bundled version, or a newer one, is not there yet. }
 function NeedsWinFsp: Boolean;
 var
-  Dir: String;
+  Dir, Name: String;
   MS, LS: Cardinal;
 begin
   Result := True;
+  Name := 'bin\winfsp-x64.dll';
+  if IsArm64 then
+    Name := 'bin\winfsp-a64.dll';
   if RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Dir) then
-    if GetVersionNumbers(AddBackslash(Dir) + 'bin\winfsp-x64.dll', MS, LS) then
+    if GetVersionNumbers(AddBackslash(Dir) + Name, MS, LS) then
       Result := MS < $00020002;
 end;
 

@@ -158,9 +158,14 @@ fn object(mut resources: Vec<Resource>) -> Vec<u8> {
     }
     b.resize(b.len().next_multiple_of(8), 0);
 
+    // The type of the processor, and what it calls an address relative to the start of the program.
+    let (machine, relative) = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => (0xAA64, 2),
+        _ => (0x8664, 3),
+    };
     const HEADERS: usize = 20 + 40;
     let mut o = Vec::new();
-    put16(&mut o, 0x8664);
+    put16(&mut o, machine);
     put16(&mut o, 1);
     put32(&mut o, 0);
     put32(&mut o, HEADERS + b.len() + relocations.len() * 10);
@@ -174,7 +179,7 @@ fn object(mut resources: Vec<Resource>) -> Vec<u8> {
     for at in relocations {
         put32(&mut o, at);
         put32(&mut o, 0);
-        put16(&mut o, 3); // address relative to the start of the program
+        put16(&mut o, relative);
     }
     o.extend_from_slice(b".rsrc\0\0\0\0\0\0\0\x01\0\0\0\x03\0");
     put32(&mut o, 4);

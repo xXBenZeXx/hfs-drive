@@ -1,0 +1,67 @@
+# Builds HFS Drive on a PC with ARM and tests it there. Only starts by hand. The programs go into the setup,
+# see installer/build.ps1.
+name: Windows on ARM
+
+on:
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: programs, tests or both
+        default: programs tests
+
+permissions:
+  contents: read
+
+jobs:
+  programs:
+    if: contains(inputs.parts, 'programs')
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: installer/build.ps1 -OnlyPrograms
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs for ARM
+          path: |
+            target/release/hfsdrive.exe
+            target/release/hfsdrive-tray.exe
+          if-no-files-found: error
+
+  tests:
+    if: contains(inputs.parts, 'tests')
+    strategy:
+      fail-fast: false
+      matrix:
+        # Without a name, everything in core that is not named here.
+        tests: [app, create pieces powerloss, random rescue errors apfs_write check, ""]
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    env:
+      HFSDRIVE_LANGUAGE: en
+      TESTS: ${{ matrix.tests }}
+      ELSEWHERE: create pieces powerloss random rescue errors apfs_write check
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - name: Install WinFsp
+        if: matrix.tests == 'app'
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', (Get-Item installer/winfsp-*.msi).FullName, '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode) { throw "WinFsp: $($p.ExitCode)" }
+      - name: Test
+        run: |
+          if ($env:TESTS -eq 'app') {
+            $which = '-p', 'hfsdrive'
+          } else {
+            $names = $env:TESTS.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)
+            $which = '-p', 'hfsplus'
+            if (!$names) {
+              $names = (Get-ChildItem core/tests/*.rs).BaseName | Where-Object { $_ -notin $env:ELSEWHERE.Split(' ') }
+              $which += '--lib'
+            }
+            $which += $names | ForEach-Object { '--test', $_ }
+          }
+          cargo test --locked --no-fail-fast @which
+          exit $LASTEXITCODE
