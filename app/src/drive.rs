@@ -109,6 +109,8 @@ struct Shared {
     security: Vec<u8>,
     /// Files that programs have open right now.
     in_use: AtomicUsize,
+    /// The drive is about to be closed, so nobody can open files any more.
+    is_locked: AtomicBool,
     /// Contents could not be written. Windows writes in the background, so the program they
     /// came from may never hear about it.
     lost_data: AtomicBool,
@@ -141,6 +143,27 @@ impl Shared {
         if !self.lost_data.swap(true, Ordering::Relaxed) {
             crate::log!("writing contents failed: {e}");
         }
+    }
+
+    /// Somebody wants to get to the contents of a file. That is not possible any more while the drive is being closed: what a program
+    /// writes stays in the memory of Windows at first, and if it gets lost there, the program does not hear about it.
+    fn claim(&self, options: u32, access: u32) -> Result<Option<Claim<'_>>, Status> {
+        if access & USES_CONTENT == 0 || options & FILE_DIRECTORY_FILE != 0 {
+            return Ok(None);
+        }
+        // First the number, then the question. Whoever closes the drive does it the other way round, so one of the two sees the other.
+        self.in_use.fetch_add(1, Ordering::SeqCst);
+        let claim = Claim(self);
+        if self.is_locked.load(Ordering::SeqCst) { Err(Status::Code(STATUS_DEVICE_NOT_READY)) } else { Ok(Some(claim)) }
+    }
+}
+
+/// Counted in [`Shared::in_use`] until it is dropped.
+struct Claim<'a>(&'a Shared);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.in_use.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -295,7 +318,7 @@ unsafe fn finish_open(
     h: Handle,
     info: &Info,
     name: &[u16],
-    access: u32,
+    claim: Option<Claim>,
     ctx: *mut Ctx,
     out: *mut OpenFileInfo,
 ) {
@@ -317,10 +340,10 @@ unsafe fn finish_open(
                 *(*context).response.cast::<u8>().add(DISABLE_CACHE_AT).cast::<u32>() |= 1;
             }
         }
-        let counted = !info.folder && access & USES_CONTENT != 0;
-        if counted {
-            s.in_use.fetch_add(1, Ordering::Relaxed);
-        }
+        let claim = claim.filter(|_| !info.folder);
+        let counted = claim.is_some();
+        // From now on, `Open` takes care of it.
+        std::mem::forget(claim);
         let (listing, has_gaps) = (UnsafeCell::new(null_mut()), AtomicBool::new(false));
         let open = Open { handle: h, listing, has_gaps, forks: Default::default(), counted: AtomicBool::new(counted) };
         *ctx = Box::into_raw(Box::new(open)).cast();
@@ -349,8 +372,9 @@ unsafe extern "system" fn create(
             read_only: Some(attr & FILE_ATTRIBUTE_READONLY != 0),
             ..Basics::default()
         };
+        let claim = s.claim(options, access)?;
         let (h, info) = s.fs.create(name, options & FILE_DIRECTORY_FILE != 0, &basics)?;
-        finish_open(s, h, &info, name, access, ctx, out);
+        finish_open(s, h, &info, name, claim, ctx, out);
         Ok(())
     })
 }
@@ -366,19 +390,19 @@ fn is_unwanted(path: &[u16]) -> bool {
 unsafe extern "system" fn open(
     fs: Fs,
     name: *const u16,
-    _options: u32,
+    options: u32,
     access: u32,
     ctx: *mut Ctx,
     out: *mut OpenFileInfo,
 ) -> NTSTATUS {
     guard(fs, |s| unsafe {
-        let name = chars(name);
+        let (name, claim) = (chars(name), s.claim(options, access)?);
         let (h, info) = s.fs.open(name)?;
         if !info.folder && access & CHANGES_CONTENT != 0 && s.fs.read_only().is_some() {
             s.fs.close(h)?;
             return Err(Error::ReadOnly.into());
         }
-        finish_open(s, h, &info, name, access, ctx, out);
+        finish_open(s, h, &info, name, claim, ctx, out);
         Ok(())
     })
 }
@@ -407,9 +431,7 @@ unsafe extern "system" fn cleanup(fs: Fs, ctx: Ctx, name: *const u16, flags: u32
     use winfsp::cleanup::*;
     guard(fs, |s| unsafe {
         let o = opened(ctx);
-        if o.counted.swap(false, Ordering::Relaxed) {
-            s.in_use.fetch_sub(1, Ordering::Relaxed);
-        }
+        let _claim = o.counted.swap(false, Ordering::Relaxed).then(|| Claim(s));
         if flags & DELETE != 0 {
             s.fs.delete(chars(name))?;
         } else if flags & (SET_LAST_WRITE_TIME | SET_CHANGE_TIME) != 0 {
@@ -430,9 +452,7 @@ unsafe extern "system" fn close(fs: Fs, ctx: Ctx) {
     guard(fs, |s| unsafe {
         lock(&s.open).remove(&(ctx as usize));
         let mut o = Box::from_raw(ctx.cast::<Open>());
-        if o.counted.swap(false, Ordering::Relaxed) {
-            s.in_use.fetch_sub(1, Ordering::Relaxed);
-        }
+        let _claim = o.counted.swap(false, Ordering::Relaxed).then(|| Claim(s));
         (s.api.delete_dir_buffer)(o.listing.get_mut());
         // Nobody else hears about it if the end of a file could not be written.
         s.fs.close(o.handle).inspect_err(|e| s.has_lost(e))?;
@@ -781,6 +801,7 @@ impl Drive {
             fs,
             security: everybody()?,
             in_use: AtomicUsize::new(0),
+            is_locked: AtomicBool::new(false),
             lost_data: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             used: AtomicBool::new(false),
@@ -845,7 +866,21 @@ impl Drive {
 
     /// Number of files that programs have open right now.
     pub fn files_in_use(&self) -> usize {
-        self.shared.in_use.load(Ordering::Relaxed)
+        self.shared.in_use.load(Ordering::SeqCst)
+    }
+
+    /// From now on, no program can open a file any more. If one of them still has some, that is not possible, and nothing changes.
+    pub fn lock(&self) -> bool {
+        self.shared.is_locked.store(true, Ordering::SeqCst);
+        let is_free = self.files_in_use() == 0;
+        if !is_free {
+            self.unlock();
+        }
+        is_free
+    }
+
+    pub fn unlock(&self) {
+        self.shared.is_locked.store(false, Ordering::SeqCst);
     }
 
     /// Something was changed that is not safely on the disk yet.
@@ -898,6 +933,7 @@ impl Drive {
 
     /// The same for somebody who still wants to know something about the volume. Nobody can use it any more.
     pub fn finish(&mut self) -> Result<(), Error> {
+        self.shared.is_locked.store(true, Ordering::SeqCst);
         self.fs().stop_searching();
         if self.fs().is_open_for_writing() && !self.is_gone() {
             self.write_back();

@@ -55,6 +55,8 @@ const END_OF_CHECK: Duration = Duration::from_secs(20);
 const MOST_CHECKS: usize = 3;
 /// Seconds between two looks at an image that a Mac may be changing.
 const LOOK_AGAIN: u32 = 10;
+/// Longer than Windows waits for an answer when somebody locks another part of a stick. That is half a minute.
+const LOCK_PATIENCE: Duration = Duration::from_secs(40);
 /// If somebody has locked another part of a stick, but does not eject it, our volumes come back after this time.
 const TIME_TO_EJECT: Duration = Duration::from_secs(3);
 /// When drives disappear, the Explorer and other programs look at all others. For a moment, Windows cannot lock any of them. With
@@ -905,7 +907,7 @@ impl Worker {
                 stop_opening(&opening);
                 let (tx, rx) = mpsc::channel();
                 let is_sent = lock(&sender).send(Message::MakeWay(tx)).is_ok();
-                is_sent && rx.recv_timeout(REMOVAL_PATIENCE).is_ok()
+                is_sent && rx.recv_timeout(LOCK_PATIENCE).is_ok()
             }));
             self.locks = Some(Locks { watches, is_over, letters });
         }
@@ -1177,7 +1179,7 @@ impl Worker {
             return;
         }
         let closing: Vec<usize> = slots().filter(|(_, s)| s.entry.write || has_found_some(s)).map(|(j, _)| j).collect();
-        if !closing.is_empty() && self.files_in_use_for_long(&closing) > 0 {
+        if !closing.is_empty() && self.lock_drives(&closing) > 0 {
             return;
         }
         for &j in &closing {
@@ -1243,16 +1245,22 @@ impl Worker {
         r
     }
 
-    /// Files that programs have open. Virus scanners and thumbnails get a moment to finish.
-    fn files_in_use_for_long(&self, drives: &[usize]) -> usize {
-        let count = || drives.iter().filter_map(|&i| self.slots[i].drive.as_ref()).map(|d| d.files_in_use()).sum();
+    /// Makes sure that no program uses a file on these drives any more, because they are going to be closed now. Returns how many files
+    /// are still open. Then nothing has changed. Virus scanners and thumbnails get a moment to finish.
+    fn lock_drives(&self, drives: &[usize]) -> usize {
+        let drives: Vec<&Drive> = drives.iter().filter_map(|&i| self.slots[i].drive.as_ref()).collect();
+        let count = || drives.iter().map(|d| d.files_in_use()).sum::<usize>();
         for _ in 0..20 {
+            // Nobody should get an error on one of them because of a file on another one.
             if count() == 0 {
-                return 0;
+                match drives.iter().position(|d| !d.lock()) {
+                    None => return 0,
+                    Some(n) => drives[..n].iter().for_each(|d| d.unlock()),
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        count()
+        count().max(1)
     }
 
     /// Ejects the whole disk, because that is what gets unplugged.
@@ -1261,7 +1269,7 @@ impl Worker {
             return Reply::Unknown;
         }
         let all: Vec<usize> = (0..self.slots.len()).collect();
-        let n = if force { 0 } else { self.files_in_use_for_long(&all) };
+        let n = if force { 0 } else { self.lock_drives(&all) };
         if n > 0 {
             return Reply::InUse(n);
         }
@@ -1348,7 +1356,7 @@ impl Worker {
             Err(e) => return failed(e.to_string(), false),
         };
         let all: Vec<usize> = (0..self.slots.len()).collect();
-        let n = if setup.force { 0 } else { self.files_in_use_for_long(&all) };
+        let n = if setup.force { 0 } else { self.lock_drives(&all) };
         if n > 0 {
             return SetupEnd::InUse(n);
         }
@@ -1428,7 +1436,7 @@ impl Worker {
         if on && !self.info.external && !admin {
             return Reply::NeedsAdmin;
         }
-        let n = if force { 0 } else { self.files_in_use_for_long(&[i]) };
+        let n = if force { 0 } else { self.lock_drives(&[i]) };
         if n > 0 {
             return Reply::InUse(n);
         }
@@ -1456,7 +1464,7 @@ impl Worker {
     /// Windows wants to remove the disk safely.
     fn lend(&mut self) -> bool {
         let all: Vec<usize> = (0..self.slots.len()).collect();
-        if self.files_in_use_for_long(&all) > 0 {
+        if self.lock_drives(&all) > 0 {
             return false;
         }
         let is_open = self.slots.iter().any(|s| s.drive.is_some());
@@ -1483,23 +1491,22 @@ impl Worker {
         // The Explorer tries it several times. Files only get a moment to be closed when it does so for the first time.
         let was_refused = matches!(self.way_is_free, Some((_, Some(_))));
         let has_files = self.slots.iter().filter_map(|s| s.drive.as_ref()).any(|d| d.files_in_use() > 0);
+        // Windows only waits for half a minute. If that is not enough to save everything, the other parts have to be in use until then.
+        let kept = if is_open { self.source.keep_in_use() } else { None };
         let is_closed = !(was_refused && has_files) && self.lend();
         if is_closed && is_open {
             crate::log!("disk {}: another part is being locked, so this one is closed", self.number);
         } else if !is_closed && !was_refused {
             crate::log!("disk {}: another part cannot be locked, because files are open here", self.number);
         }
-        let kept = if is_closed {
-            None
-        } else {
+        if !is_closed {
             for s in &self.slots {
                 if let Some(Err(e)) = s.drive.as_ref().map(|d| d.fs().flush(None)) {
                     crate::log!("{}: saving before the medium is ejected failed: {e}", s.entry.key);
                 }
             }
-            self.source.keep_in_use()
-        };
-        self.way_is_free = Some((Instant::now() + TIME_TO_EJECT, kept));
+        }
+        self.way_is_free = Some((Instant::now() + TIME_TO_EJECT, kept.filter(|_| !is_closed)));
     }
 
     fn take_back(&mut self) {

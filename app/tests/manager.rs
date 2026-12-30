@@ -62,6 +62,10 @@ struct Fake {
     locks: Mutex<Vec<Arc<Listener>>>,
     /// So many have something open on that part.
     keepers: AtomicU32,
+    /// Somebody is about to lock that part.
+    is_being_locked: AtomicBool,
+    /// The program was still busy with closing its own volumes, but the other part could be locked already.
+    was_too_early: AtomicBool,
 }
 
 impl Fake {
@@ -87,6 +91,8 @@ impl Fake {
             is_shared: AtomicBool::new(false),
             locks: Mutex::default(),
             keepers: AtomicU32::new(0),
+            is_being_locked: AtomicBool::new(false),
+            was_too_early: AtomicBool::new(false),
         })
     }
     fn medium(&self) -> Arc<MemDevice> {
@@ -100,8 +106,11 @@ impl Fake {
     /// Somebody wants to lock the part that Windows shows. Windows waits until everybody knows it, and then looks whether it is in use.
     fn lock_other_part(&self) -> bool {
         let listener = |n: usize| self.locks.lock().unwrap().get(n).cloned();
+        self.is_being_locked.store(true, Ordering::Relaxed);
         // There can be a new one meanwhile.
         (0..).map_while(listener).for_each(|l| assert!(l(Change::Locks)));
+        self.is_being_locked.store(false, Ordering::Relaxed);
+        assert!(!self.was_too_early.load(Ordering::Relaxed), "Windows does not wait for ever");
         self.keepers.load(Ordering::Relaxed) == 0
     }
     /// The same, but it is the program itself. Then it cannot wait for its own answer, and it must not be the one that uses it.
@@ -195,6 +204,10 @@ impl Source for Connection {
         false
     }
     fn volumes(&self) -> io::Result<Vec<(Option<char>, String)>> {
+        // Somebody asks this after closing everything.
+        if self.0.is_being_locked.load(Ordering::Relaxed) && self.0.keepers.load(Ordering::Relaxed) == 0 {
+            self.0.was_too_early.store(true, Ordering::Relaxed);
+        }
         Ok(vec![(Some('Q'), "Windows".into()), (None, "EFI".into())])
     }
     /// Windows calls them Q, R and so on. While it does that, nobody else may take a letter for something on the disk.
@@ -1540,6 +1553,49 @@ fn a_stick_with_a_part_for_windows() {
     in_use(&path);
     let end = pc.manager.set_up(setup(&only_disk(&pc), Kind::HfsPlus, "Neu"), |_, _| true);
     assert!(matches!(&end, SetupEnd::Done(l) if l[0].is_some()), "{end:?}");
+}
+
+/// A program writes one file after the other and does not know that somebody ejects the drive. Whatever it could close without an error
+/// has to be on the disk. Windows keeps the contents in its own memory at first, and nobody hears about it if they get lost there.
+#[test]
+fn ejecting_while_a_program_writes() {
+    let disk = Fake::new(mbr(&[(0xAF, &image("journaled")), (0xAF, &image("small512"))]));
+    // Then it stays connected.
+    disk.busy.store(true, Ordering::Relaxed);
+    let pc = Computer::new();
+    pc.plug_in(&disk);
+    let all = pc.drives(2);
+    all.iter().for_each(|e| assert_eq!(pc.manager.set_write(&e.key, true, false, false), Reply::Done));
+    const FILES: usize = 8;
+    let contents = |round: usize, n: usize| Rng((round * 10_000 + n) as u64).bytes(20_000);
+    for round in 0..4 {
+        let folders: Vec<PathBuf> = pc.drives(2).iter().map(|e| root(e).join(format!("Runde {round}"))).collect();
+        folders.iter().for_each(|f| fs::create_dir(f).unwrap());
+        let written: Vec<usize> = std::thread::scope(|s| {
+            let write = |folder: &PathBuf| {
+                let folder = folder.clone();
+                s.spawn(move || {
+                    let write = |n: usize| {
+                        std::thread::sleep(Duration::from_millis(12));
+                        fs::write(folder.join(format!("{}.bin", n % FILES)), contents(round, n)).is_ok()
+                    };
+                    (0..).take_while(|&n| write(n)).count()
+                })
+            };
+            let threads: Vec<_> = folders.iter().map(write).collect();
+            std::thread::sleep(Duration::from_millis(50));
+            while pc.manager.eject(&all[0].key, false) != Reply::DoneStillConnected {}
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        all.iter().for_each(|e| assert_eq!(pc.manager.open(&e.key), Reply::Done));
+        pc.drives(2);
+        for (folder, count) in folders.iter().zip(&written) {
+            for n in count.saturating_sub(FILES)..*count {
+                assert!(fs::read(folder.join(format!("{}.bin", n % FILES))).unwrap() == contents(round, n), "round {round}, {n} of {count} in {folder:?}");
+            }
+        }
+    }
+    disk.check();
 }
 
 /// While somebody else has the part for Windows, the volumes next to it are closed for a moment. If somebody ejects them in that time,

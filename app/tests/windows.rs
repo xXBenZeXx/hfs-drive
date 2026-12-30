@@ -674,6 +674,32 @@ fn links_to_the_same_contents_stay_in_step() {
     t.finish();
 }
 
+/// Whoever wants to close a drive locks it first. Programs that come too late hear about it, and nothing that they write gets lost.
+#[test]
+fn nobody_can_use_a_locked_drive() {
+    let t = Test::new(image("journaled"), true);
+    let (old, new) = (t.p("vorhanden"), t.p("neu"));
+    fs::write(&old, b"1").unwrap();
+    let file = File::open(&old).unwrap();
+    // As long as a file is open, that is not possible, and everybody can go on.
+    assert!(!t.drive().lock());
+    assert_eq!(fs::read(&old).unwrap(), b"1");
+    drop(file);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !t.drive().lock() {
+        assert!(Instant::now() < end, "it is in use for ever");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    const NOT_READY: i32 = 21;
+    for r in [fs::read(&old).map(drop), fs::write(&old, b"2"), fs::write(&new, b"3"), fs::copy(&old, &new).map(drop)] {
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(NOT_READY));
+    }
+    t.drive().unlock();
+    assert!(fs::read(&old).unwrap() == b"1" && !new.exists());
+    fs::write(&new, b"4").unwrap();
+    t.finish();
+}
+
 #[test]
 fn ejecting_while_a_file_is_open() {
     let data = eject_with_open_file(Test::new(image("journaled"), true));
